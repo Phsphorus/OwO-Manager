@@ -874,7 +874,7 @@ def create_environment(data,name,image='docker.io/library/archlinux:latest',snap
     entry['state']='ready'; save_environments(data)
     print('[OwOffload] Environment ready: '+name,flush=True)
 
-def install_in_environment(data,name,targets):
+def install_in_environment(data,name,targets,refresh=True):
     if name=='default': raise RuntimeError('Use owo install PACKAGE for the primary environment')
     targets=packages(targets)
     container=ready_environment(data,name)
@@ -883,7 +883,7 @@ def install_in_environment(data,name,targets):
         box('true')
         if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during startup')
         ensure_ntsync(targets)
-        box('sudo','pacman','-Syu','--needed','--',*targets)
+        box('sudo','pacman','-Syu' if refresh else '-Su','--needed','--',*targets)
         present=local_packages()
     if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during installation')
     entry['packages']=sorted(set(entry['packages']) | (set(targets)&present))
@@ -1103,6 +1103,233 @@ def environment_exec(args):
         if data['environments'][name]['container_id']!=ident:
             raise RuntimeError('Stale environment launcher; regenerate exports with owo env export '+name)
     os.execvp('distrobox',['distrobox','enter',container,'--',*command])
+
+# Experimental repository transaction planner. The child process never commits.
+ALPM_PLANNER=r'''
+import ctypes as c
+import json, os, re, subprocess as sp, sys
+from pathlib import Path
+def conf(*args):
+    return sp.check_output(['/usr/bin/pacman-conf',*args],text=True).strip().splitlines()
+def single(key):
+    values=conf(key)
+    if len(values)!=1: raise RuntimeError('Unsupported pacman config: '+key)
+    return values[0]
+def answer(status,detail,adds=None,removes=None):
+    return {'status':status,'detail':detail,'add':adds or {},'remove':removes or {}}
+def planner_main():
+    root=single('RootDir'); dbpath=single('DBPath')
+    if root!='/' or Path(dbpath).resolve()!=Path('/var/lib/pacman'):
+        raise RuntimeError('Nonstandard pacman root or database path')
+    lock=Path(dbpath)/'db.lck'
+    if os.path.lexists(lock): raise RuntimeError('Pacman database is locked')
+    repos=conf('--repo-list')
+    if not repos or len(repos)!=len(set(repos)) or not all(re.fullmatch(r'[A-Za-z0-9_.-]+',x) for x in repos):
+        raise RuntimeError('Invalid repository list')
+    # Let pacman read its databases under its configured signature policy.
+    sp.run(['/usr/bin/pacman','-Sl'],stdout=sp.DEVNULL,check=True)
+    def fingerprint():
+        out=[]
+        for p in [Path(dbpath)/'local',*(Path(dbpath)/'sync'/(r+'.db') for r in repos)]:
+            st=p.stat()
+            out.append((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns))
+        return out
+    before=fingerprint()
+    lib=c.CDLL('libalpm.so')
+    P=c.c_void_p; S=c.c_char_p; I=c.c_int
+    def fn(name,restype,*args):
+        f=getattr(lib,'alpm_'+name); f.restype=restype; f.argtypes=list(args); return f
+    version=fn('version',S)().decode()
+    if version.split('.')[0] not in ('15','16'):
+        raise RuntimeError('Unsupported libalpm version '+version)
+    initialize=fn('initialize',P,S,S,c.POINTER(I))
+    release=fn('release',I,P)
+    errno=fn('errno',I,P); strerror=fn('strerror',S,I)
+    register=fn('register_syncdb',P,P,S,I)
+    dbvalid=fn('db_get_valid',I,P)
+    getpkg=fn('db_get_pkg',P,P,S)
+    getname=fn('pkg_get_name',S,P); getversion=fn('pkg_get_version',S,P)
+    localdb=fn('get_localdb',P,P)
+    init=fn('trans_init',I,P,I)
+    sysupgrade=fn('sync_sysupgrade',I,P,I)
+    add=fn('add_pkg',I,P,P)
+    prepare=fn('trans_prepare',I,P,c.POINTER(P))
+    trans_release=fn('trans_release',I,P)
+    getadd=fn('trans_get_add',P,P); getremove=fn('trans_get_remove',P,P)
+    nextitem=fn('list_next',P,P); itemdata=fn('list_getdata',P,P)
+    def inventory(head):
+        out={}
+        while head:
+            pkg=itemdata(head)
+            if not pkg: raise RuntimeError('Null transaction package')
+            name=getname(pkg).decode(); version=getversion(pkg).decode()
+            if name in out: raise RuntimeError('Duplicate transaction package')
+            out[name]=version; head=nextitem(head)
+        return out
+    err=I(); h=initialize(root.encode(),dbpath.encode(),c.byref(err))
+    if not h: raise RuntimeError(strerror(err.value).decode())
+    initialized=False
+    def check(code):
+        if code!=0: raise RuntimeError(strerror(errno(h)).decode())
+    try:
+        archs=conf('Architecture')
+        if not archs: raise RuntimeError('No package architecture')
+        for arch in archs:
+            check(fn('option_add_architecture',I,P,S)(h,arch.encode()))
+        for key,method in [('IgnorePkg','option_add_ignorepkg'),('IgnoreGroup','option_add_ignoregroup')]:
+            for value in conf(key):
+                for word in value.split(): check(fn(method,I,P,S)(h,word.encode()))
+        dbs=[]
+        for repo in repos:
+            usage=set(' '.join(conf('--repo',repo,'Usage')).split())
+            if usage not in (set(),{'All'},{'Sync','Search','Install','Upgrade'}):
+                raise RuntimeError('Unsupported repository Usage: '+repo)
+            # Metadata-only handle: no download or commit. Actual pacman
+            # installation retains the normal configured signature policy.
+            db=register(h,repo.encode(),0)
+            if not db: raise RuntimeError('Cannot register repository '+repo)
+            check(dbvalid(db)); dbs.append(db)
+        selected={}
+        for name in sys.argv[1:]:
+            for db in dbs:
+                pkg=getpkg(db,name.encode())
+                if pkg: selected[name]=pkg; break
+            if name not in selected:
+                return answer('missing','Exact repository package not found: '+name)
+        # NEEDED | NOLOCK, not NODEPS or NOCONFLICTS.
+        check(init(h,(1<<13)|(1<<17))); initialized=True
+        check(sysupgrade(h,0))
+        planned=inventory(getadd(h))
+        for name,pkg in selected.items():
+            if planned.get(name)==getversion(pkg).decode(): continue
+            check(add(h,pkg))
+        details=P()
+        if prepare(h,c.byref(details))!=0:
+            detail=strerror(errno(h)).decode()
+            result=answer('conflict' if detail=='conflicting dependencies' else 'blocked',detail)
+        else:
+            adds=inventory(getadd(h)); removes=inventory(getremove(h))
+            for name,pkg in selected.items():
+                installed=getpkg(localdb(h),name.encode())
+                if name not in adds and (not installed or getversion(installed)!=getversion(pkg)):
+                    raise RuntimeError('Target skipped by transaction: '+name)
+            result=answer('removal' if removes else 'compatible','Prepared full-upgrade transaction',adds,removes)
+        if os.path.lexists(lock) or before!=fingerprint():
+            raise RuntimeError('Package databases changed while planning')
+        return result
+    finally:
+        if initialized: trans_release(h)
+        release(h)
+try:
+    result=planner_main()
+except Exception as e:
+    result=answer('blocked',str(e))
+print(json.dumps(result))
+'''
+
+def parse_dependency_plan(raw):
+    try: result=json.loads(raw)
+    except (ValueError,TypeError) as e: raise RuntimeError('Invalid dependency planner output') from e
+    if not isinstance(result,dict) or result.get('status') not in ('compatible','conflict','removal','missing','blocked') or not isinstance(result.get('detail'),str):
+        raise RuntimeError('Invalid dependency plan status')
+    for key in ('add','remove'):
+        rows=result.get(key)
+        if not isinstance(rows,dict) or not all(isinstance(k,str) and valid(k) and isinstance(v,str) and v and not any(c.isspace() for c in v) for k,v in rows.items()):
+            raise RuntimeError('Invalid dependency plan package inventory')
+    if (result['status']=='removal')!=bool(result['remove']):
+        raise RuntimeError('Inconsistent dependency plan removal inventory')
+    if result['status'] not in ('compatible','removal') and result['add']:
+        raise RuntimeError('Unexpected additions in failed dependency plan')
+    return result
+
+def dependency_plan(envs,name,targets,refresh=False):
+    container=ready_environment(envs,name); ident=environment_id(container)
+    with environment_box(container):
+        box('true')
+        if environment_id(container)!=ident: raise RuntimeError('Environment changed during dependency planning')
+        if refresh: box('sudo','pacman','-Sy')
+        before=package_versions()
+        result=sp.run(['podman','exec','--env','LC_ALL=C',container,'/usr/bin/python','-I','-c',ALPM_PLANNER,*targets],text=True,capture_output=True)
+        if result.returncode:
+            raise RuntimeError('Dependency planner unavailable in '+name+'; requires /usr/bin/python and supported libalpm (exit '+str(result.returncode)+')')
+        plan=parse_dependency_plan(result.stdout)
+        if before!=package_versions(): raise RuntimeError('Installed package inventory changed while planning')
+        if environment_id(container)!=ident: raise RuntimeError('Environment changed during dependency planning')
+    return plan
+
+def placement_candidates(envs,primary,targets):
+    wanted=set(targets); owners=[]
+    if wanted & set(primary.get('packages',[])): owners.append('default')
+    for name,entry in sorted(envs['environments'].items()):
+        if wanted & set(entry['packages']): owners.append(name)
+    if len(owners)>1:
+        raise RuntimeError('Requested targets belong to multiple environments; install or update them separately')
+    if owners: return owners,False
+    return ['default']+[name for name,entry in sorted(envs['environments'].items()) if entry['state']=='ready'],True
+
+def choose_placement(envs,primary,targets,planner):
+    candidates,allow_new=placement_candidates(envs,primary,targets)
+    for name in candidates:
+        plan=planner(name,targets); status=plan['status']
+        print('[PLAN] '+name+': '+status+' — '+plan['detail'],flush=True)
+        if status=='compatible': return name
+        if status not in ('conflict','removal'):
+            raise RuntimeError('Placement stopped: '+plan['detail']+'; not a confirmed conflict')
+    if not allow_new: raise RuntimeError('Existing package owner has a conflict; no duplicate environment created')
+    return None
+
+def plan_command(args):
+    name='default'
+    if args[:1]==['--env']:
+        if len(args)<3: raise RuntimeError('Usage: owo plan [--env NAME] PACKAGE...')
+        name=args[1]; args=args[2:]
+    if name!='default' and not valid_environment(name): raise RuntimeError('Invalid environment name')
+    targets=packages(args)
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        envs=environment_registry(environment_scope())
+        plan=dependency_plan(envs,name,targets)
+        print(json.dumps(dict(plan,environment=name,targets=targets),indent=2))
+
+def experimental_install(primary,targets):
+    if not sys.stdin.isatty(): raise RuntimeError('Experimental automatic placement requires an interactive terminal')
+    envs=environment_registry(environment_scope())
+    if set(targets)&NTSYNC_TARGETS:
+        raise RuntimeError('NTSync targets are not supported by experimental placement; use the normal install path')
+    name=choose_placement(envs,primary,targets,lambda n,t:dependency_plan(envs,n,t,refresh=True))
+    if name is None:
+        if shutil.disk_usage(STORE).free<2*1024**3:
+            raise RuntimeError('Insufficient OwOffload headroom for a new environment')
+        name='auto-'+os.urandom(6).hex()
+        print('[OwOffload] Confirmed incompatible placements; creating one independent environment '+name,flush=True)
+        create_environment(envs,name)
+        container=ready_environment(envs,name)
+        with environment_box(container):
+            if sp.run(['podman','exec',container,'test','-x','/usr/bin/python']).returncode!=0:
+                box('sudo','pacman','-Syu','--needed','--','python')
+        plan=dependency_plan(envs,name,targets,refresh=True)
+        if plan['status']!='compatible':
+            raise RuntimeError('New environment cannot resolve targets: '+plan['detail']+'; no further environments created')
+    print('[OwOffload] Selected environment: '+name,flush=True)
+    # Normal interactive pacman transaction, against refreshed metadata. Never
+    # retry an execution failure elsewhere. This is advisory, not an atomic
+    # guarantee that actual transaction decisions will match the plan.
+    if name=='default':
+        if local_packages() & NTSYNC_TARGETS and not ntsync_provided():
+            raise RuntimeError('NTSync provider requires repair; use normal installation path')
+        ensure_ntsync(targets)
+        box('sudo','pacman','-Su','--needed','--',*targets)
+        present=local_packages()
+        primary['packages']=sorted(set(primary['packages'])|(set(targets)&present)); save(primary)
+        sync(primary)
+    else:
+        container=ready_environment(envs,name)
+        with environment_box(container):
+            if local_packages() & NTSYNC_TARGETS and not ntsync_provided():
+                raise RuntimeError('NTSync provider requires repair; use named environment installation')
+        install_in_environment(envs,name,targets,refresh=False)
+        sync_environment_exports(envs,name)
 
 # Local software-only snapshots. No home/volume content is intentionally copied.
 # The source stays intact; restoration stages a separate named environment.
@@ -1719,6 +1946,8 @@ def main():
         environment_command(args); return
     if action=='env-exec':
         environment_exec(args); return
+    if action=='plan':
+        plan_command(args); return
     if action=='snapshot':
         snapshot_command(args); return
     if action=='flatpak':
@@ -1768,7 +1997,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -1781,6 +2010,11 @@ def main():
         setup_for_launch(); os.execvp('distrobox',['distrobox','enter',BOX])
     if action not in ('install','remove','search') and any(x in ('--host','--offload','-C:') for x in args): raise RuntimeError('Destination flags apply to install, remove and search')
     host,args=destination_args(args)
+    auto_isolate='--auto-isolate' in args
+    if auto_isolate:
+        if action!='install' or host: raise RuntimeError('--auto-isolate is only for offloaded repository installs')
+        args=[x for x in args if x!='--auto-isolate']
+        packages(args)
     if host:
         if action=='search': call('pacman','-Ss','--',*args); return
         if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')
@@ -1825,6 +2059,10 @@ def main():
             build_recipe(data,source); sync(data); return
         if action=='install':
             print('[OwOffload] Target: Arch software storage',flush=True)
+            if auto_isolate:
+                targets=packages(args)
+                if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+                experimental_install(data,targets); return
             if install_external(data,args): sync(data); return
             targets=packages(args)
             if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
