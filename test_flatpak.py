@@ -39,18 +39,48 @@ class FlatpakTests(unittest.TestCase):
         with patch.object(m,'mount_info',side_effect=self.info):
             self.assertEqual(m.flatpak_destination(self.data,True),'--system')
     def test_labels_and_install_routing(self):
-        with patch.object(m,'settings',return_value=self.data),patch.object(m.shutil,'which',return_value='/usr/bin/flatpak'),patch.object(m,'mount_info',side_effect=self.info),patch.object(m,'call',return_value='flathub\\n') as run:
+        with patch.object(m,'settings',return_value=self.data),patch.object(m,'persist_settings'),patch.object(m.shutil,'which',return_value='/usr/bin/flatpak'),patch.object(m,'mount_info',side_effect=self.info),patch.object(m,'call',return_value='flathub\\n') as run:
             # Real Flatpak prints one remote name per line.
             run.return_value='flathub\n'
             m.flatpak_command(['setup'])
-            self.assertEqual(run.call_args_list[-2:],[call('flatpak','remote-modify','--user','--title=OwOffload','flathub'),call('sudo','flatpak','remote-modify','--system','--title=Host','flathub')])
+            self.assertEqual(run.call_args_list[-2:],[call('sudo','flatpak','remote-modify','--system','--title=Host','flathub'),call('flatpak','remote-modify','--user','--title=OwOffload','flathub')])
             m.flatpak_command(['install','org.videolan.VLC'])
             run.assert_called_with('flatpak','install','--user','flathub','org.videolan.VLC')
-            m.flatpak_command(['install','-C:','org.videolan.VLC'])
-            run.assert_called_with('flatpak','install','--system','flathub','org.videolan.VLC')
+            for flag in ('--host','-C:'):
+                m.flatpak_command(['install',flag,'org.videolan.VLC'])
+                run.assert_called_with('flatpak','install','--system','flathub','org.videolan.VLC')
+            m.flatpak_command(['install','--offload','org.videolan.VLC'])
+            run.assert_called_with('flatpak','install','--user','flathub','org.videolan.VLC')
     def test_bad_app_id_rejected(self):
         with patch.object(m,'settings',return_value=self.data),patch.object(m.shutil,'which',return_value='/usr/bin/flatpak'),patch.object(m,'call') as run:
             with self.assertRaises(RuntimeError): m.flatpak_command(['install','--system'])
             run.assert_not_called()
+
+    def test_conflicting_destinations(self):
+        with self.assertRaisesRegex(RuntimeError,'Choose either'):
+            m.destination_args(['--host','--offload','vlc'])
+        self.assertEqual(m.destination_args(['--host','vlc']),(True,['vlc']))
+        self.assertEqual(m.destination_args(['-C:','vlc']),(True,['vlc']))
+        self.assertEqual(m.destination_args(['--offload','vlc']),(False,['vlc']))
+    def test_no_fallback_on_install(self):
+        self.expected.rmdir()
+        with patch.object(m,'settings',return_value=self.data),patch.object(m.shutil,'which',return_value='/usr/bin/flatpak'),patch.object(m,'call') as run:
+            with self.assertRaisesRegex(RuntimeError,'no local fallback'): m.flatpak_command(['install','org.videolan.VLC'])
+            run.assert_not_called()
+    def test_new_mount_units(self):
+        with patch.object(m,'call',return_value='home-test-.local-share-flatpak.mount\n'):
+            auto,unit,units=m.flatpak_units(self.expected,self.user,'offload')
+        self.assertEqual(auto,unit.removesuffix('.mount')+'.automount')
+        self.assertIn('Options=bind',units[unit])
+        self.assertIn('UUID=offload',next(v for k,v in units.items() if k.endswith('.service')))
+        compile(m.ROOT_FLATPAK_SETUP,'flatpak-root-setup','exec')
+        self.assertNotIn('/etc/fstab',m.ROOT_FLATPAK_SETUP)
+    def test_populated_local_repository_is_not_migrated(self):
+        self.user.unlink(); self.user.mkdir(); (self.user/'keep').write_text('original')
+        d=dict(self.data,storage_mode='isolated',image_backed=False)
+        with patch.object(m,'source_guard'),patch.object(m,'mount_info',return_value={'uuid':'offload','options':'rw'}),patch.object(m,'call') as run:
+            with self.assertRaisesRegex(RuntimeError,'migration must be explicit'): m.provision_flatpak(d)
+        self.assertEqual((self.user/'keep').read_text(),'original')
+        run.assert_not_called()
 
 if __name__=='__main__': unittest.main()

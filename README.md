@@ -23,6 +23,8 @@ This is a development implementation: new-machine runtime tests on SteamOS (incl
 ```sh
 owo setup
 owo install gcc
+owo install --host PACKAGE # optional native helper
+owo install --offload PACKAGE
 owo install aur:NAME
 owo install ./app.pkg.tar.zst
 owo install ./app.AppImage
@@ -44,7 +46,7 @@ owo logs 50
 owo version
 ```
 
-Package files and build inputs are installed into the chosen storage. AUR and local build recipes execute user-level code with access to the shared home directory: inspect recipes and their sources before approving. Applications are exported where possible; AppImages run with host compatibility requirements. The original optional `-C:` native SteamOS operations require the existing privileged `/home/.pkg-host/hostctl` helper; fresh setup does not install it, reconfigure Flatpak, or create a host package restoration service. The core container setup needs none of those.
+Package files and build inputs are installed into the chosen storage. AUR and local build recipes execute user-level code with access to the shared home directory: inspect recipes and their sources before approving. Applications are exported where possible; AppImages run with host compatibility requirements. The optional `--host` native SteamOS operations (`-C:` remains a compatibility alias) require the existing privileged `/home/.pkg-host/hostctl` helper; core setup does not install it or create a host package restoration service; Flatpak integration is explicitly enabled with `owo flatpak setup`. The core container setup needs none of those.
 
 ## Existing pkg/OwO installations and development
 
@@ -72,7 +74,7 @@ Users upgrading from 2.3 or 2.4 need to install the new manager once from a revi
 
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py test_exports.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py test_exports.py test_flatpak.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
 3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
@@ -82,7 +84,7 @@ Rollback: disable automatic updates and restore the previous executable atomical
 
 OwO checks the host and unprivileged container user can open `/dev/ntsync` before installing Wine, Wine Staging, yabridge, yabridgectl, winetricks or ntsync-autoload, and before upgrading containers that already have these packages or `owo-host-ntsync`. If `pacman -T NTSYNC-MODULE` is unsatisfied, OwO creates a metadata-only local package `owo-host-ntsync` inside the selected container. This avoids pulling an Arch kernel that the container cannot boot. Existing providers are respected. No signature policy, host module, permissions, device passthrough or kernel is changed. `owo doctor` reports device access and dependency status; repair does not fabricate a provider.
 
-If access is missing, fix host support or container device exposure before retrying. The check is targeted, not a general dependency resolver: unrelated packages that transitively introduce Wine and arbitrary AUR recipes may still need an explicit `owo install wine` first. Native `-C:` operations are unchanged.
+If access is missing, fix host support or container device exposure before retrying. The check is targeted, not a general dependency resolver: unrelated packages that transitively introduce Wine and arbitrary AUR recipes may still need an explicit `owo install wine` first. Native `--host` operations are unchanged.
 
 ## Shared application storage (2.6.1)
 
@@ -106,12 +108,15 @@ For an existing offloaded user Flatpak repository, run:
 owo flatpak setup
 owo flatpak status
 owo flatpak install org.videolan.VLC
-owo flatpak install -C: org.videolan.VLC
+owo flatpak install --host org.videolan.VLC
+owo flatpak install --offload org.videolan.VLC
 ```
 
-Discover displays the user Flathub source as **OwOffload (user)** and the system source as **Host**. Discover's default source can be selected in its Settings page. Both package operations are delegated to the native Flatpak command; application data under `~/.var/app` is unchanged. Setup only changes remote titles, not repositories or mounts. It checks that the user repository is the configured storage root's `Flatpak` directory and on the recorded writable filesystem, and that the system repository is on the native /var filesystem. It requires both existing Flathub remotes, and administrator authorization for the system remote title. The CLI refuses offload installs if the configured volume is unavailable. Native Discover still relies on the existing mount configuration.
+Discover displays the user Flathub source as **OwOffload (user)** and the system source as **Host**. Choose OwOffload as the default source in Discover Settings if it is not already selected. Both CLI destinations delegate to native Flatpak; `--offload` is explicit, and `--host` selects the native system installation. The old `-C:` flag is accepted for compatibility; conflicting flags are rejected for Arch and Flatpak commands. User application data under `~/.var/app` is unchanged.
 
-Legacy installations with the existing Flatpak bind mount are supported. Fresh isolated installations do not yet automatically provision or migrate Flatpak storage; set up and verify that mount separately before running this command. No existing application is moved or reinstalled.
+Existing legacy bind mounts are reused after verifying the filesystem UUID and directory identity. On a fresh isolated installation, explicit `owo flatpak setup` can provision a persistent systemd bind automount for an absent or empty user repository, create the user Flathub remote if missing, and apply the two titles. The root-owned empty mountpoint and source UUID dependency are intended to prevent accidental fallback. This requires administrator approval and an existing Host Flathub remote. Populated local repositories are not automatically migrated; no original files are removed. Existing mount units and fstab are not overwritten. Review mount and A/B update behavior on actual SteamOS before relying on it. Discover itself relies on the native mount infrastructure, not the OwO command guard.
+
+`owo flatpak status` verifies both destinations. Once configured, `owo doctor` checks their storage identities, without performing privileged repairs. Flatpak operations participate in the local operation lock and log. No package database or Discover backend is replaced.
 
 ### 2.6.4 — Incremental export reconciliation
 

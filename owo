@@ -474,6 +474,7 @@ def status():
         call('df','-h',STORAGE_ROOT)
         call('podman','ps','-a')
         print('Native host helper:', 'available' if Path(HOST).is_file() else 'not installed (optional)')
+        if settings().get('flatpak_configured'): flatpak_command(['status'])
         return
     bad=[]
     def report(label, ok, detail):
@@ -703,7 +704,7 @@ def import_program(data,name,source):
     except BaseException:
         for x in created: x.unlink(missing_ok=True)
         shutil.rmtree(dest); raise
-    print('[D:] Imported '+name+' -> '+str(dest))
+    print('[OwOffload] Imported '+name+' -> '+str(dest))
     if appimage and shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 def remove_portable(data,name):
     portable_guard(); dest,w,a=portable_paths(name)
@@ -771,6 +772,13 @@ def atomic_bytes(path,content,mode=0o600):
     finally:
         if os.path.lexists(tmp): os.unlink(tmp)
 
+# Destinations are explicit, independent of physical drive names.
+def destination_args(args):
+    host=any(x in ('--host','-C:') for x in args)
+    offload='--offload' in args
+    if host and offload: raise RuntimeError('Choose either --host or --offload, not both')
+    return host,[x for x in args if x not in ('--host','--offload','-C:')]
+
 # Flatpak remains a native host package manager. Never label an unverified
 # installation as offloaded, and never fall back to a different destination.
 def flatpak_paths():
@@ -786,7 +794,7 @@ def flatpak_destination(data, host=False):
     if host:
         info=mount_info(system)
         native=mount_info(Path('/var'))
-        if not info.get('uuid') or info['uuid']!=native.get('uuid') or info['uuid']==data.get('storage_uuid') or 'rw' not in info['options'].split(','):
+        if not info.get('uuid') or info['uuid']!=native.get('uuid') or info.get('target')!=native.get('target') or 'rw' not in info['options'].split(','):
             raise RuntimeError('Cannot verify native Host Flatpak storage')
         return '--system'
     uuid=data.get('storage_uuid')
@@ -806,29 +814,129 @@ def flatpak_destination(data, host=False):
         raise RuntimeError('OwOffload Flatpak storage unavailable; no local fallback') from e
     return '--user'
 
+def flatpak_units(source,target,uuid):
+    unit=call('systemd-escape','--path','--suffix=mount',target,capture=True).strip()
+    auto=unit.removesuffix('.mount')+'.automount'
+    check='owo-flatpak-source-'+str(os.getuid())+'.service'
+    return auto,unit,{
+        check:'[Unit]\nDescription=Verify OwOffload Flatpak filesystem\nDefaultDependencies=no\nConflicts=shutdown.target\nBefore=shutdown.target\nRequiresMountsFor='+systemd_arg(source)+'\n[Service]\nType=oneshot\nExecStart=/usr/bin/findmnt --noheadings --raw --target '+systemd_arg(source)+' --source '+systemd_arg('UUID='+uuid)+'\n',
+        unit:'[Unit]\nDescription=OwOffload user Flatpak storage\nRequires='+check+'\nAfter='+check+'\nRequiresMountsFor='+systemd_arg(source)+'\n[Mount]\nWhat='+systemd_path(source)+'\nWhere='+systemd_path(target)+'\nType=none\nOptions=bind\nTimeoutSec=30\n',
+        auto:'[Unit]\nDescription=OwOffload Flatpak automount\n[Automount]\nWhere='+systemd_path(target)+'\n[Install]\nWantedBy=local-fs.target\n'}
+
+# Explicit Flatpak setup only; do not migrate populated repositories or
+# replace existing systemd/fstab infrastructure.
+ROOT_FLATPAK_SETUP='''
+import json, os, pwd, stat, subprocess as sp, sys
+from pathlib import Path
+uid=int(os.environ['SUDO_UID']); pw=pwd.getpwuid(uid)
+source,target,uuid,auto,unit,units=json.loads(sys.argv[1])
+source=Path(source); target=Path(target)
+if target!=Path(pw.pw_dir)/'.local/share/flatpak' or target.parent.resolve()!=target.parent:
+    raise SystemExit('Unsafe Flatpak mount target')
+if not target.parent.is_dir() or target.parent.stat().st_uid!=uid:
+    raise SystemExit('Unexpected Flatpak mount parent')
+if source.resolve()!=source or not source.is_dir() or source.stat().st_uid!=uid:
+    raise SystemExit('Unsafe Flatpak source')
+sp.run(['/usr/bin/findmnt','--noheadings','--raw','--target',str(source),'--source','UUID='+uuid],check=True,stdout=sp.DEVNULL)
+base=Path('/etc/systemd/system')
+keepdir=Path('/etc/atomic-update.conf.d'); keepdir.mkdir(exist_ok=True)
+keep=keepdir/('96-owo-flatpak-'+str(uid)+'.conf')
+files={base/name:content for name,content in units.items()}
+files[keep]=''.join(str(p)+'\\n' for p in files)+str(base/'local-fs.target.wants'/auto)+'\\n'
+for name in units:
+    r=sp.run(['/usr/bin/systemctl','show','-p','LoadState','--value',name],capture_output=True,text=True)
+    if r.stdout.strip()!='not-found':
+        raise SystemExit('Existing or unknown mount infrastructure: '+name)
+if any(os.path.lexists(p) for p in files) or os.path.lexists(base/'local-fs.target.wants'/auto):
+    raise SystemExit('Existing Flatpak mount infrastructure; refusing to overwrite')
+if os.path.lexists(target):
+    if target.is_symlink() or not target.is_dir() or target.stat().st_uid!=uid or any(target.iterdir()):
+        raise SystemExit('Existing Flatpak repository; no automatic migration performed')
+    oldmode=stat.S_IMODE(target.stat().st_mode)
+    oldgid=target.stat().st_gid
+    target.rmdir()
+else: oldmode=None
+made=[]
+try:
+    target.mkdir(mode=0o000) # fail closed even if the automount is not running
+    for p,content in files.items():
+        fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+        made.append(p)
+        with os.fdopen(fd,'w') as f: f.write(content)
+    sp.run(['/usr/bin/systemctl','daemon-reload'],check=True)
+    sp.run(['/usr/bin/systemctl','enable','--now',auto],check=True)
+    sp.run(['/usr/bin/systemctl','start',unit],check=True)
+except BaseException:
+    sp.run(['/usr/bin/systemctl','stop',unit,auto],check=False)
+    sp.run(['/usr/bin/systemctl','disable',auto],check=False)
+    # Never remove a directory or unit when the mount is still present.
+    r=sp.run(['/usr/bin/findmnt','--mountpoint',str(target)],stdout=sp.DEVNULL)
+    if r.returncode==1:
+        for p in reversed(made): p.unlink(missing_ok=True)
+        sp.run(['/usr/bin/systemctl','daemon-reload'],check=False)
+        if target.is_dir(): target.rmdir()
+        if oldmode is not None:
+            target.mkdir(mode=oldmode); os.chown(target,uid,oldgid); target.chmod(oldmode)
+    raise
+'''
+
+def provision_flatpak(data):
+    if data.get('storage_mode')!='isolated':
+        raise RuntimeError('Legacy Flatpak mount is missing; restore the existing mount instead of replacing it')
+    source_guard(data)
+    root=Path(data['storage_root'])
+    with os.scandir(root): pass
+    info=mount_info(root,exact=data['image_backed'])
+    if info.get('uuid')!=data['storage_uuid'] or 'rw' not in info['options'].split(','):
+        raise RuntimeError('OwOffload filesystem unavailable')
+    user,_=flatpak_paths()
+    user.parent.mkdir(parents=True,exist_ok=True)
+    if user.is_symlink() or (user.exists() and (not user.is_dir() or any(user.iterdir()))):
+        raise RuntimeError('Existing local Flatpak repository; migration must be explicit, no data moved')
+    source=root/'Flatpak'
+    if source.is_symlink() or (source.exists() and not source.is_dir()):
+        raise RuntimeError('Unsafe Flatpak storage path')
+    source.mkdir(mode=0o700,exist_ok=True)
+    if mount_info(source).get('uuid')!=data['storage_uuid']:
+        raise RuntimeError('Flatpak source escaped the configured filesystem')
+    auto,unit,units=flatpak_units(source,user,data['storage_uuid'])
+    print('[FLATPAK] Administrator authorization is required to configure the persistent offload mount.',flush=True)
+    call('sudo','/usr/bin/python3','-I','-c',ROOT_FLATPAK_SETUP,json.dumps([str(source),str(user),data['storage_uuid'],auto,unit,units]))
+    flatpak_destination(data)
+
+def flatpak_remotes(scope):
+    return {name.strip() for name in call('flatpak','remotes',scope,'--columns=name',capture=True).splitlines()}
+
 def flatpak_command(args):
     if not shutil.which('flatpak'): raise RuntimeError('Flatpak is not installed on the host')
     data=settings()
     if args==['setup']:
-        # Check both destinations and remotes before changing either title.
-        for host in (False,True):
-            scope=flatpak_destination(data,host)
-            names=call('flatpak','remotes',scope,'--columns=name',capture=True).splitlines()
-            if 'flathub' not in [name.strip() for name in names]:
-                raise RuntimeError('Flathub is missing from '+scope+'; configure it in Discover first')
-        call('flatpak','remote-modify','--user','--title=OwOffload','flathub')
+        flatpak_destination(data,True)
+        if 'flathub' not in flatpak_remotes('--system'):
+            raise RuntimeError('Host Flathub remote missing; configure it in Discover first')
+        try: flatpak_destination(data)
+        except (RuntimeError,OSError,sp.CalledProcessError): provision_flatpak(data)
+        if 'flathub' not in flatpak_remotes('--user'):
+            call('flatpak','remote-add','--user','--if-not-exists','flathub','https://flathub.org/repo/flathub.flatpakrepo')
         call('sudo','flatpak','remote-modify','--system','--title=Host','flathub')
-        print('[FLATPAK] OwOffload (user) and Host labels configured. Reopen Discover.')
+        call('flatpak','remote-modify','--user','--title=OwOffload','flathub')
+        data['flatpak_configured']=True; persist_settings(data)
+        print('[FLATPAK] OwOffload (user) and Host labels configured. Reopen Discover and select OwOffload as the default source.')
         return
     if args==['status']:
+        errors=[]
         for host in (False,True):
-            scope=flatpak_destination(data,host)
-            print(('Host' if host else 'OwOffload')+' '+scope+': verified',flush=True)
+            label='Host' if host else 'OwOffload'
+            try:
+                scope=flatpak_destination(data,host)
+                print(label+' '+scope+': verified',flush=True)
+            except (RuntimeError,OSError,sp.CalledProcessError) as e:
+                errors.append(label); print(label+': '+str(e),file=sys.stderr)
+        if errors: raise RuntimeError('Unavailable Flatpak destinations: '+', '.join(errors))
         return
     if not args or args[0]!='install':
-        raise RuntimeError('Usage: owo flatpak setup | status | install [-C:] APP_ID...')
-    host='-C:' in args[1:]
-    targets=[x for x in args[1:] if x!='-C:']
+        raise RuntimeError('Usage: owo flatpak setup | status | install [--host|--offload] APP_ID...')
+    host,targets=destination_args(args[1:])
     if not targets or any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*(?:[.][A-Za-z0-9_-]+){2,}',x) for x in targets):
         raise RuntimeError('Specify one or more Flatpak application IDs')
     scope=flatpak_destination(data,host)
@@ -951,7 +1059,7 @@ def nightly_update():
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -1075,6 +1183,11 @@ def doctor(args):
         if not ISOLATED and Path(HOST).is_file():
             result=sp.run(['systemctl','is-active','pkg-host-restore.timer'],capture_output=True,text=True)
             report('Native host restore timer',result.returncode==0,result.stdout.strip() or 'inactive; inspect with systemctl status pkg-host-restore.timer')
+        if d.get('flatpak_configured'):
+            for host in (False,True):
+                label='Flatpak Host' if host else 'Flatpak OwOffload'
+                try: report(label,True,flatpak_destination(d,host)+' verified')
+                except (RuntimeError,OSError,sp.CalledProcessError) as e: report(label,False,str(e))
         if repair: print('Known package exports refreshed. No packages or containers were reinstalled.')
         finish()
 
@@ -1085,7 +1198,10 @@ def logged_main():
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
-        details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':'-C:' in sys.argv[2:]}
+        details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
+    if action=='flatpak':
+        details={'host':any(x in ('--host','-C:') for x in sys.argv[3:])}
+        if len(sys.argv)>2 and sys.argv[2] in ('setup','status','install'): details['subcommand']=sys.argv[2]
     started=time.monotonic(); operation_event(action,'start',**details)
     try: result=main()
     except BaseException as e:
@@ -1152,7 +1268,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [-C:] APP_ID...'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -1163,7 +1279,8 @@ def main():
         setup_for_launch(); os.execvp('distrobox',['distrobox','enter',BOX,'--',*args])
     if action=='shell':
         setup_for_launch(); os.execvp('distrobox',['distrobox','enter',BOX])
-    host='-C:' in args; args=[x for x in args if x!='-C:']
+    if action not in ('install','remove','search') and any(x in ('--host','--offload','-C:') for x in args): raise RuntimeError('Destination flags apply to install, remove and search')
+    host,args=destination_args(args)
     if host:
         if action=='search': call('pacman','-Ss','--',*args); return
         if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')
@@ -1207,7 +1324,7 @@ def main():
             if source.name!='PKGBUILD' or not source.is_file(): raise RuntimeError('No PKGBUILD found')
             build_recipe(data,source); sync(data); return
         if action=='install':
-            print('[D:] Target: Arch software storage',flush=True)
+            print('[OwOffload] Target: Arch software storage',flush=True)
             if install_external(data,args): sync(data); return
             targets=packages(args)
             if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
