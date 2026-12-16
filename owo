@@ -1,0 +1,513 @@
+#!/usr/bin/python3
+import fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
+from pathlib import Path
+H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
+VERSION = '2.3.0'
+REPO='Phsphorus/OwO-Manager'
+CONFIG=H/'.config/owo/config.json'
+EXE=H/'.local/bin/owo'
+UUID=None
+STATE=H/'.local/state/pkg'; BIN=H/'.local/share/arch-apps/bin'; APPS=H/'.local/share/applications'
+MAN=STATE/'exports.json'; HOST='/home/.pkg-host/hostctl'
+NAME=re.compile(r'[A-Za-z0-9@_+][A-Za-z0-9@._+-]*\Z')
+MARK='# pkg-managed arch-apps\n'
+def call(*args, capture=False):
+    return sp.run([str(x) for x in args],check=True,text=True,stdout=sp.PIPE if capture else None).stdout
+
+def box(*args): return call('distrobox','enter',BOX,'--',*args)
+def capture(*args): return call('podman','exec',BOX,*args,capture=True)
+def guard():
+    if not UUID: raise RuntimeError('Storage not configured; run owo config storage-uuid UUID after setting up HDD mounts.')
+    list(STORE.iterdir())
+    if call('findmnt','-n','-o','UUID','-T',STORE,capture=True).strip()!=UUID: raise RuntimeError('HDD software volume unavailable')
+def start(): guard(); box('true')
+def save(data):
+    fd,tmp=tempfile.mkstemp(dir=STATE)
+    with os.fdopen(fd,'w') as f: json.dump(data,f,indent=2); f.write('\n')
+    os.replace(tmp,MAN)
+def valid(name): return bool(NAME.fullmatch(name))
+def packages(args):
+    if not args or not all(valid(x) for x in args): raise RuntimeError('Use exact package names, no package groups or options.')
+    return args
+
+def local_packages(): return set(capture('pacman','-Qq').splitlines())
+def write_new(p,text):
+    with p.open('x') as f: f.write(text)
+    p.chmod(0o755)
+def legacy(p):
+    if p.is_symlink() or not p.is_file() or p.stat().st_size>4096: return False
+    txt=p.read_text(errors='replace')
+    return txt==f'#!/bin/bash\nexec "$HOME/.local/bin/pkg" run /usr/bin/{p.name} "$@"\n'
+def wrapper(p): return p.is_file() and not p.is_symlink() and p.stat().st_size<4096 and MARK in p.read_text(errors='replace')
+def sync(data):
+    present=local_packages(); wanted=set(data['packages']) & present
+    # Keep the explicitly selected package registry even if an external removal occurred.
+    desired_bin={}; desired_app={}
+    for package in sorted(wanted):
+        files=capture('/bin/bash','-c', '''set -e; files=$(pacman -Qlq -- "$1"); while IFS= read -r f; do
+case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
+/usr/share/applications/*.desktop) [[ -f "$f" ]] && printf 'A\\t%s\\n' "$f";; esac
+ done <<< "$files"; exit 0''','bash',package)
+        for line in files.splitlines():
+            kind,sep,path=line.partition('\t'); name=Path(path).name
+            if not sep or not valid(name): continue
+            if kind=='B' and path=='/usr/bin/'+name: desired_bin[name]=path
+            if kind=='A' and path=='/usr/share/applications/'+name: desired_app['arch-apps-'+name]=path
+    BIN.mkdir(parents=True,exist_ok=True); APPS.mkdir(parents=True,exist_ok=True)
+    # Dedicated generated bin directory: only remove recognizable pkg wrappers.
+    for p in BIN.iterdir():
+        if p.name not in desired_bin and (wrapper(p) or legacy(p)):
+            p.unlink(); print('[UNEXPORT]',p.name)
+    # Adopt the one manually exported htop launcher from the earlier setup, if recognized.
+    old=H/'.local/bin/htop'
+    if old.is_file() and not old.is_symlink() and old.stat().st_size<16384:
+        txt=old.read_text(errors='replace')
+        if '# distrobox_binary' in txt and 'arch-apps' in txt and '/usr/bin/htop' in txt:
+            backup=STATE/'htop.manual-backup'
+            if not backup.exists(): old.rename(backup)
+    cleanpath=os.pathsep.join(x for x in os.environ.get('PATH','').split(os.pathsep) if x and Path(x)!=BIN)
+    for name,path in desired_bin.items():
+        p=BIN/name
+        if shutil.which(name,path=cleanpath):
+            if wrapper(p) or legacy(p): p.unlink()
+            continue
+        text='#!/bin/bash\n'+MARK+'exec "$HOME/.local/bin/owo" run '+shlex.quote(path)+' "$@"\n'
+        if wrapper(p) or legacy(p):
+            if p.read_text()!=text: p.write_text(text); p.chmod(0o755)
+        elif not os.path.lexists(p): write_new(p,text); print('[EXPORT]',name)
+        else: print('[SKIP] unmanaged executable:',p,file=sys.stderr)
+    # Track only desktop files created by this manager. Never use distrobox-export --delete,
+    # which can also delete unrelated same-name launchers/icons on some releases.
+    managed=set(data['apps'])
+    for name in sorted(managed-set(desired_app)):
+        p=APPS/name
+        if valid(name) and name.startswith('arch-apps-') and p.is_file() and not p.is_symlink():
+            txt=p.read_text(errors='replace')
+            if 'X-Pkg-Managed=arch-apps' in txt:
+                p.unlink(); print('[UNEXPORT APP]',name)
+        managed.discard(name)
+    for name,path in desired_app.items():
+        p=APPS/name
+        if os.path.lexists(p):
+            if p.is_symlink() or not p.is_file() or 'X-Pkg-Managed=arch-apps' not in p.read_text(errors='replace'):
+                print('[SKIP] unmanaged desktop file:',p,file=sys.stderr); continue
+        # Distrobox handles Exec, icons, and desktop integration.
+        try:
+            box('distrobox-export','--app',path)
+            if not p.is_file() or p.is_symlink(): raise RuntimeError('Unexpected Distrobox desktop export path')
+            text=p.read_text(); text=text.replace('[Desktop Entry]\n','[Desktop Entry]\nX-Pkg-Managed=arch-apps\n',1)
+            if 'X-Pkg-Managed=arch-apps' not in text: raise RuntimeError('Invalid desktop entry')
+            p.write_text(text); managed.add(name); print('[EXPORT APP]',name)
+        except (sp.CalledProcessError,RuntimeError) as e: print('[WARN] desktop export:',e,file=sys.stderr)
+    data['apps']=sorted(managed); save(data)
+    if shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+def status():
+    bad=[]
+    def report(label, ok, detail):
+        print(f"[{'OK' if ok else 'CHECK'}] {label}: {detail}",flush=True)
+        if not ok: bad.append(label)
+    def cmd(*argv):
+        return sp.run([str(x) for x in argv],text=True,capture_output=True)
+    def out(*argv):
+        r=cmd(*argv)
+        return r.stdout.strip() if r.returncode==0 else ''
+    def mount(label, path, uuid, fsroot=None, mode=None):
+        try:
+            with os.scandir(path): pass  # trigger any configured automount
+        except OSError as e:
+            report(label,False,str(e)); return False
+        # Use an exact mountpoint, not a parent filesystem. Ignore autofs layer.
+        r=out('findmnt','-rn','-o','UUID,FSROOT,FSTYPE,OPTIONS','--mountpoint',path)
+        rows=[line.split(None,3) for line in r.splitlines()]
+        ok=any(len(row)==4 and row[0]==uuid and row[2]!='autofs' and
+               (fsroot is None or row[1]==fsroot) and
+               (mode is None or mode in row[3].split(',')) for row in rows)
+        report(label,ok,str(path)+' | '+out('findmnt','-rn','-o','SOURCE,FSTYPE','--mountpoint',path).replace('\n','; '))
+        return ok
+    print(f'=== OwO {VERSION} | SteamOS software infrastructure ===',flush=True)
+    print('Automatic manager updates:', 'enabled' if settings()['auto_update'] else 'disabled')
+    for item in settings().get('extra_mounts',[]):
+        mount(item['label'],Path(item['path']),item['uuid'],mode=item['mode'])
+    image=mount('Software image','/var/mnt/Linux',UUID,'/',mode='rw')
+    storage=mount('Podman storage',STORE,UUID,'/Containers/storage',mode='rw')
+    flat=mount('User Flatpak',H/'.local/share/flatpak',UUID,'/Flatpak',mode='rw')
+    root=out('steamos-readonly','status') or out('sudo','-n','steamos-readonly','status')
+    if root not in ('enabled','disabled'):
+        prop=out('btrfs','property','get','-ts','/','ro')
+        root={'ro=true':'enabled','ro=false':'disabled'}.get(prop,'unknown; run sudo steamos-readonly status')
+    report('Root protection',root=='enabled',root)
+    for what in ('is-enabled','is-active'):
+        result=out('systemctl',what,'pkg-host-restore.timer')
+        report('Host restore timer '+what,result==('enabled' if what=='is-enabled' else 'active'),result or 'not '+what[3:])
+    for name,expected in [('90-pkg-host.conf','/etc/systemd/system/pkg-host-restore.service'),('91-storage-offload.conf','/etc/fstab')]:
+        p=Path('/etc/atomic-update.conf.d')/name
+        report('A/B keep rule '+name,p.is_file() and expected in p.read_text().splitlines(),str(p))
+    for unit in (f'home-{H.name}-.local-share-containers-storage.automount',f'home-{H.name}-.local-share-flatpak.automount','var-mnt-Linux.mount'):
+        state=out('systemctl','show','-p','LoadState','--value',unit)
+        report('Mount unit',state=='loaded',unit+' '+state)
+    print('\n=== Capacity ===',flush=True)
+    call('df','-h','/','/home',*(['/mnt/Linux'] if image else []))
+    if storage:
+        print('\n=== Containers ===',flush=True)
+        r=cmd('podman','ps','-a','--format','{{.Names}}  {{.Status}}')
+        report('Podman query',r.returncode==0,r.stdout.strip().replace('\n','; ') or r.stderr.strip() or 'no containers')
+    if flat:
+        print('\n=== User Flatpaks ===',flush=True)
+        r=cmd('flatpak','--user','list','--app','--columns=application')
+        report('Flatpak query',r.returncode==0,r.stdout.strip().replace('\n','; ') or r.stderr.strip() or 'none')
+    data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[],'apps':[]}
+    print('\nTracked HDD packages: '+(', '.join(data['packages']) or 'none'))
+    print('Imported programs: '+(', '.join(sorted(data.get('portable',{}))) or 'none'))
+    print('Managed KDE launchers: '+str(len(data['apps'])))
+    print('Managed CLI launchers: '+str(sum(wrapper(p) for p in BIN.iterdir()) if BIN.is_dir() else 0))
+    print('Host manifest (sudo required): owo host-list')
+    print('Last restoration log: journalctl -u pkg-host-restore.service -n 20 --no-pager')
+    print('A/B and cold-boot persistence still require real-world verification.')
+    if bad: raise RuntimeError('Health checks needing attention: '+', '.join(bad))
+    print('All local health checks passed.')
+
+
+# External software stays in the HDD-backed container or portable app directory.
+PORTABLE=Path('/mnt/Linux/Applications/pkg-managed')
+INPUTS='/usr/local/share/pkg-inputs'
+PACKAGE_FILE=re.compile(r'.+\.pkg\.tar(?:\.(?:zst|xz|gz|bz2|lz4|lrz|lzo|Z))?\Z')
+PMARK='# pkg-managed portable\n'
+def rootbox(*args, capture=False):
+    return call('podman','exec','--user','0',BOX,*args,capture=capture)
+def track(data,names):
+    present=local_packages()
+    if not names or not all(valid(n) for n in names) or not set(names)<=present:
+        raise RuntimeError('External package installation could not be verified')
+    data['packages']=sorted(set(data['packages'])|set(names)); save(data)
+def stage():
+    rootbox('install','-d','-m','0755',INPUTS)
+    d=rootbox('mktemp','-d',INPUTS+'/job.XXXXXXXX',capture=True).strip()
+    if not re.fullmatch(re.escape(INPUTS)+r'/job\.[A-Za-z0-9]+',d):
+        raise RuntimeError('Invalid staging path')
+    rootbox('chown',f'{os.getuid()}:{os.getgid()}',d)
+    return d
+def cp_into(source,dest):
+    call('podman','cp',str(source),BOX+':'+dest)
+def cleanup_stage(d):
+    rootbox('rm','-rf','--',d)
+def package_names(paths):
+    rows=[capture('pacman','-Qp','--',x).strip().split() for x in paths]
+    if not all(len(row)==2 for row in rows): raise RuntimeError('Unexpected pacman archive metadata')
+    names=[row[0] for row in rows]
+    if not names or not all(valid(n) for n in names): raise RuntimeError('Invalid archive package names')
+    return names
+def install_archives(data,files):
+    d=stage()
+    try:
+        paths=[]
+        for i,f in enumerate(files):
+            dest=d+'/'+str(i)+'-'+f.name
+            cp_into(f,dest); paths.append(dest)
+            sig=Path(str(f)+'.sig')
+            if sig.is_file(): cp_into(sig,dest+'.sig')
+        names=package_names(paths)
+        if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+        print('[LOCAL] '+', '.join(names),flush=True)
+        box('sudo','pacman','-Syu')
+        box('sudo','pacman','-U','--',*paths)
+        track(data,names)
+    finally: cleanup_stage(d)
+def build_recipe(data,source,aur=False):
+    # Work inside the container, never in a host-owned build environment.
+    box('sudo','pacman','-Syu','--needed','base-devel','git')
+    d=stage(); work=d+'/recipe'; out=d+'/out'
+    try:
+        box('mkdir','-p',out)
+        if aur:
+            box('git','clone','--','https://aur.archlinux.org/'+source+'.git',work)
+        else:
+            rootbox('mkdir','-p',work)
+            cp_into(str(source.parent)+'/.',work)
+            rootbox('chown','-hR',f'{os.getuid()}:{os.getgid()}',work)
+        print('[REVIEW] Recipe files (inspect other scripts before approving):',flush=True)
+        box('ls','-la',work)
+        box('cat',work+'/PKGBUILD')
+        print('Build recipes execute code as your user and may access your shared home.',flush=True)
+        if input('Trust this recipe and build/install its packages? [y/N] ').strip().lower()!='y':
+            raise RuntimeError('Build declined')
+        box('/bin/bash','-ec','test "$(id -u)" != 0; cd "$1"; export PKGDEST="$2"; makepkg --syncdeps --cleanbuild --log','bash',work,out)
+        paths=capture('find',out,'-maxdepth','1','-type','f','-printf','%p\n').splitlines()
+        paths=sorted(x for x in paths if PACKAGE_FILE.fullmatch(Path(x).name))
+        names=package_names(paths)
+        if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+        box('sudo','pacman','-U','--',*paths)
+        track(data,names)
+    except BaseException:
+        print('[KEEP] Build files/logs in arch-apps:'+d,file=sys.stderr); raise
+    else:
+        print('[KEEP] Built packages and logs in arch-apps:'+d)
+def portable_guard():
+    guard()
+    if call('findmnt','-n','-o','UUID','-T','/mnt/Linux',capture=True).strip()!=UUID:
+        raise RuntimeError('HDD application volume unavailable')
+def portable_paths(name):
+    if not valid(name): raise RuntimeError('Invalid program name')
+    return PORTABLE/name,H/'.local/bin'/name,APPS/('pkg-portable-'+name+'.desktop')
+def import_program(data,name,source):
+    portable_guard(); dest,wrapper_path,desktop=portable_paths(name)
+    src=Path(source).expanduser().resolve(strict=True)
+    if not src.is_file(): raise RuntimeError('Import requires a regular file')
+    if name in local_packages() or name in data.get('portable',{}) or shutil.which(name) or any(os.path.lexists(x) for x in (dest,wrapper_path,desktop,BIN/name)):
+        raise RuntimeError('Program name already exists; choose a different name or remove the previous import')
+    if src.name.lower().endswith(('.deb','.rpm','.tar','.tar.gz','.tar.xz','.tar.zst','.zip','.exe','.msi','.run')) or PACKAGE_FILE.fullmatch(src.name):
+        raise RuntimeError('Import accepts standalone Linux executables/AppImages, not installers or archives')
+    with src.open('rb') as f: head=f.read(16)
+    if not (head.startswith(b'\x7fELF') or head.startswith(b'#!')):
+        raise RuntimeError('Not a Linux ELF executable or shebang script')
+    appimage=src.suffix.lower()=='.appimage'
+    if appimage and head[8:10]!=b'AI': raise RuntimeError('Not an AppImage runtime')
+    PORTABLE.mkdir(parents=True,exist_ok=True); wrapper_path.parent.mkdir(parents=True,exist_ok=True); APPS.mkdir(parents=True,exist_ok=True)
+    dest.mkdir(); created=[]
+    try:
+        filename='program.AppImage' if appimage else 'program'
+        shutil.copyfile(src,dest/filename); (dest/filename).chmod(0o755)
+        write_new(wrapper_path,'#!/bin/bash\n'+PMARK+'exec "$HOME/.local/bin/owo" launch '+shlex.quote(name)+' "$@"\n'); created.append(wrapper_path)
+        if appimage:
+            with desktop.open('x') as f:
+                f.write('[Desktop Entry]\nType=Application\nName='+name+'\nExec="'+str(wrapper_path)+'" %F\nIcon=application-x-executable\nTerminal=false\nX-Pkg-Managed=portable\n')
+            created.append(desktop)
+        data.setdefault('portable',{})[name]=filename; save(data)
+    except BaseException:
+        for x in created: x.unlink(missing_ok=True)
+        shutil.rmtree(dest); raise
+    print('[D:] Imported '+name+' -> '+str(dest))
+    if appimage and shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+def remove_portable(data,name):
+    portable_guard(); dest,w,a=portable_paths(name)
+    if name not in data.get('portable',{}): raise RuntimeError('Not a managed imported program: '+name)
+    if dest.is_symlink() or not dest.is_dir(): raise RuntimeError('Portable app directory missing or unsafe')
+    for path,marker in ((w,PMARK),(a,'X-Pkg-Managed=portable')):
+        if os.path.lexists(path):
+            if path.is_symlink() or not path.is_file() or path.stat().st_size>8192 or marker not in path.read_text(errors='replace'):
+                raise RuntimeError('Refusing to delete unmanaged launcher: '+str(path))
+    shutil.rmtree(dest)
+    for path in (w,a): path.unlink(missing_ok=True)
+    del data['portable'][name]; save(data); print('[UNIMPORT]',name)
+    if shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+def launch_portable(args):
+    if not args: raise RuntimeError('Usage: owo launch NAME [ARGS...]')
+    portable_guard(); name,*rest=args
+    dest,_,_=portable_paths(name); data=json.loads(MAN.read_text())
+    file=data.get('portable',{}).get(name)
+    if file not in ('program','program.AppImage'): raise RuntimeError('Unknown portable app: '+name)
+    path=dest/file
+    if dest.is_symlink() or path.is_symlink() or not path.is_file(): raise RuntimeError('Imported program missing or unsafe')
+    os.execv(str(path),[str(path),*rest])
+def install_external(data,args):
+    if not args: raise RuntimeError('Specify a package or file')
+    if all(x.startswith('aur:') for x in args):
+        for x in args: build_recipe(data,packages([x[4:]])[0],aur=True)
+        return True
+    if any(x.startswith('aur:') for x in args): raise RuntimeError('Install AUR targets separately from repository targets')
+    candidates=[Path(x).expanduser() for x in args]
+    isfile=[x.is_file() for x in candidates]
+    if any(isfile) or any('/' in x or x.startswith('.') or PACKAGE_FILE.fullmatch(x) or x.lower().endswith('.appimage') for x in args):
+        if not all(isfile): raise RuntimeError('File not found or mixed file/package targets')
+        files=[x.resolve(strict=True) for x in candidates]
+        if all(PACKAGE_FILE.fullmatch(x.name) for x in files): install_archives(data,files); return True
+        if len(files)==1 and files[0].name=='PKGBUILD': build_recipe(data,files[0]); return True
+        if len(files)==1 and files[0].suffix.lower()=='.appimage': import_program(data,files[0].stem,files[0]); return True
+        raise RuntimeError('Unsupported package file; use owo import NAME FILE for a standalone executable or owo build PATH/PKGBUILD for source')
+    return False
+
+
+# The update channel is deliberately separate from Arch package updates.
+# Trust root: the public GitHub repository and HTTPS; digest checks detect mismatched assets,
+# not a compromised maintainer account. No root privilege or remote shell installer is used.
+INTERVAL=86400
+MAX_ASSET=2*1024*1024
+
+def settings():
+    data={'auto_update':True,'storage_uuid':None}
+    if CONFIG.exists():
+        raw=json.loads(CONFIG.read_text())
+        if not isinstance(raw,dict): raise RuntimeError('Invalid OwO configuration')
+        data.update(raw)
+    if type(data['auto_update']) is not bool: raise RuntimeError('Invalid auto_update configuration')
+    return data
+
+def atomic_bytes(path,content,mode=0o600):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),mode); f.write(content); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.lexists(tmp): os.unlink(tmp)
+
+def configure(args):
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        data=settings()
+        if not args:
+            print(json.dumps(data,indent=2)); return
+        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | storage-uuid UUID')
+        key,value=args
+        if key=='auto-update' and value in ('on','off'):
+            data['auto_update']=value=='on'
+        elif key=='storage-uuid' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
+            data['storage_uuid']=value
+        else: raise RuntimeError('Invalid configuration option')
+        atomic_bytes(CONFIG,(json.dumps(data,indent=2)+'\n').encode())
+        print(f'[CONFIG] {key} = {value}')
+
+def semver(value):
+    if not isinstance(value,str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',value): raise RuntimeError('Invalid stable version')
+    return tuple(map(int,value.split('.')))
+
+def fetch(url,limit):
+    req=urllib.request.Request(url,headers={'User-Agent':'OwO-Manager/'+VERSION,'Accept':'application/vnd.github+json' if url.startswith('https://api.github.com/') else 'application/octet-stream'})
+    with urllib.request.urlopen(req,timeout=8) as response:
+        final=urllib.parse.urlsplit(response.geturl())
+        if final.scheme!='https' or not (final.hostname in ('github.com','api.github.com') or (final.hostname or '').endswith('.githubusercontent.com')): raise RuntimeError('Unexpected update download host')
+        content=response.read(limit+1)
+    if len(content)>limit: raise RuntimeError('Update response exceeds size limit')
+    return content
+
+def validate_asset(content,version,digest):
+    if not isinstance(digest,str) or not re.fullmatch(r'sha256:[a-f0-9]{64}',digest): raise RuntimeError('Release asset has no valid SHA-256 digest')
+    if hashlib.sha256(content).hexdigest()!=digest[7:]: raise RuntimeError('Release SHA-256 mismatch')
+    tree=ast.parse(content,filename='owo')
+    versions=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in n.targets) and isinstance(n.value,ast.Constant)]
+    if versions!=[version] or not content.startswith(b'#!/usr/bin/python3\n'): raise RuntimeError('Release version or executable header mismatch')
+    compile(tree,'owo','exec')
+
+def update_manager(manual=False):
+    if not manual and not settings()['auto_update']: return False
+    if Path(__file__).resolve()!=EXE or EXE.is_symlink() or not EXE.is_file():
+        if manual: raise RuntimeError('Self-update only supports the installed ~/.local/bin/owo executable')
+        return False
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if manual: raise RuntimeError('Another OwO operation is running')
+            return False
+        if not manual and not settings()['auto_update']: return False
+        stamp=STATE/'manager-update-check'
+        if not manual and stamp.exists() and 0<=time.time()-stamp.stat().st_mtime<INTERVAL: return False
+        try:
+            atomic_bytes(stamp,b'checked\n')
+            release=json.loads(fetch('https://api.github.com/repos/'+REPO+'/releases/latest',MAX_ASSET))
+            tag=release['tag_name']; version=tag.removeprefix('v')
+            if tag!='v'+version or release.get('draft') or release.get('prerelease'): raise RuntimeError('Not a stable versioned release')
+            if semver(version)<=semver(VERSION):
+                if manual: print('OwO is already current ('+VERSION+')')
+                return False
+            assets=[a for a in release['assets'] if a.get('name')=='owo' and a.get('state')=='uploaded']
+            if len(assets)!=1: raise RuntimeError('Expected exactly one release asset named owo')
+            a=assets[0]; url='https://github.com/'+REPO+'/releases/download/'+tag+'/owo'
+            if a.get('browser_download_url')!=url or not 0<a.get('size',0)<=MAX_ASSET: raise RuntimeError('Unexpected release asset')
+            content=fetch(url,MAX_ASSET)
+            if len(content)!=a['size']: raise RuntimeError('Release asset size mismatch')
+            validate_asset(content,version,a.get('digest'))
+            atomic_bytes(EXE.with_name('owo.previous'),EXE.read_bytes(),0o755)
+            atomic_bytes(EXE,content,0o755)
+            print(f'[OWO] Updated {VERSION} -> {version}',flush=True)
+            return True
+        except Exception as e:
+            if manual: raise RuntimeError('Self-update failed: '+str(e)) from e
+            print('[OWO] Update check skipped: '+str(e),file=sys.stderr)
+            return False
+
+
+def main():
+    global UUID
+    UUID=settings()['storage_uuid']
+    if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as deck on the host, not with sudo or inside Distrobox.')
+    action,*args=sys.argv[1:] or ['help']
+    action={'uninstall':'remove','-S':'install','-R':'remove','-Ss':'search','-Syu':'update','-h':'help','--help':'help'}.get(action,action)
+    if action=='version':
+        print('OwO Manager '+VERSION); return
+    if action=='config':
+        configure(args); return
+    if action=='self-update':
+        if args: raise RuntimeError('Usage: owo self-update')
+        update_manager(manual=True); return
+    if action in ('install','remove','update','build','import','unimport','autoremove','export','sync-exports'):
+        if update_manager(): os.execv(sys.executable,[sys.executable,str(EXE),*sys.argv[1:]])
+    if action=='status':
+        if args: raise RuntimeError('Usage: owo status')
+        status(); return
+    if action=='help':
+        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo version | config [auto-update on/off | storage-uuid UUID] | self-update'); return
+    if action=='launch':
+        launch_portable(args); return
+    if action=='run':
+        if not args: raise RuntimeError('Specify a command')
+        guard(); os.execvp('distrobox',['distrobox','enter',BOX,'--',*args])
+    if action=='shell':
+        guard(); os.execvp('distrobox',['distrobox','enter',BOX])
+    host='-C:' in args; args=[x for x in args if x!='-C:']
+    if host:
+        if action=='search': call('pacman','-Ss','--',*args); return
+        if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')
+        call('sudo',HOST,action,*packages(args)); return
+    if action in ('host-list','host-track','host-forget','restore'):
+        mode={'host-list':'list','host-track':'track','host-forget':'forget','restore':'restore'}[action]
+        call('sudo',HOST,mode,*(packages(args) if mode in ('track','forget') else [])); return
+    if action not in ('install','remove','search','update','sync-exports','export','orphans','autoremove','build','import','unimport'): raise RuntimeError('Unknown action; run owo help')
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        start()
+        data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[], 'apps':[]}
+        if action=='search': box('pacman','-Ss','--',*args); return
+        if action in ('orphans','autoremove'):
+            if args: raise RuntimeError('Usage: owo '+action)
+            result=sp.run(['podman','exec',BOX,'pacman','-Qtdq'],text=True,capture_output=True)
+            if result.returncode not in (0,1) or result.stderr.strip() or (result.returncode==1 and result.stdout.strip()):
+                raise RuntimeError('Orphan query failed: '+result.stderr.strip())
+            candidates=sorted(set(result.stdout.splitlines())-set(data['packages']))
+            if not all(valid(x) for x in candidates): raise RuntimeError('Unexpected orphan query result')
+            if not candidates: print('No untracked orphan dependencies.'); return
+            print('Untracked orphan dependencies:\n'+'\n'.join(candidates),flush=True)
+            if action=='orphans': return
+            # Only this batch of confirmed orphans; no recursive removal or host changes.
+            box('sudo','pacman','-R','--',*candidates)
+            sync(data); return
+        if action=='import':
+            if len(args)!=2: raise RuntimeError('Usage: owo import NAME FILE')
+            import_program(data,*args); return
+        if action=='unimport':
+            if len(args)!=1: raise RuntimeError('Usage: owo unimport NAME')
+            remove_portable(data,args[0]); return
+        if action=='build':
+            if len(args)!=1: raise RuntimeError('Usage: owo build PATH/PKGBUILD')
+            source=Path(args[0]).expanduser().resolve(strict=True)
+            if source.is_dir(): source=source/'PKGBUILD'
+            if source.name!='PKGBUILD' or not source.is_file(): raise RuntimeError('No PKGBUILD found')
+            build_recipe(data,source); sync(data); return
+        if action=='install':
+            print('[D:] Target: Arch software storage',flush=True)
+            if install_external(data,args): sync(data); return
+            targets=packages(args)
+            if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+            box('sudo','pacman','-Syu','--needed','--',*targets)
+            present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); save(data)
+            if set(targets)-present: print('[WARN] only exact installed package names are exported; use owo export NAME',file=sys.stderr)
+        elif action=='remove':
+            targets=packages(args)
+            imports=set(targets)&set(data.get('portable',{}))
+            if imports:
+                if len(targets)!=1: raise RuntimeError('Remove imported programs individually')
+                remove_portable(data,targets[0]); return
+            box('sudo','pacman','-R','--',*targets)
+            data['packages']=sorted(set(data['packages'])-set(targets)); save(data)
+        elif action=='update': box('sudo','pacman','-Syu')
+        elif action=='export':
+            targets=packages(args); present=local_packages()
+            if set(targets)-present: raise RuntimeError('Not installed: '+', '.join(sorted(set(targets)-present)))
+            data['packages']=sorted(set(data['packages'])|set(targets)); save(data)
+        sync(data)
+if __name__=='__main__':
+    try: main()
+    except (RuntimeError,OSError,sp.CalledProcessError,EOFError) as e: print('owo:',e,file=sys.stderr); sys.exit(1)

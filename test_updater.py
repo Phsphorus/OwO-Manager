@@ -1,0 +1,45 @@
+import hashlib, importlib.machinery, importlib.util, json, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+loader=importlib.machinery.SourceFileLoader('owo_test',str(Path(__file__).with_name('owo')))
+spec=importlib.util.spec_from_loader(loader.name,loader)
+m=importlib.util.module_from_spec(spec); loader.exec_module(m)
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        p=Path(self.tmp.name); exe=p/'owo'; exe.write_bytes(Path(__file__).with_name('owo').read_bytes())
+        self.old=exe.read_bytes(); self.new=self.old.replace(b"VERSION = '2.3.0'",b"VERSION = '2.3.1'",1)
+        self.release={'tag_name':'v2.3.1','draft':False,'prerelease':False,'assets':[{'name':'owo','state':'uploaded','size':len(self.new),'digest':'sha256:'+hashlib.sha256(self.new).hexdigest(),'browser_download_url':'https://github.com/Phsphorus/OwO-Manager/releases/download/v2.3.1/owo'}]}
+        for k,v in {'EXE':exe,'STATE':p/'state','CONFIG':p/'config.json','__file__':str(exe)}.items():
+            pt=patch.object(m,k,v); pt.start(); self.addCleanup(pt.stop)
+    def fake(self,url,limit): return json.dumps(self.release).encode() if 'api.github.com' in url else self.new
+    def test_default_on(self): self.assertTrue(m.settings()['auto_update'])
+    def test_developer_mode(self):
+        m.configure(['auto-update','off'])
+        with patch.object(m,'fetch') as f: self.assertFalse(m.update_manager()); f.assert_not_called()
+        self.assertEqual(m.EXE.read_bytes(),self.old)
+    def test_success_and_throttle(self):
+        with patch.object(m,'fetch',side_effect=self.fake) as f:
+            self.assertTrue(m.update_manager()); self.assertFalse(m.update_manager()); self.assertEqual(f.call_count,2)
+        self.assertEqual(m.EXE.read_bytes(),self.new); self.assertEqual(m.EXE.with_name('owo.previous').read_bytes(),self.old)
+    def test_manual_while_off(self):
+        m.configure(['auto-update','off'])
+        with patch.object(m,'fetch',side_effect=self.fake): self.assertTrue(m.update_manager(manual=True))
+        self.assertFalse(m.settings()['auto_update'])
+    def test_bad_hash(self):
+        self.release['assets'][0]['digest']='sha256:'+'0'*64
+        with patch.object(m,'fetch',side_effect=self.fake): self.assertFalse(m.update_manager())
+        self.assertEqual(m.EXE.read_bytes(),self.old)
+    def test_no_downgrade(self):
+        self.release['tag_name']='v2.2.0'
+        with patch.object(m,'fetch',side_effect=self.fake) as f: self.assertFalse(m.update_manager()); self.assertEqual(f.call_count,1)
+    def test_offline(self):
+        with patch.object(m,'fetch',side_effect=OSError('offline')): self.assertFalse(m.update_manager())
+        self.assertEqual(m.EXE.read_bytes(),self.old)
+    def test_bad_version(self):
+        with self.assertRaises(RuntimeError): m.validate_asset(self.new,'2.3.2','sha256:'+hashlib.sha256(self.new).hexdigest())
+    def test_prerelease(self):
+        self.release['prerelease']=True
+        with patch.object(m,'fetch',side_effect=self.fake): self.assertFalse(m.update_manager())
+        self.assertEqual(m.EXE.read_bytes(),self.old)
+if __name__=='__main__': unittest.main()
