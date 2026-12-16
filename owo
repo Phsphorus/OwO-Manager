@@ -787,6 +787,8 @@ def environment_scope():
     actual=Path(call('podman','info','--format','{{.Store.GraphRoot}}',capture=True).strip()).resolve(strict=True)
     if actual!=STORE.resolve(strict=True) or mount_info(actual).get('uuid')!=UUID:
         raise RuntimeError('Environment graph root does not match verified OwO storage')
+    # Distrobox must use the same rootless Podman engine just verified above.
+    os.environ['DBX_CONTAINER_MANAGER']='podman'
     return {'uuid':UUID,'graph_root':str(actual),'primary':BOX}
 
 def environment_registry(scope):
@@ -1344,7 +1346,7 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
-    if action not in LOG_ACTIONS: return main()
+    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
