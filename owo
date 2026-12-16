@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
-import io, stat, tarfile
+import io, stat, tarfile, threading
+from contextlib import contextmanager
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.6.2'
+VERSION = '2.6.3'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -13,6 +14,26 @@ STATE=H/'.local/state/pkg'; BIN=H/'.local/share/arch-apps/bin'; APPS=H/'.local/s
 MAN=STATE/'exports.json'; HOST='/home/.pkg-host/hostctl'
 NAME=re.compile(r'[A-Za-z0-9@_+][A-Za-z0-9@._+-]*\Z')
 MARK='# pkg-managed arch-apps\n'
+# Keep progress on stderr: stdout is reserved for command results.
+@contextmanager
+def progress(label, interval=5):
+    start_time=time.monotonic()
+    stop=threading.Event()
+    print('[OWO] '+label+'...',file=sys.stderr,flush=True)
+    def heartbeat():
+        while not stop.wait(interval):
+            print(f'[OWO] {label}: still waiting ({time.monotonic()-start_time:.0f}s)',file=sys.stderr,flush=True)
+    worker=threading.Thread(target=heartbeat,daemon=True)
+    worker.start()
+    try:
+        yield
+    except BaseException:
+        stop.set(); worker.join()
+        raise
+    else:
+        stop.set(); worker.join()
+        print(f'[OWO] {label}: done ({time.monotonic()-start_time:.1f}s)',file=sys.stderr,flush=True)
+
 def call(*args, capture=False):
     return sp.run([str(x) for x in args],check=True,text=True,stdout=sp.PIPE if capture else None).stdout
 
@@ -270,7 +291,10 @@ def prepare_shared_storage():
     except (RuntimeError,OSError,sp.CalledProcessError) as e:
         print('[WARN] Shared application storage: '+str(e),file=sys.stderr)
 
-def start(): guard(); box('true'); prepare_shared_storage()
+def start():
+    with progress('Verify software storage'): guard()
+    with progress('Enter Arch container'): box('true')
+    with progress('Check shared application storage'): prepare_shared_storage()
 def save(data):
     fd,tmp=tempfile.mkstemp(dir=STATE)
     with os.fdopen(fd,'w') as f: json.dump(data,f,indent=2); f.write('\n')
@@ -290,11 +314,14 @@ def legacy(p):
     return txt==f'#!/bin/bash\nexec "$HOME/.local/bin/pkg" run /usr/bin/{p.name} "$@"\n'
 def wrapper(p): return p.is_file() and not p.is_symlink() and p.stat().st_size<4096 and MARK in p.read_text(errors='replace')
 def sync(data):
-    present=local_packages(); wanted=set(data['packages']) & present
+    with progress('Read installed package inventory'): present=local_packages()
+    wanted=set(data['packages']) & present
     # Keep the explicitly selected package registry even if an external removal occurred.
     desired_bin={}; desired_app={}
-    for package in sorted(wanted):
-        files=capture('/bin/bash','-c', '''set -e; files=$(pacman -Qlq -- "$1"); while IFS= read -r f; do
+    for index,package in enumerate(sorted(wanted),1):
+        print(f'[OWO] Scan package exports {index}/{len(wanted)}: {package}',file=sys.stderr,flush=True)
+        with progress('Inspect package files'):
+            files=capture('/bin/bash','-c', '''set -e; files=$(pacman -Qlq -- "$1"); while IFS= read -r f; do
 case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
 /usr/share/applications/*.desktop) [[ -f "$f" ]] && printf 'A\\t%s\\n' "$f";; esac
  done <<< "$files"; exit 0''','bash',package)
@@ -343,7 +370,7 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
                 print('[SKIP] unmanaged desktop file:',p,file=sys.stderr); continue
         # Distrobox handles Exec, icons, and desktop integration.
         try:
-            box('distrobox-export','--app',path)
+            with progress('Export desktop launcher '+name): box('distrobox-export','--app',path)
             if not p.is_file() or p.is_symlink(): raise RuntimeError('Unexpected Distrobox desktop export path')
             text=p.read_text()
             if ISOLATED:
@@ -355,7 +382,9 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
             p.write_text(text); managed.add(name); print('[EXPORT APP]',name)
         except (sp.CalledProcessError,RuntimeError) as e: print('[WARN] desktop export:',e,file=sys.stderr)
     data['apps']=sorted(managed); save(data)
-    if shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    if shutil.which('kbuildsycoca6'):
+        with progress('Rebuild KDE application cache'):
+            sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
 def status():
     if ISOLATED:
@@ -608,7 +637,9 @@ def remove_portable(data,name):
     shutil.rmtree(dest)
     for path in (w,a): path.unlink(missing_ok=True)
     del data['portable'][name]; save(data); print('[UNIMPORT]',name)
-    if shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    if shutil.which('kbuildsycoca6'):
+        with progress('Rebuild KDE application cache'):
+            sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 def launch_portable(args):
     if not args: raise RuntimeError('Usage: owo launch NAME [ARGS...]')
     portable_guard(); name,*rest=args
@@ -865,14 +896,15 @@ def doctor(args):
             report('Container',False,'Cannot inspect/start existing container; no replacement created'); return finish()
         if state!='running': return finish()
         try:
-            path,note=shared_storage_path(repair=repair)
+            with progress('Verify shared storage and optional alias'): path,note=shared_storage_path(repair=repair)
             report('Shared storage path',True,path)
             if note: print('[WARN] Legacy storage alias: '+note,flush=True)
         except (RuntimeError,OSError,sp.CalledProcessError) as e:
             report('Shared storage path',False,str(e))
         try:
-            capture('pacman','-Dk')
-            present=local_packages(); missing=sorted(set(data['packages'])-present)
+            with progress('Check package database'): capture('pacman','-Dk')
+            with progress('Read installed package inventory'): present=local_packages()
+            missing=sorted(set(data['packages'])-present)
             report('Package database',True,'pacman -Dk passed')
             report('Tracked packages',not missing,', '.join(missing) if missing else 'All present')
         except (RuntimeError,OSError,sp.CalledProcessError) as e:
@@ -935,15 +967,17 @@ def main():
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            setup_if_needed()
+            with progress('Initialize configured storage'): setup_if_needed()
         return
     if action=='self-update':
         if args==['nightly']:
-            try: nightly_update()
+            try:
+                with progress('Fetch and verify nightly update'): nightly_update()
             except (KeyError,ValueError,TypeError,SyntaxError) as e: raise RuntimeError('Invalid nightly update metadata or executable') from e
             return
         if args not in ([],['stable']): raise RuntimeError('Usage: owo self-update [stable|nightly]')
-        update_manager(manual=True); return
+        with progress('Fetch and verify stable update'): update_manager(manual=True)
+        return
     if action in ('install','remove','update','build','import','unimport','autoremove','export','sync-exports'):
         if update_manager():
             operation_event(action,'reexec-after-update')
@@ -952,12 +986,17 @@ def main():
         if args: raise RuntimeError('Usage: owo storage-path')
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            setup_for_launch()
-            call('distrobox','enter',BOX,'--','true',capture=True)
-            path,note=shared_storage_path(repair=True)
+            with progress('Acquire OwO operation lock'): fcntl.flock(lock,fcntl.LOCK_EX)
+            with progress('Verify host storage'): setup_for_launch()
+            with progress('Inspect container state'):
+                state=call('podman','inspect','--type','container','--format','{{.State.Status}}',BOX,capture=True).strip()
+            if state!='running':
+                with progress('Start existing Arch container'):
+                    call('distrobox','enter',BOX,'--','true',capture=True)
+            with progress('Verify shared storage and repair optional alias'):
+                path,note=shared_storage_path(repair=True)
             if note: print('[WARN] '+note,file=sys.stderr)
-            print(path)
+            print(path,flush=True)
         return
     if action=='status':
         if args: raise RuntimeError('Usage: owo status')
@@ -988,8 +1027,9 @@ def main():
     if action not in ('install','remove','search','update','sync-exports','export','orphans','autoremove','build','import','unimport'): raise RuntimeError('Unknown action; run owo help')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        setup_if_needed(); start()
+        with progress('Acquire OwO operation lock'): fcntl.flock(lock,fcntl.LOCK_EX)
+        with progress('Verify configured storage'): setup_if_needed()
+        start()
         data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[], 'apps':[]}
         if action=='search': box('pacman','-Ss','--',*args); return
         if action in ('orphans','autoremove'):

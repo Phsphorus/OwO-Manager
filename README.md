@@ -72,7 +72,7 @@ Users upgrading from 2.3 or 2.4 need to install the new manager once from a revi
 
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
 3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
@@ -93,3 +93,7 @@ Example: `DATA=$(owo storage-path) && mkdir -p "$DATA/Audio"`.
 ### 2.6.2
 
 Recognizes native overlay and FUSE overlayfs container roots for the legacy alias repair. A missing or conflicting optional legacy alias produces a warning, not a failed doctor check, when the common storage path is verified. Failure to verify shared storage remains an error.
+
+### 2.6.3 — Operation progress
+
+Storage-path lookup, package preparation, export scanning, desktop export, KDE cache rebuilding and manual updates report their current stage on stderr, with a five-second elapsed-time heartbeat for slow stages. Export scanning prints real package counts. `owo storage-path` still prints only the verified path on stdout and avoids Distrobox entry when the existing container is already running. Waiting messages do not imply that the underlying process is making forward progress, and long operations are not automatically killed.
