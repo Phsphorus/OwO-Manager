@@ -98,6 +98,21 @@ Recognizes native overlay and FUSE overlayfs container roots for the legacy alia
 
 Storage-path lookup, package preparation, export scanning, desktop export, KDE cache rebuilding and manual updates report their current stage on stderr, with a five-second elapsed-time heartbeat for slow stages. Export scanning prints real package counts. `owo storage-path` still prints only the verified path on stdout and avoids Distrobox entry when the existing container is already running. Waiting messages do not imply that the underlying process is making forward progress, and long operations are not automatically killed.
 
+### Flatpak / Discover destinations (development)
+
+For an existing offloaded user Flatpak repository, run:
+
+```bash
+owo flatpak setup
+owo flatpak status
+owo flatpak install org.videolan.VLC
+owo flatpak install -C: org.videolan.VLC
+```
+
+Discover displays the user Flathub source as **OwOffload (user)** and the system source as **Host**. Discover's default source can be selected in its Settings page. Both package operations are delegated to the native Flatpak command; application data under `~/.var/app` is unchanged. Setup only changes remote titles, not repositories or mounts. It checks that the user repository is the configured storage root's `Flatpak` directory and on the recorded writable filesystem, and that the system repository is on the native /var filesystem. It requires both existing Flathub remotes, and administrator authorization for the system remote title. The CLI refuses offload installs if the configured volume is unavailable. Native Discover still relies on the existing mount configuration.
+
+Legacy installations with the existing Flatpak bind mount are supported. Fresh isolated installations do not yet automatically provision or migrate Flatpak storage; set up and verify that mount separately before running this command. No existing application is moved or reinstalled.
+
 ### 2.6.4 — Incremental export reconciliation
 
 Normal package operations read installed package versions once and cache per-package export inventories in the existing registry, scoped to the exact container ID and storage. New or version-changed tracked packages are scanned together in one container call. Local archive/recipe reinstalls and explicit `owo export PACKAGE` invalidate the affected package entries even at the same version. Unchanged owned desktop launchers are skipped when their saved fingerprint and current file digest match; missing or changed managed launchers are reconciled and unmanaged collisions remain untouched. Removed packages are excluded from the desired export set. KDE's cache is refreshed only when desktop entries change or a full rebuild is requested. The first run after upgrade populates the cache and refreshes managed launchers once. `owo sync-exports` and `owo doctor --repair` deliberately rebuild the inventory and launchers from scratch; use these after externally reinstalling a package at the same version or editing its installed files outside OwO. No new host packages or privileges are needed.

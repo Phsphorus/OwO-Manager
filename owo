@@ -771,6 +771,70 @@ def atomic_bytes(path,content,mode=0o600):
     finally:
         if os.path.lexists(tmp): os.unlink(tmp)
 
+# Flatpak remains a native host package manager. Never label an unverified
+# installation as offloaded, and never fall back to a different destination.
+def flatpak_paths():
+    if os.environ.get('FLATPAK_USER_DIR') or os.environ.get('FLATPAK_SYSTEM_DIR'):
+        raise RuntimeError('Custom Flatpak directory overrides are not supported by OwO')
+    xdg=os.environ.get('XDG_DATA_HOME')
+    if xdg and Path(xdg)!=H/'.local/share':
+        raise RuntimeError('Custom XDG_DATA_HOME is not supported by OwO Flatpak integration')
+    return H/'.local/share/flatpak', Path('/var/lib/flatpak')
+
+def flatpak_destination(data, host=False):
+    user, system=flatpak_paths()
+    if host:
+        info=mount_info(system)
+        native=mount_info(Path('/var'))
+        if not info.get('uuid') or info['uuid']!=native.get('uuid') or info['uuid']==data.get('storage_uuid') or 'rw' not in info['options'].split(','):
+            raise RuntimeError('Cannot verify native Host Flatpak storage')
+        return '--system'
+    uuid=data.get('storage_uuid')
+    if not uuid: raise RuntimeError('Configure OwO storage first')
+    if data.get('storage_mode')=='isolated': source_guard(data)
+    root=Path(data.get('storage_root','/var/mnt/Linux'))
+    expected=root/'Flatpak'
+    try:
+        with os.scandir(user): pass
+        if not user.samefile(expected):
+            raise RuntimeError('User Flatpak is not mounted at the configured OwO Flatpak directory')
+        for path in (root,expected,user):
+            info=mount_info(path)
+            if info.get('uuid')!=uuid or 'rw' not in info['options'].split(','):
+                raise RuntimeError('OwOffload Flatpak filesystem unavailable')
+    except (OSError,sp.CalledProcessError) as e:
+        raise RuntimeError('OwOffload Flatpak storage unavailable; no local fallback') from e
+    return '--user'
+
+def flatpak_command(args):
+    if not shutil.which('flatpak'): raise RuntimeError('Flatpak is not installed on the host')
+    data=settings()
+    if args==['setup']:
+        # Check both destinations and remotes before changing either title.
+        for host in (False,True):
+            scope=flatpak_destination(data,host)
+            names=call('flatpak','remotes',scope,'--columns=name',capture=True).splitlines()
+            if 'flathub' not in [name.strip() for name in names]:
+                raise RuntimeError('Flathub is missing from '+scope+'; configure it in Discover first')
+        call('flatpak','remote-modify','--user','--title=OwOffload','flathub')
+        call('sudo','flatpak','remote-modify','--system','--title=Host','flathub')
+        print('[FLATPAK] OwOffload (user) and Host labels configured. Reopen Discover.')
+        return
+    if args==['status']:
+        for host in (False,True):
+            scope=flatpak_destination(data,host)
+            print(('Host' if host else 'OwOffload')+' '+scope+': verified',flush=True)
+        return
+    if not args or args[0]!='install':
+        raise RuntimeError('Usage: owo flatpak setup | status | install [-C:] APP_ID...')
+    host='-C:' in args[1:]
+    targets=[x for x in args[1:] if x!='-C:']
+    if not targets or any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]+){2,}',x) for x in targets):
+        raise RuntimeError('Specify one or more Flatpak application IDs')
+    scope=flatpak_destination(data,host)
+    print('[FLATPAK] Target: '+('Host' if host else 'OwOffload'),flush=True)
+    call('flatpak','install',scope,'flathub',*targets)
+
 def configure(args):
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
@@ -1041,6 +1105,12 @@ def main():
         print('OwO Manager '+VERSION); return
     if action=='config':
         configure(args); return
+    if action=='flatpak':
+        STATE.mkdir(parents=True,exist_ok=True)
+        with (STATE/'lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            flatpak_command(args)
+        return
     if action=='setup':
         if args: raise RuntimeError('Usage: owo setup')
         STATE.mkdir(parents=True,exist_ok=True)
@@ -1082,7 +1152,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]'); return
+        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [-C:] APP_ID...'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
