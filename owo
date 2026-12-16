@@ -844,7 +844,7 @@ def environment_box(container):
     try: yield
     finally: BOX=previous
 
-def create_environment(data,name):
+def create_environment(data,name,image='docker.io/library/archlinux:latest',snapshot=None):
     if not valid_environment(name): raise RuntimeError('Environment name must be 1–32 lowercase letters, digits or hyphens; default is reserved')
     if name in data['environments']: raise RuntimeError('Environment already registered: '+name)
     container='owo-env-'+os.urandom(8).hex()
@@ -855,10 +855,20 @@ def create_environment(data,name):
     save_environments(data)
     # Never adopt, overwrite or remove a container after an interrupted create.
     with progress('Create independent software environment '+name):
-        call('distrobox','create','--yes','--name',container,'--image','docker.io/library/archlinux:latest')
+        call('distrobox','create','--yes','--name',container,'--image',image)
         entry['container_id']=environment_id(container)
         save_environments(data)
-        with environment_box(container): box('true')
+        if snapshot is not None and snapshot_image_id(call('podman','container','inspect','--format','{{.Image}}',container,capture=True))!=snapshot['image_id']:
+            raise RuntimeError('Restored container does not use the recorded snapshot image')
+        with environment_box(container):
+            box('true')
+            if snapshot is not None:
+                capture('pacman','-Dk')
+                if package_versions()!=snapshot['versions']: raise RuntimeError('Restored package inventory differs from snapshot; environment left pending')
+                if set(snapshot['versions']) & NTSYNC_TARGETS:
+                    ok,detail=ntsync_access()
+                    if not ok or not ntsync_provided(): raise RuntimeError('Restored NTSync environment incompatible: '+detail)
+                entry['packages']=list(snapshot['packages'])
         if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during initialization')
     entry['state']='ready'; save_environments(data)
     print('[OwOffload] Environment ready: '+name,flush=True)
@@ -881,10 +891,10 @@ def install_in_environment(data,name,targets):
     print('[OwOffload] Installed into '+name+'. Use owo env run '+name+' COMMAND to launch.',flush=True)
 
 def environment_command(args):
-    usage='Usage: owo env list | info NAME | create NAME | install NAME PACKAGE... | run NAME COMMAND...'
+    usage='Usage: owo env list | info NAME | create NAME | stop NAME | install NAME PACKAGE... | run NAME COMMAND...'
     if not args: raise RuntimeError(usage)
     action,*rest=args
-    if not ((action=='list' and not rest) or (action in ('info','create') and len(rest)==1) or (action in ('install','run') and len(rest)>=2)):
+    if not ((action=='list' and not rest) or (action in ('info','create','stop') and len(rest)==1) or (action in ('install','run') and len(rest)>=2)):
         raise RuntimeError(usage)
     if rest and rest[0]!='default' and not valid_environment(rest[0]): raise RuntimeError('Invalid environment name')
     launch=None
@@ -907,12 +917,164 @@ def environment_command(args):
                 if entry['state']=='ready': ready_environment(data,name)
                 print(json.dumps(dict(entry,name=name),indent=2))
         elif action=='create': create_environment(data,rest[0])
+        elif action=='stop':
+            container=ready_environment(data,rest[0]); ident=environment_id(container)
+            print('[OwOffload] Stopping '+rest[0]+'; close running applications first.',flush=True)
+            call('podman','stop','--time','30',ident)
         elif action=='install': install_in_environment(data,rest[0],rest[1:])
         elif action=='run':
             container=ready_environment(data,rest[0])
             launch=['distrobox','enter',container,'--',*rest[1:]]
     # Do not hold the package-operation lock while an application is running.
     if launch: os.execvp(launch[0],launch)
+
+# Local software-only snapshots. No home/volume content is intentionally copied.
+# The source stays intact; restoration stages a separate named environment.
+SNAPSHOT_SCHEMA=1
+SNAP_ID=re.compile(r'[a-f0-9]{16}\Z')
+
+def snapshot_image_id(value):
+    value=value.strip().removeprefix('sha256:')
+    if not ENV_ID.fullmatch(value): raise RuntimeError('Invalid snapshot image identity')
+    return value
+
+def snapshot_tag(sid):
+    if not isinstance(sid,str) or not SNAP_ID.fullmatch(sid): raise RuntimeError('Invalid snapshot ID')
+    return 'localhost/owo-snapshot:'+sid
+
+def snapshot_registry(scope):
+    path=STATE/'snapshots.json'
+    if not os.path.lexists(path): return {'schema':SNAPSHOT_SCHEMA,'scope':scope,'snapshots':{}}
+    if path.is_symlink() or not path.is_file(): raise RuntimeError('Unsafe snapshot registry path')
+    try: data=json.loads(path.read_text())
+    except (ValueError,OSError) as e: raise RuntimeError('Invalid snapshot registry; restore its backup before continuing') from e
+    if not isinstance(data,dict) or data.get('schema')!=SNAPSHOT_SCHEMA or data.get('scope')!=scope or not isinstance(data.get('snapshots'),dict):
+        raise RuntimeError('Snapshot registry schema or storage identity mismatch')
+    for sid,entry in data['snapshots'].items():
+        tag=snapshot_tag(sid)
+        if not isinstance(entry,dict) or entry.get('tag')!=tag or entry.get('state') not in ('pending','ready'):
+            raise RuntimeError('Invalid snapshot entry')
+        name=entry.get('environment'); source=entry.get('container_id'); image=entry.get('image_id')
+        if (name!='default' and not valid_environment(name)) or not isinstance(source,str) or not ENV_ID.fullmatch(source):
+            raise RuntimeError('Invalid snapshot source identity')
+        if image is not None and (not isinstance(image,str) or not ENV_ID.fullmatch(image)):
+            raise RuntimeError('Invalid snapshot image identity')
+        if entry['state']=='ready' and image is None: raise RuntimeError('Snapshot has no image')
+        versions=entry.get('versions'); targets=entry.get('packages')
+        if not isinstance(versions,dict) or not all(isinstance(k,str) and valid(k) and isinstance(v,str) and v and not any(c.isspace() for c in v) for k,v in versions.items()):
+            raise RuntimeError('Invalid snapshot package versions')
+        if not isinstance(targets,list) or not all(isinstance(x,str) and valid(x) for x in targets) or len(set(targets))!=len(targets):
+            raise RuntimeError('Invalid snapshot tracked package list')
+        if entry['state']=='ready' and (not versions or not set(targets)<=versions.keys()):
+            raise RuntimeError('Incomplete snapshot package inventory')
+        if not isinstance(entry.get('created'),str): raise RuntimeError('Invalid snapshot creation time')
+    return data
+
+def save_snapshots(data):
+    path=STATE/'snapshots.json'
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_file(): raise RuntimeError('Unsafe snapshot registry path')
+        atomic_bytes(STATE/'snapshots.json.previous',path.read_bytes())
+    atomic_bytes(path,(json.dumps(data,indent=2)+'\n').encode())
+
+def snapshot_inspect_image(tag):
+    return snapshot_image_id(call('podman','image','inspect','--format','{{.Id}}',tag,capture=True))
+
+def snapshot_versions(image):
+    # Inspect the committed image independently, without the host home, network,
+    # Distrobox mounts, image-declared volumes or a writable root filesystem.
+    raw=call('podman','run','--rm','--pull=never','--network=none','--read-only','--image-volume=ignore',
+        '--user','0','--entrypoint','/bin/sh',image,'-ec',
+        'test ! -e /var/lib/pacman/db.lck; pacman -Dk >&2; pacman -Q',capture=True)
+    versions={}
+    for line in raw.splitlines():
+        fields=line.split()
+        if len(fields)!=2 or not valid(fields[0]) or fields[0] in versions: raise RuntimeError('Invalid snapshot package inventory')
+        versions[fields[0]]=fields[1]
+    if not versions: raise RuntimeError('Snapshot package inventory is empty')
+    return versions
+
+def stopped_environment(container,ident):
+    if environment_id(container)!=ident: raise RuntimeError('Snapshot source container identity changed')
+    status=call('podman','container','inspect','--format','{{.State.Status}}',ident,capture=True).strip()
+    if status not in ('exited','stopped'):
+        raise RuntimeError('Close applications and stop the environment with owo env stop NAME before creating a snapshot')
+
+def snapshot_tracked(envs,name):
+    if name!='default': return list(envs['environments'][name]['packages'])
+    if not MAN.exists(): return []
+    if MAN.is_symlink() or not MAN.is_file(): raise RuntimeError('Unsafe primary package registry')
+    try: tracked=json.loads(MAN.read_text())['packages']
+    except (ValueError,KeyError,TypeError) as e: raise RuntimeError('Invalid primary package registry') from e
+    if not isinstance(tracked,list) or not all(isinstance(x,str) and valid(x) for x in tracked) or len(set(tracked))!=len(tracked):
+        raise RuntimeError('Invalid primary tracked package inventory')
+    return tracked
+
+def create_snapshot(envs,data,name):
+    container=ready_environment(envs,name); ident=environment_id(container)
+    stopped_environment(container,ident)
+    # Check writable-layer size and leave a conservative minimum headroom.
+    raw=call('podman','container','inspect','--size','--format','{{.SizeRw}}',ident,capture=True).strip()
+    if not raw.isdigit(): raise RuntimeError('Cannot estimate snapshot storage requirement')
+    required=max(256*1024**2,2*int(raw)+128*1024**2)
+    if shutil.disk_usage(STORE).free<required: raise RuntimeError('Insufficient free OwOffload space for snapshot; free space or expand storage first')
+    tracked=snapshot_tracked(envs,name)
+    sid=os.urandom(8).hex(); tag=snapshot_tag(sid)
+    if sid in data['snapshots'] or sp.run(['podman','image','exists',tag]).returncode!=1:
+        raise RuntimeError('Cannot prove snapshot image name is unused')
+    entry={'tag':tag,'environment':name,'container_id':ident,'image_id':None,'state':'pending',
+           'versions':{},'packages':tracked,'created':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}
+    data['snapshots'][sid]=entry; save_snapshots(data)
+    with progress('Capture software-only snapshot '+sid):
+        stopped_environment(container,ident)
+        image=snapshot_image_id(call('podman','commit','--quiet','--pause=true','--include-volumes=false',ident,tag,capture=True))
+        entry['image_id']=image; save_snapshots(data)
+        if snapshot_inspect_image(tag)!=image: raise RuntimeError('Snapshot image identity changed')
+        stopped_environment(container,ident)
+        versions=snapshot_versions(image)
+        if not set(tracked)<=versions.keys(): raise RuntimeError('Tracked software missing from snapshot; image left pending')
+        if snapshot_inspect_image(tag)!=image: raise RuntimeError('Snapshot image identity changed during verification')
+    entry['versions']=versions; entry['state']='ready'; save_snapshots(data)
+    print('[OwOffload] Snapshot '+sid+' ready ('+name+', '+str(len(versions))+' packages).',flush=True)
+
+def ready_snapshot(data,sid):
+    tag=snapshot_tag(sid)
+    entry=data['snapshots'].get(sid)
+    if not entry or entry['state']!='ready': raise RuntimeError('Snapshot is missing or incomplete: '+sid)
+    if snapshot_inspect_image(tag)!=entry['image_id']: raise RuntimeError('Snapshot image identity changed; refusing restore')
+    return entry
+
+def restore_snapshot(envs,data,sid,name):
+    if not valid_environment(name): raise RuntimeError('Choose a new named recovery environment; default is not replaceable')
+    if name in envs['environments']: raise RuntimeError('Recovery environment already exists: '+name)
+    entry=ready_snapshot(data,sid)
+    if snapshot_versions(entry['image_id'])!=entry['versions']: raise RuntimeError('Snapshot inventory verification failed')
+    # No delete, rename or route replacement of the original environment.
+    create_environment(envs,name,image=entry['tag'],snapshot=entry)
+    print('[OwOffload] Recovered snapshot '+sid+' into '+name+'; original environment unchanged.',flush=True)
+
+def snapshot_command(args):
+    usage='Usage: owo snapshot list | info ID | create [ENV] | restore ID NEW_ENV'
+    if not args: raise RuntimeError(usage)
+    action,*rest=args
+    if not ((action=='list' and not rest) or (action=='create' and len(rest)<=1) or (action=='info' and len(rest)==1) or (action=='restore' and len(rest)==2)):
+        raise RuntimeError(usage)
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        scope=environment_scope(); envs=environment_registry(scope); data=snapshot_registry(scope)
+        if action=='list':
+            for sid,entry in sorted(data['snapshots'].items(),key=lambda row:(row[1]['created'],row[0])):
+                print('\t'.join((sid,entry['state'],entry['environment'],entry['created'])))
+            if not data['snapshots']: print('No snapshots yet.')
+        elif action=='info':
+            sid=rest[0]; snapshot_tag(sid)
+            if sid not in data['snapshots']: raise RuntimeError('Unknown snapshot: '+sid)
+            entry=data['snapshots'][sid]
+            if entry['state']=='ready': ready_snapshot(data,sid)
+            print(json.dumps(dict(entry,id=sid),indent=2))
+        elif action=='create': create_snapshot(envs,data,rest[0] if rest else 'default')
+        elif action=='restore': restore_snapshot(envs,data,*rest)
 
 # Destinations are explicit, independent of physical drive names.
 def destination_args(args):
@@ -1211,7 +1373,7 @@ def nightly_update():
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -1346,13 +1508,15 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
-    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install'))): return main()
+    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
         details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
     if action=='env':
-        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run'): details={'subcommand':sys.argv[2]}
+        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop'): details={'subcommand':sys.argv[2]}
+    if action=='snapshot':
+        details={'subcommand':sys.argv[2]}
     if action=='flatpak':
         details={'host':any(x in ('--host','-C:') for x in sys.argv[3:])}
         if len(sys.argv)>2 and sys.argv[2] in ('setup','status','install'): details['subcommand']=sys.argv[2]
@@ -1377,6 +1541,8 @@ def main():
         configure(args); return
     if action=='env':
         environment_command(args); return
+    if action=='snapshot':
+        snapshot_command(args); return
     if action=='flatpak':
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
@@ -1424,7 +1590,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | install NAME PACKAGE... | run NAME COMMAND...'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
