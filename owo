@@ -754,12 +754,13 @@ INTERVAL=86400
 MAX_ASSET=2*1024*1024
 
 def settings():
-    data={'auto_update':True,'storage_uuid':None}
+    data={'auto_update':True,'storage_uuid':None,'checkpoints':False}
     if CONFIG.exists():
         raw=json.loads(CONFIG.read_text())
         if not isinstance(raw,dict): raise RuntimeError('Invalid OwO configuration')
         data.update(raw)
     if type(data['auto_update']) is not bool: raise RuntimeError('Invalid auto_update configuration')
+    if type(data['checkpoints']) is not bool: raise RuntimeError('Invalid checkpoints configuration')
     return data
 
 def atomic_bytes(path,content,mode=0o600):
@@ -892,10 +893,13 @@ def install_in_environment(data,name,targets,refresh=True):
     print('[OwOffload] Installed into '+name+'.',flush=True)
 
 def environment_command(args):
-    usage='Usage: owo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...'
+    usage='Usage: owo env list | info NAME | create NAME | stop NAME | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...'
     if not args: raise RuntimeError(usage)
     action,*rest=args
-    if not ((action=='list' and not rest) or (action in ('info','create','stop','export') and len(rest)==1) or (action in ('install','run') and len(rest)>=2)):
+    checkpoint=False
+    if action in ('install','remove','update') and len(rest)>=2 and rest[1]=='--checkpoint':
+        checkpoint=True; rest=[rest[0],*rest[2:]]
+    if not ((action=='list' and not rest) or (action in ('info','create','stop','export','update') and len(rest)==1) or (action in ('install','remove','run') and len(rest)>=2)):
         raise RuntimeError(usage)
     if rest and rest[0]!='default' and not valid_environment(rest[0]): raise RuntimeError('Invalid environment name')
     launch=None
@@ -922,15 +926,167 @@ def environment_command(args):
             container=ready_environment(data,rest[0]); ident=environment_id(container)
             print('[OwOffload] Stopping '+rest[0]+'; close running applications first.',flush=True)
             call('podman','stop','--time','30',ident)
-        elif action=='install':
-            install_in_environment(data,rest[0],rest[1:])
-            sync_environment_exports(data,rest[0])
+        elif action in ('install','remove','update'):
+            environment_mutation(data,rest[0],action,rest[1:],checkpoint=checkpoint or configured_checkpoint())
         elif action=='export': sync_environment_exports(data,rest[0])
         elif action=='run':
             container=ready_environment(data,rest[0])
             launch=['distrobox','enter',container,'--',*rest[1:]]
     # Do not hold the package-operation lock while an application is running.
     if launch: os.execvp(launch[0],launch)
+
+# Named environment lifecycle and durable operation journal. A checkpoint
+# never stops applications implicitly. Recovery remains staged, not in-place.
+TX_SCHEMA=1
+TX_ID=re.compile(r'[a-f0-9]{16}\Z')
+
+def transaction_dir():
+    path=STATE/'transactions'
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
+        raise RuntimeError('Unsafe transaction journal directory')
+    return path
+
+def transaction_path(tid):
+    if not isinstance(tid,str) or not TX_ID.fullmatch(tid): raise RuntimeError('Invalid transaction ID')
+    return transaction_dir()/(tid+'.json')
+
+def write_transaction(record):
+    path=transaction_path(record['id'])
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+        raise RuntimeError('Unsafe transaction journal record')
+    atomic_bytes(path,(json.dumps(record,sort_keys=True,indent=2)+'\n').encode())
+
+def read_transaction(tid):
+    path=transaction_path(tid)
+    if path.is_symlink() or not path.is_file(): raise RuntimeError('Unknown or unsafe transaction record: '+tid)
+    if path.stat().st_size>16*1024**2: raise RuntimeError('Oversized transaction record')
+    try: record=json.loads(path.read_text())
+    except (OSError,ValueError) as e: raise RuntimeError('Invalid transaction journal record') from e
+    if not isinstance(record,dict) or record.get('schema')!=TX_SCHEMA or record.get('id')!=tid or record.get('state') not in ('pending','complete','failed'):
+        raise RuntimeError('Invalid transaction journal schema')
+    return record
+
+def transaction_command(args):
+    usage='Usage: owo transaction list | info ID'
+    if args==['list']:
+        path=transaction_dir()
+        if not path.exists(): print('No transactions yet.'); return
+        rows=[]
+        for p in path.iterdir():
+            if p.suffix=='.json' and TX_ID.fullmatch(p.stem):
+                r=read_transaction(p.stem)
+                rows.append((r.get('created',''),r['id'],r['state'],r.get('environment','?'),r.get('action','?'),r.get('snapshot') or '-'))
+        for row in sorted(rows): print('\t'.join(row))
+        if not rows: print('No transactions yet.')
+    elif len(args)==2 and args[0]=='info':
+        print(json.dumps(read_transaction(args[1]),indent=2))
+    else: raise RuntimeError(usage)
+
+def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=True):
+    if not valid_environment(name): raise RuntimeError('Use primary commands for the default environment')
+    if action not in ('install','remove','update'): raise RuntimeError('Invalid environment mutation')
+    targets=packages(list(targets)) if action!='update' else []
+    entry=data['environments'].get(name)
+    container=ready_environment(data,name)
+    ident=entry['container_id']
+    tracked=set(entry['packages'])
+    if action=='remove' and not set(targets)<=tracked:
+        raise RuntimeError('Refusing to remove untracked environment packages: '+', '.join(sorted(set(targets)-tracked)))
+    if checkpoint:
+        # Snapshot creation requires a stopped source. No automatic stop,
+        # prune or fallback to an unprotected mutation on snapshot failure.
+        stopped_environment(container,ident)
+        snaps=snapshot_registry(data['scope'])
+        sid=create_snapshot(data,snaps,name)
+    else: sid=None
+    # Capture exact installed versions after starting the same container.
+    with environment_box(container):
+        box('true')
+        if environment_id(container)!=ident: raise RuntimeError('Environment changed before mutation')
+        before=package_versions()
+    if checkpoint and before!=snaps['snapshots'][sid]['versions']:
+        raise RuntimeError('Environment changed after checkpoint; no package mutation started')
+    tid=os.urandom(8).hex()
+    if os.path.lexists(transaction_path(tid)): raise RuntimeError('Transaction ID already exists')
+    record={'schema':TX_SCHEMA,'id':tid,'scope':data['scope'],'environment':name,
+            'container_id':ident,'action':action,'targets':targets,'snapshot':sid,
+            'created':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
+            'state':'pending','before':before,'after':None}
+    write_transaction(record)
+    print('[OWO] Transaction '+tid+(' — recovery snapshot '+sid if sid else ''),flush=True)
+    try:
+        if action=='install':
+            install_in_environment(data,name,targets,refresh=refresh)
+        else:
+            with environment_box(container):
+                if environment_id(container)!=ident: raise RuntimeError('Environment changed before package transaction')
+                if action=='remove':
+                    if not set(targets)<=local_packages():
+                        raise RuntimeError('Tracked package is missing; inspect environment before removal')
+                    # No recursive or cascade removal: preserve other software.
+                    box('sudo','pacman','-R','--',*targets)
+                else:
+                    ensure_ntsync()
+                    box('sudo','pacman','-Syu')
+                present=local_packages()
+            if environment_id(container)!=ident: raise RuntimeError('Environment changed during package transaction')
+            if action=='remove':
+                if set(targets)&present: raise RuntimeError('Requested package removal incomplete')
+                entry['packages']=sorted(tracked-set(targets))
+                save_environments(data)
+        with environment_box(container):
+            if environment_id(container)!=ident: raise RuntimeError('Environment changed before transaction verification')
+            after=package_versions()
+            record['after']=after
+            expected=tracked-set(targets) if action=='remove' else tracked
+            if not expected<=after.keys(): raise RuntimeError('Previously tracked software missing after package transaction')
+            capture('pacman','-Dk')
+        sync_environment_exports(data,name)
+        record['state']='complete'; write_transaction(record)
+    except BaseException as e:
+        record['state']='failed'; record['error']=type(e).__name__
+        try: write_transaction(record)
+        except (OSError,RuntimeError) as journal_error:
+            print('[WARN] Could not finalize transaction journal: '+str(journal_error),file=sys.stderr)
+        print('[WARN] Transaction '+tid+' failed; inspect with owo transaction info '+tid,file=sys.stderr)
+        if sid: print('[RECOVERY] owo snapshot restore '+sid+' recovery-'+tid[:8],file=sys.stderr)
+        raise
+    return tid
+
+def named_package_owner(data,primary,targets):
+    wanted=set(targets)
+    owners={}
+    for target in wanted:
+        hits=[]
+        if target in primary.get('packages',[]) or target in primary.get('portable',{}): hits.append('default')
+        for name,entry in data['environments'].items():
+            if target in entry['packages']: hits.append(name)
+        if len(hits)>1: raise RuntimeError('Ambiguous package ownership for '+target+'; use explicit environment commands')
+        owners[target]=hits[0] if hits else None
+    names={x for x in owners.values() if x not in ('default',None)}
+    if not names: return None
+    if len(names)!=1 or any(x not in names for x in owners.values()):
+        raise RuntimeError('Mixed environment targets; operate on each environment separately')
+    return names.pop()
+
+def configured_checkpoint():
+    return settings().get('checkpoints',False)
+
+def named_registry_if_present(primary,targets):
+    # Avoid touching new registry/Podman checks on an unchanged 2.x setup.
+    if not os.path.lexists(STATE/'environments.json'): return None,None
+    data=environment_registry(environment_scope())
+    return data,named_package_owner(data,primary,targets)
+
+def update_named_environments(data):
+    # Verify every identity before beginning a multi-environment update.
+    names=sorted(data['environments'])
+    for name in names: ready_environment(data,name)
+    if configured_checkpoint() and names:
+        raise RuntimeError('Checkpoints enabled: stop and update named environments individually to preserve recovery points')
+    for name in names:
+        print('[OwOffload] Updating '+name,flush=True)
+        environment_mutation(data,name,'update')
 
 # Named environment exports are separate from the legacy primary export cache.
 # A launcher records the exact container ID, so a replacement cannot silently
@@ -1439,6 +1595,7 @@ def create_snapshot(envs,data,name):
         if snapshot_inspect_image(tag)!=image: raise RuntimeError('Snapshot image identity changed during verification')
     entry['versions']=versions; entry['state']='ready'; save_snapshots(data)
     print('[OwOffload] Snapshot '+sid+' ready ('+name+', '+str(len(versions))+' packages).',flush=True)
+    return sid
 
 def ready_snapshot(data,sid):
     tag=snapshot_tag(sid)
@@ -1935,10 +2092,12 @@ def configure(args):
         data=settings()
         if not args:
             print(json.dumps(data,indent=2)); return
-        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | storage-uuid UUID')
+        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | checkpoints on/off | storage-uuid UUID')
         key,value=args
         if key=='auto-update' and value in ('on','off'):
             data['auto_update']=value=='on'
+        elif key=='checkpoints' and value in ('on','off'):
+            data['checkpoints']=value=='on'
         elif key=='storage-uuid' and data.get('storage_mode')!='isolated' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
             data['storage_uuid']=value
         else: raise RuntimeError('Invalid configuration option')
@@ -2179,13 +2338,13 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
-    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))) or (action=='bundle' and (len(sys.argv)<3 or sys.argv[2] not in ('export','import'))): return main()
+    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export','remove','update'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))) or (action=='bundle' and (len(sys.argv)<3 or sys.argv[2] not in ('export','import'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
         details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
     if action=='env':
-        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export'): details={'subcommand':sys.argv[2]}
+        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export','remove','update'): details={'subcommand':sys.argv[2]}
     if action in ('snapshot','bundle'):
         details={'subcommand':sys.argv[2]}
     if action=='flatpak':
@@ -2220,6 +2379,8 @@ def main():
         snapshot_command(args); return
     if action=='bundle':
         bundle_command(args); return
+    if action=='transaction':
+        transaction_command(args); return
     if action=='flatpak':
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
@@ -2267,7 +2428,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | checkpoints on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -2280,6 +2441,8 @@ def main():
         setup_for_launch(); os.execvp('distrobox',['distrobox','enter',BOX])
     if action not in ('install','remove','search') and any(x in ('--host','--offload','-C:') for x in args): raise RuntimeError('Destination flags apply to install, remove and search')
     host,args=destination_args(args)
+    update_all=action=='update' and args==['--all']
+    if action=='update' and args and not update_all: raise RuntimeError('Usage: owo update [--all]')
     auto_isolate='--auto-isolate' in args
     if auto_isolate:
         if action!='install' or host: raise RuntimeError('--auto-isolate is only for offloaded repository installs')
@@ -2336,12 +2499,18 @@ def main():
             if install_external(data,args): sync(data); return
             targets=packages(args)
             if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+            envs,owner=named_registry_if_present(data,targets)
+            if owner:
+                environment_mutation(envs,owner,'install',targets,checkpoint=configured_checkpoint()); return
             ensure_ntsync(targets)
             box('sudo','pacman','-Syu','--needed','--',*targets)
             present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); save(data)
             if set(targets)-present: print('[WARN] only exact installed package names are exported; use owo export NAME',file=sys.stderr)
         elif action=='remove':
             targets=packages(args)
+            envs,owner=named_registry_if_present(data,targets)
+            if owner:
+                environment_mutation(envs,owner,'remove',targets,checkpoint=configured_checkpoint()); return
             imports=set(targets)&set(data.get('portable',{}))
             if imports:
                 if len(targets)!=1: raise RuntimeError('Remove imported programs individually')
@@ -2349,8 +2518,17 @@ def main():
             box('sudo','pacman','-R','--',*targets)
             data['packages']=sorted(set(data['packages'])-set(targets)); save(data)
         elif action=='update':
+            envs=None
+            if update_all and os.path.lexists(STATE/'environments.json'):
+                envs=environment_registry(environment_scope())
+                for name in sorted(envs['environments']): ready_environment(envs,name)
+                if configured_checkpoint() and envs['environments']:
+                    raise RuntimeError('Checkpoints enabled: stop and update named environments individually')
             ensure_ntsync()
             box('sudo','pacman','-Syu')
+            if update_all and envs:
+                sync(data)
+                update_named_environments(envs); return
         elif action=='export':
             targets=packages(args); present=local_packages()
             if set(targets)-present: raise RuntimeError('Not installed: '+', '.join(sorted(set(targets)-present)))
