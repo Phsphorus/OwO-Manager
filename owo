@@ -1004,6 +1004,7 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
         box('true')
         if environment_id(container)!=ident: raise RuntimeError('Environment changed before mutation')
         before=package_versions()
+    if not tracked<=before.keys(): raise RuntimeError('Tracked packages are missing before mutation; inspect environment first')
     if checkpoint and before!=snaps['snapshots'][sid]['versions']:
         raise RuntimeError('Environment changed after checkpoint; no package mutation started')
     tid=os.urandom(8).hex()
@@ -1450,6 +1451,7 @@ def plan_command(args):
 
 def experimental_install(primary,targets):
     if not sys.stdin.isatty(): raise RuntimeError('Experimental automatic placement requires an interactive terminal')
+    if configured_checkpoint(): raise RuntimeError('Experimental placement does not support mandatory checkpoints; use explicit named lifecycle commands')
     envs=environment_registry(environment_scope())
     if set(targets)&NTSYNC_TARGETS:
         raise RuntimeError('NTSync targets are not supported by experimental placement; use the normal install path')
@@ -1484,8 +1486,7 @@ def experimental_install(primary,targets):
         with environment_box(container):
             if local_packages() & NTSYNC_TARGETS and not ntsync_provided():
                 raise RuntimeError('NTSync provider requires repair; use named environment installation')
-        install_in_environment(envs,name,targets,refresh=False)
-        sync_environment_exports(envs,name)
+        environment_mutation(envs,name,'install',targets,refresh=False)
 
 # Local software-only snapshots. No home/volume content is intentionally copied.
 # The source stays intact; restoration stages a separate named environment.
