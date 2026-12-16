@@ -1274,6 +1274,20 @@ def single(key):
     return values[0]
 def answer(status,detail,adds=None,removes=None):
     return {'status':status,'detail':detail,'add':adds or {},'remove':removes or {}}
+# alpm_list_t is a public struct in alpm_list.h. Modern libalpm has no
+# alpm_list_getdata symbol; read the documented fields directly.
+class AlpmListNode(c.Structure):
+    _fields_=[('data',c.c_void_p),('prev',c.c_void_p),('next',c.c_void_p)]
+def alpm_list_items(head):
+    seen=set()
+    while head:
+        if head in seen or len(seen)>=100000:
+            raise RuntimeError('Invalid or oversized libalpm transaction list')
+        seen.add(head)
+        node=c.cast(head,c.POINTER(AlpmListNode)).contents
+        if not node.data: raise RuntimeError('Null package in transaction')
+        yield node.data
+        head=node.next
 def planner_main():
     root=single('RootDir'); dbpath=single('DBPath')
     if root!='/' or Path(dbpath).resolve()!=Path('/var/lib/pacman'):
@@ -1313,15 +1327,12 @@ def planner_main():
     prepare=fn('trans_prepare',I,P,c.POINTER(P))
     trans_release=fn('trans_release',I,P)
     getadd=fn('trans_get_add',P,P); getremove=fn('trans_get_remove',P,P)
-    nextitem=fn('list_next',P,P); itemdata=fn('list_getdata',P,P)
     def inventory(head):
         out={}
-        while head:
-            pkg=itemdata(head)
-            if not pkg: raise RuntimeError('Null transaction package')
+        for pkg in alpm_list_items(head):
             name=getname(pkg).decode(); version=getversion(pkg).decode()
             if name in out: raise RuntimeError('Duplicate transaction package')
-            out[name]=version; head=nextitem(head)
+            out[name]=version
         return out
     err=I(); h=initialize(root.encode(),dbpath.encode(),c.byref(err))
     if not h: raise RuntimeError(strerror(err.value).decode())
@@ -1407,8 +1418,17 @@ def dependency_plan(envs,name,targets,refresh=False):
         if refresh: box('sudo','pacman','-Sy')
         before=package_versions()
         result=sp.run(['podman','exec','--env','LC_ALL=C',container,'/usr/bin/python','-I','-c',ALPM_PLANNER,*targets],text=True,capture_output=True)
+        if result.returncode==127:
+            probe=sp.run(['podman','exec',container,'test','-x','/usr/bin/python'],text=True,capture_output=True)
+            if probe.returncode==1:
+                prepare='owo install python' if name=='default' else 'owo env install '+name+' python'
+                if before!=package_versions() or environment_id(container)!=ident:
+                    raise RuntimeError('Environment changed during dependency planning')
+                return {'status':'blocked','detail':'Python planner runtime is missing in '+name+'; explicitly prepare with '+prepare+' (installs Python and performs a normal package upgrade), then retry planning','add':{},'remove':{}}
         if result.returncode:
-            raise RuntimeError('Dependency planner unavailable in '+name+'; requires /usr/bin/python and supported libalpm (exit '+str(result.returncode)+')')
+            diagnostic=(result.stderr or '').strip().splitlines()
+            suffix=': '+diagnostic[-1][:400] if diagnostic else ''
+            raise RuntimeError('Dependency planner unavailable in '+name+'; requires /usr/bin/python and supported libalpm (exit '+str(result.returncode)+')'+suffix)
         plan=parse_dependency_plan(result.stdout)
         if before!=package_versions(): raise RuntimeError('Installed package inventory changed while planning')
         if environment_id(container)!=ident: raise RuntimeError('Environment changed during dependency planning')

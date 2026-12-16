@@ -18,6 +18,26 @@ class PlannerTests(unittest.TestCase):
         compile(m.ALPM_PLANNER,'alpm-planner','exec')
         self.assertNotIn("fn('trans_commit'",m.ALPM_PLANNER)
         self.assertIn("fn('trans_get_remove'",m.ALPM_PLANNER)
+    def test_public_list_node_iteration(self):
+        import ast, ctypes as c
+        tree=ast.parse(m.ALPM_PLANNER)
+        definitions=[x for x in tree.body if isinstance(x,(ast.ClassDef,ast.FunctionDef)) and x.name in ('AlpmListNode','alpm_list_items')]
+        ns={'c':c}; exec(compile(ast.Module(body=definitions,type_ignores=[]),'list-test','exec'),ns)
+        node=ns['AlpmListNode']; items=ns['alpm_list_items']
+        first=node(123,None,None); second=node(456,c.addressof(first),None)
+        first.next=c.addressof(second)
+        self.assertEqual(list(items(c.addressof(first))),[123,456])
+        self.assertEqual(list(items(None)),[])
+        second.next=c.addressof(first)
+        with self.assertRaisesRegex(RuntimeError,'Invalid or oversized'): list(items(c.addressof(first)))
+        self.assertNotIn("fn('list_getdata'",m.ALPM_PLANNER)
+    def test_missing_python_is_blocked_not_conflict(self):
+        missing=SimpleNamespace(returncode=127,stdout='',stderr='')
+        absent=SimpleNamespace(returncode=1,stdout='',stderr='')
+        with patch.object(m,'ready_environment',return_value='arch-apps'),patch.object(m,'environment_id',return_value='a'*64),patch.object(m,'box'),patch.object(m,'package_versions',return_value={}),patch.object(m.sp,'run',side_effect=[missing,absent]):
+            result=m.dependency_plan(self.envs,'audio',['vlc'])
+        self.assertEqual(result['status'],'blocked')
+        self.assertIn('owo env install audio python',result['detail'])
     def test_compatible_primary_wins(self):
         p=Mock(return_value=plan('compatible'))
         self.assertEqual(m.choose_placement(self.envs,self.primary,['vlc'],p),'default')
@@ -56,7 +76,7 @@ class PlannerTests(unittest.TestCase):
         box.assert_called_once_with('true')
         self.assertIn('LC_ALL=C',invoke.call_args.args[0])
     def test_planner_process_failure_is_not_conflict(self):
-        with patch.object(m,'ready_environment',return_value='arch-apps'),patch.object(m,'environment_id',return_value='a'*64),patch.object(m,'box'),patch.object(m,'package_versions',return_value={}),patch.object(m.sp,'run',return_value=SimpleNamespace(returncode=127,stdout='')):
+        with patch.object(m,'ready_environment',return_value='arch-apps'),patch.object(m,'environment_id',return_value='a'*64),patch.object(m,'box'),patch.object(m,'package_versions',return_value={}),patch.object(m.sp,'run',return_value=SimpleNamespace(returncode=127,stdout='',stderr='')):
             with self.assertRaisesRegex(RuntimeError,'planner unavailable'):
                 m.dependency_plan(self.envs,'default',['vlc'])
     def test_inventory_race_rejected(self):
