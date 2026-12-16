@@ -1479,6 +1479,274 @@ def snapshot_command(args):
         elif action=='create': create_snapshot(envs,data,rest[0] if rest else 'default')
         elif action=='restore': restore_snapshot(envs,data,*rest)
 
+# Portable environments: versioned, software-only bundles. Integrity is not
+# authenticity; explicitly trust executable image content before importing.
+BUNDLE_SCHEMA=1
+BUNDLE_FORMAT='owo-environment'
+BUNDLE_MANIFEST_MAX=4*1024**2
+BUNDLE_IMAGE_MAX=128*1024**3
+BUNDLE_ARCHES={'x86_64':'amd64','aarch64':'arm64'}
+
+def bundle_arch():
+    arch=BUNDLE_ARCHES.get(os.uname().machine)
+    if arch is None: raise RuntimeError('Unsupported host architecture for portable environments')
+    return arch
+
+def bundle_hash(path):
+    h=hashlib.sha256(); size=0
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024**2),b''):
+            size+=len(chunk)
+            if size>BUNDLE_IMAGE_MAX: raise RuntimeError('Bundle image exceeds supported size')
+            h.update(chunk)
+    return h.hexdigest(),size
+
+def bundle_json(raw):
+    def unique(items):
+        out={}
+        for key,value in items:
+            if key in out: raise RuntimeError('Duplicate bundle manifest key: '+key)
+            out[key]=value
+        return out
+    try: return json.loads(raw,object_pairs_hook=unique)
+    except (ValueError,UnicodeError) as e: raise RuntimeError('Invalid bundle manifest JSON') from e
+
+def validate_bundle_manifest(data):
+    fields={'format','schema','os','architecture','image_id','image_sha256','image_bytes','image_tag','versions','packages'}
+    if not isinstance(data,dict) or set(data)!=fields or data['format']!=BUNDLE_FORMAT or type(data['schema']) is not int or data['schema']!=BUNDLE_SCHEMA:
+        raise RuntimeError('Unsupported bundle manifest schema')
+    if data['os']!='linux' or data['architecture'] not in ('amd64','arm64'):
+        raise RuntimeError('Unsupported bundle platform')
+    for key in ('image_id','image_sha256'):
+        if not isinstance(data[key],str) or not ENV_ID.fullmatch(data[key]):
+            raise RuntimeError('Invalid bundle image digest')
+    tag=data['image_tag']
+    if not isinstance(tag,str) or not re.fullmatch(r'localhost/owo-snapshot:[a-f0-9]{16}',tag):
+        raise RuntimeError('Invalid bundle image tag')
+    if type(data['image_bytes']) is not int or not 0<data['image_bytes']<=BUNDLE_IMAGE_MAX:
+        raise RuntimeError('Invalid bundle image size')
+    versions=data['versions']; packages_=data['packages']
+    if not isinstance(versions,dict) or not versions or len(versions)>100000 or not all(isinstance(k,str) and valid(k) and isinstance(v,str) and v and len(v)<=256 and not any(c.isspace() for c in v) for k,v in versions.items()):
+        raise RuntimeError('Invalid bundle package versions')
+    if not isinstance(packages_,list) or not all(isinstance(x,str) and valid(x) for x in packages_) or len(set(packages_))!=len(packages_) or not set(packages_)<=versions.keys():
+        raise RuntimeError('Invalid bundle tracked packages')
+    return data
+
+def bundle_path(value):
+    path=Path(value).expanduser().absolute()
+    if path.suffix.lower()!='.owo': raise RuntimeError('Portable environment files must use the .owo extension')
+    return path
+
+def bundle_image_platform(image):
+    raw=call('podman','image','inspect','--format','{{.Os}} {{.Architecture}}',image,capture=True).strip().split()
+    if len(raw)!=2 or raw[0]!='linux' or raw[1] not in ('amd64','arm64'):
+        raise RuntimeError('Unsupported image platform')
+    return tuple(raw)
+
+def bundle_tar_add(tf,path,name):
+    # Deliberately avoid host ownership, timestamps and pathname metadata.
+    info=tarfile.TarInfo(name); info.size=path.stat().st_size; info.mode=0o600
+    with path.open('rb') as f: tf.addfile(info,f)
+
+def bundle_export(entry,destination):
+    destination=bundle_path(destination)
+    if os.path.lexists(destination): raise RuntimeError('Bundle destination already exists')
+    if not destination.parent.is_dir(): raise RuntimeError('Bundle destination directory does not exist')
+    image=entry['image_id']
+    if snapshot_inspect_image(entry['tag'])!=image: raise RuntimeError('Snapshot image identity changed')
+    platform,arch=bundle_image_platform(image)
+    if snapshot_versions(image)!=entry['versions']: raise RuntimeError('Snapshot package inventory changed')
+    # The destination and staging archive occupy space simultaneously.
+    raw=call('podman','image','inspect','--format','{{.Size}}',image,capture=True).strip()
+    if not raw.isdigit() or int(raw)<=0: raise RuntimeError('Cannot estimate bundle size')
+    if shutil.disk_usage(destination.parent).free<3*int(raw)+256*1024**2:
+        raise RuntimeError('Insufficient destination space for bundle staging')
+    print('[WARN] Bundles include container-local files and image configuration. Review for secrets before sharing.',file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix='.owo-bundle-',dir=destination.parent) as work:
+        work=Path(work); imagefile=work/'image.tar'; manifest=work/'manifest.json'; outer=work/'bundle.owo'
+        with progress('Save OCI environment image'):
+            # Save the verified tag, not an untagged ID: the importer validates
+            # the exact OCI reference and refuses to overwrite another tag.
+            call('podman','save','--format','oci-archive','--output',imagefile,entry['tag'])
+        if snapshot_inspect_image(entry['tag'])!=image: raise RuntimeError('Snapshot tag changed during export')
+        digest,size=bundle_hash(imagefile)
+        data=validate_bundle_manifest({'format':BUNDLE_FORMAT,'schema':BUNDLE_SCHEMA,'os':platform,'architecture':arch,
+            'image_id':image,'image_sha256':digest,'image_bytes':size,'image_tag':entry['tag'],
+            'versions':entry['versions'],'packages':entry['packages']})
+        verify_oci_archive(imagefile,data)
+        raw=(json.dumps(data,sort_keys=True,indent=2)+'\n').encode()
+        if len(raw)>BUNDLE_MANIFEST_MAX: raise RuntimeError('Bundle manifest too large')
+        manifest.write_bytes(raw)
+        with progress('Write portable environment bundle'):
+            with tarfile.open(outer,'w',format=tarfile.PAX_FORMAT) as tf:
+                bundle_tar_add(tf,manifest,'manifest.json')
+                bundle_tar_add(tf,imagefile,'image.tar')
+            with outer.open('rb') as f: os.fsync(f.fileno())
+            # Exclusive publish, with no overwrite. A hard link keeps the
+            # completed archive atomic on filesystems that support links.
+            try: os.link(outer,destination)
+            except FileExistsError: raise RuntimeError('Bundle destination appeared during export')
+            except OSError as e: raise RuntimeError('Destination filesystem must support hard links for atomic bundle publication') from e
+    print('[OwOffload] Exported '+str(destination),flush=True)
+
+def bundle_members(tf):
+    # Only the two exact regular members are allowed. No extractall, links,
+    # paths, devices, compression bombs or unbounded member enumeration.
+    members={}
+    for member in tf:
+        if member.name not in ('manifest.json','image.tar') or member.name in members or not member.isfile() or member.issparse():
+            raise RuntimeError('Unexpected or unsafe bundle archive member')
+        limit=BUNDLE_MANIFEST_MAX if member.name=='manifest.json' else BUNDLE_IMAGE_MAX
+        if not 0<member.size<=limit: raise RuntimeError('Bundle member exceeds size limit')
+        members[member.name]=member
+    if set(members)!= {'manifest.json','image.tar'}: raise RuntimeError('Incomplete bundle archive')
+    return members
+
+def read_bundle_manifest(tf,members):
+    with tf.extractfile(members['manifest.json']) as f: raw=f.read(BUNDLE_MANIFEST_MAX+1)
+    if len(raw)!=members['manifest.json'].size: raise RuntimeError('Truncated bundle manifest')
+    data=validate_bundle_manifest(bundle_json(raw))
+    if members['image.tar'].size!=data['image_bytes']: raise RuntimeError('Bundle image size mismatch')
+    return data
+
+@contextmanager
+def open_bundle(path):
+    path=bundle_path(path)
+    if path.is_symlink() or not path.is_file(): raise RuntimeError('Bundle must be a regular file')
+    if path.stat().st_size>BUNDLE_IMAGE_MAX+BUNDLE_MANIFEST_MAX+16*1024**2:
+        raise RuntimeError('Bundle exceeds supported archive size')
+    try:
+        with tarfile.open(path,'r:') as tf:
+            members=bundle_members(tf)
+            yield tf,members,read_bundle_manifest(tf,members)
+    except tarfile.TarError as e: raise RuntimeError('Invalid uncompressed .owo archive') from e
+
+def stage_bundle_image(tf,members,data,path):
+    h=hashlib.sha256(); count=0
+    with tf.extractfile(members['image.tar']) as source,path.open('xb') as dest:
+        for chunk in iter(lambda:source.read(1024**2),b''):
+            count+=len(chunk)
+            if count>data['image_bytes']: raise RuntimeError('Bundle image exceeded declared size')
+            h.update(chunk); dest.write(chunk)
+        dest.flush(); os.fsync(dest.fileno())
+    if count!=data['image_bytes'] or h.hexdigest()!=data['image_sha256']:
+        raise RuntimeError('Bundle image integrity verification failed')
+
+def verify_oci_archive(path,data):
+    # Validate the OCI wrapper and referenced blob bytes before handing it
+    # to Podman. Inner filesystem layers are still executable trusted input.
+    with tarfile.open(path,'r:') as tf:
+        entries={}
+        for member in tf:
+            name=member.name.removeprefix('./').rstrip('/')
+            if member.isdir() and name in ('','blobs','blobs/sha256'): continue
+            if not member.isfile() or member.issparse() or name in entries or not (name in ('oci-layout','index.json') or re.fullmatch(r'blobs/sha256/[a-f0-9]{64}',name)):
+                raise RuntimeError('Unexpected OCI archive member')
+            if not 0<=member.size<=BUNDLE_IMAGE_MAX or len(entries)>=10000:
+                raise RuntimeError('OCI archive bounds exceeded')
+            entries[name]=member
+        def small_json(name):
+            member=entries.get(name)
+            if member is None or not 0<member.size<=BUNDLE_MANIFEST_MAX: raise RuntimeError('Missing or oversized OCI metadata')
+            with tf.extractfile(member) as f: return bundle_json(f.read(BUNDLE_MANIFEST_MAX+1))
+        def blob(desc):
+            if not isinstance(desc,dict) or not isinstance(desc.get('digest'),str) or not re.fullmatch(r'sha256:[a-f0-9]{64}',desc['digest']):
+                raise RuntimeError('Invalid OCI descriptor digest')
+            name='blobs/sha256/'+desc['digest'][7:]
+            member=entries.get(name)
+            if member is None or type(desc.get('size')) is not int or member.size!=desc['size']:
+                raise RuntimeError('Missing OCI blob or incorrect size')
+            h=hashlib.sha256()
+            with tf.extractfile(member) as f:
+                for chunk in iter(lambda:f.read(1024**2),b''): h.update(chunk)
+            if h.hexdigest()!=desc['digest'][7:]: raise RuntimeError('OCI blob integrity check failed')
+            return name
+        layout=small_json('oci-layout'); index=small_json('index.json')
+        if not isinstance(layout,dict) or layout.get('imageLayoutVersion')!='1.0.0' or not isinstance(index,dict) or index.get('schemaVersion')!=2:
+            raise RuntimeError('Unsupported OCI layout')
+        manifests=index.get('manifests')
+        if not isinstance(manifests,list) or len(manifests)!=1: raise RuntimeError('Bundle must contain exactly one OCI image')
+        desc=manifests[0]
+        if not isinstance(desc,dict) or desc.get('mediaType')!='application/vnd.oci.image.manifest.v1+json':
+            raise RuntimeError('Unsupported OCI manifest type')
+        annotations=desc.get('annotations',{})
+        # Podman/containers-image may use either the full reference or its
+        # tag component for org.opencontainers.image.ref.name.
+        if not isinstance(annotations,dict) or annotations.get('org.opencontainers.image.ref.name') not in (data['image_tag'],data['image_tag'].split(':',1)[1]):
+            raise RuntimeError('OCI image reference does not match bundle manifest')
+        manifest_name=blob(desc); manifest=small_json(manifest_name)
+        if not isinstance(manifest,dict) or manifest.get('schemaVersion')!=2: raise RuntimeError('Invalid OCI image manifest')
+        config=manifest.get('config')
+        config_name=blob(config)
+        if config_name.rsplit('/',1)[1]!=data['image_id']: raise RuntimeError('OCI config identity does not match bundle')
+        meta=small_json(config_name)
+        if not isinstance(meta,dict) or meta.get('os')!=data['os'] or meta.get('architecture')!=data['architecture']:
+            raise RuntimeError('OCI image platform mismatch')
+        layers=manifest.get('layers')
+        if not isinstance(layers,list) or len(layers)>4096: raise RuntimeError('Invalid OCI layer list')
+        referenced={'oci-layout','index.json',manifest_name,config_name}
+        for layer in layers:
+            if not isinstance(layer,dict) or layer.get('mediaType') not in ('application/vnd.oci.image.layer.v1.tar','application/vnd.oci.image.layer.v1.tar+gzip','application/vnd.oci.image.layer.v1.tar+zstd'):
+                raise RuntimeError('Unsupported OCI layer media type')
+            referenced.add(blob(layer))
+        if set(entries)!=referenced: raise RuntimeError('OCI archive contains unreferenced content')
+
+def bundle_import(envs,path,name,trusted=False):
+    if not trusted: raise RuntimeError('Import executes image content; inspect the bundle and pass --trust only if you trust its source')
+    if not valid_environment(name) or name in envs['environments']:
+        raise RuntimeError('Choose an unused named environment; default cannot be replaced')
+    with open_bundle(path) as (tf,members,data):
+        if data['architecture']!=bundle_arch(): raise RuntimeError('Bundle architecture does not match this host')
+        if shutil.disk_usage(STORE).free<3*data['image_bytes']+512*1024**2:
+            raise RuntimeError('Insufficient OwOffload headroom for staged import')
+        # Reject tag collisions rather than allowing podman load to retag
+        # an existing snapshot or unrelated image. Identical existing image
+        # with the same tag may be reused after archive verification.
+        tag=data['image_tag']; image=data['image_id']
+        exists=sp.run(['podman','image','exists',tag]).returncode
+        if exists not in (0,1): raise RuntimeError('Cannot verify import image tag availability')
+        if exists==0 and snapshot_inspect_image(tag)!=image:
+            raise RuntimeError('Bundle image tag conflicts with existing local image')
+        with tempfile.TemporaryDirectory(prefix='.owo-import-',dir=STORE) as work:
+            staged=Path(work)/'image.tar'
+            with progress('Verify portable environment archive'):
+                stage_bundle_image(tf,members,data,staged)
+                verify_oci_archive(staged,data)
+            if exists==1:
+                if sp.run(['podman','image','exists',tag]).returncode!=1:
+                    raise RuntimeError('Bundle image tag appeared during import')
+                with progress('Load verified OCI environment image'):
+                    call('podman','load','--input',staged)
+            if snapshot_inspect_image(tag)!=image: raise RuntimeError('Loaded image identity differs from bundle; inspect local images')
+            if bundle_image_platform(image)!=(data['os'],data['architecture']):
+                raise RuntimeError('Loaded image platform differs from bundle')
+            if snapshot_versions(image)!=data['versions']: raise RuntimeError('Loaded image package inventory differs from bundle')
+        create_environment(envs,name,image=tag,snapshot=data)
+    print('[OwOffload] Imported environment '+name+'; use owo env export '+name+' to publish launchers.',flush=True)
+
+def bundle_command(args):
+    usage='Usage: owo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'
+    if not args: raise RuntimeError(usage)
+    action,*rest=args
+    if action=='inspect' and len(rest)==1:
+        with open_bundle(rest[0]) as (tf,members,data):
+            # Inspect verifies the outer image hash without loading or executing.
+            h=hashlib.sha256(); count=0
+            with tf.extractfile(members['image.tar']) as f:
+                for chunk in iter(lambda:f.read(1024**2),b''): h.update(chunk); count+=len(chunk)
+            if count!=data['image_bytes'] or h.hexdigest()!=data['image_sha256']:
+                raise RuntimeError('Bundle image integrity verification failed')
+            print(json.dumps(data,indent=2))
+        return
+    if not ((action=='export' and len(rest)==2) or (action=='import' and len(rest)==3 and rest[2]=='--trust')):
+        raise RuntimeError(usage)
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        scope=environment_scope()
+        if action=='export': bundle_export(ready_snapshot(snapshot_registry(scope),rest[0]),rest[1])
+        else: bundle_import(environment_registry(scope),rest[0],rest[1],trusted=True)
+
 # Destinations are explicit, independent of physical drive names.
 def destination_args(args):
     host=any(x in ('--host','-C:') for x in args)
@@ -1776,7 +2044,7 @@ def nightly_update():
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -1911,14 +2179,14 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
-    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))): return main()
+    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))) or (action=='bundle' and (len(sys.argv)<3 or sys.argv[2] not in ('export','import'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
         details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
     if action=='env':
         if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export'): details={'subcommand':sys.argv[2]}
-    if action=='snapshot':
+    if action in ('snapshot','bundle'):
         details={'subcommand':sys.argv[2]}
     if action=='flatpak':
         details={'host':any(x in ('--host','-C:') for x in sys.argv[3:])}
@@ -1950,6 +2218,8 @@ def main():
         plan_command(args); return
     if action=='snapshot':
         snapshot_command(args); return
+    if action=='bundle':
+        bundle_command(args); return
     if action=='flatpak':
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
@@ -1997,7 +2267,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
