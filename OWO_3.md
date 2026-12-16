@@ -59,3 +59,7 @@ Snapshots are local container images, not portable or sanitized backups. Keep su
 ### Lifecycle and transaction journal
 
 Named lifecycle operations now share a journal, optional stopped-container recovery checkpoints, and export reconciliation. `owo env update NAME --checkpoint`, `owo env remove NAME --checkpoint PACKAGE`, `owo config checkpoints on`, `owo transaction list`, `owo transaction info ID`, and `owo update --all` are available. Batch updates are sequential; no silent application termination, automatic in-place rollback or snapshot pruning. Named experimental placement also uses the journal and refuses to run when mandatory checkpoints are enabled. Default primary behavior remains intact. Live tests and mandatory transaction enforcement remain development gates.
+
+### Resource management
+
+Native identity-checked environment and snapshot deletion, restartable deletion state, graph accounting (`owo storage`) and preview-first retention (`owo snapshot retain`) are implemented. Retention applies only to older checkpoints referenced by successful transactions, preserving manual snapshots and failed/pending recovery references. No global prune, implicit application stop, shared-home deletion or primary deletion.

@@ -754,13 +754,14 @@ INTERVAL=86400
 MAX_ASSET=2*1024*1024
 
 def settings():
-    data={'auto_update':True,'storage_uuid':None,'checkpoints':False}
+    data={'auto_update':True,'storage_uuid':None,'checkpoints':False,'snapshot_keep':3}
     if CONFIG.exists():
         raw=json.loads(CONFIG.read_text())
         if not isinstance(raw,dict): raise RuntimeError('Invalid OwO configuration')
         data.update(raw)
     if type(data['auto_update']) is not bool: raise RuntimeError('Invalid auto_update configuration')
     if type(data['checkpoints']) is not bool: raise RuntimeError('Invalid checkpoints configuration')
+    if type(data['snapshot_keep']) is not int or not 1<=data['snapshot_keep']<=1000: raise RuntimeError('Invalid snapshot retention setting')
     return data
 
 def atomic_bytes(path,content,mode=0o600):
@@ -809,7 +810,7 @@ def environment_registry(scope):
         container=entry.get('container'); ident=entry.get('container_id'); state=entry.get('state'); targets=entry.get('packages')
         if not isinstance(container,str) or not ENV_BOX.fullmatch(container) or container in seen:
             raise RuntimeError('Invalid or duplicate environment container')
-        if state not in ('pending','ready') or (ident is not None and (not isinstance(ident,str) or not ENV_ID.fullmatch(ident))) or (state=='ready' and ident is None):
+        if state not in ('pending','ready','deleting') or (ident is not None and (not isinstance(ident,str) or not ENV_ID.fullmatch(ident))) or (state in ('ready','deleting') and ident is None):
             raise RuntimeError('Invalid environment identity or state')
         if not isinstance(targets,list) or not all(isinstance(x,str) and valid(x) for x in targets) or len(set(targets))!=len(targets):
             raise RuntimeError('Invalid environment package registry')
@@ -893,13 +894,15 @@ def install_in_environment(data,name,targets,refresh=True):
     print('[OwOffload] Installed into '+name+'.',flush=True)
 
 def environment_command(args):
-    usage='Usage: owo env list | info NAME | create NAME | stop NAME | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...'
+    usage='Usage: owo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...'
     if not args: raise RuntimeError(usage)
     action,*rest=args
     checkpoint=False
+    yes=False
+    if action=='delete' and len(rest)==2 and rest[1]=='--yes': yes=True; rest=rest[:1]
     if action in ('install','remove','update') and len(rest)>=2 and rest[1]=='--checkpoint':
         checkpoint=True; rest=[rest[0],*rest[2:]]
-    if not ((action=='list' and not rest) or (action in ('info','create','stop','export','update') and len(rest)==1) or (action in ('install','remove','run') and len(rest)>=2)):
+    if not ((action=='list' and not rest) or (action in ('info','create','stop','export','update','delete') and len(rest)==1) or (action in ('install','remove','run') and len(rest)>=2)):
         raise RuntimeError(usage)
     if rest and rest[0]!='default' and not valid_environment(rest[0]): raise RuntimeError('Invalid environment name')
     launch=None
@@ -922,6 +925,7 @@ def environment_command(args):
                 if entry['state']=='ready': ready_environment(data,name)
                 print(json.dumps(dict(entry,name=name),indent=2))
         elif action=='create': create_environment(data,rest[0])
+        elif action=='delete': environment_delete(data,rest[0],yes=yes)
         elif action=='stop':
             container=ready_environment(data,rest[0]); ident=environment_id(container)
             print('[OwOffload] Stopping '+rest[0]+'; close running applications first.',flush=True)
@@ -1532,14 +1536,14 @@ def snapshot_registry(scope):
         raise RuntimeError('Snapshot registry schema or storage identity mismatch')
     for sid,entry in data['snapshots'].items():
         tag=snapshot_tag(sid)
-        if not isinstance(entry,dict) or entry.get('tag')!=tag or entry.get('state') not in ('pending','ready'):
+        if not isinstance(entry,dict) or entry.get('tag')!=tag or entry.get('state') not in ('pending','ready','deleting'):
             raise RuntimeError('Invalid snapshot entry')
         name=entry.get('environment'); source=entry.get('container_id'); image=entry.get('image_id')
         if (name!='default' and not valid_environment(name)) or not isinstance(source,str) or not ENV_ID.fullmatch(source):
             raise RuntimeError('Invalid snapshot source identity')
         if image is not None and (not isinstance(image,str) or not ENV_ID.fullmatch(image)):
             raise RuntimeError('Invalid snapshot image identity')
-        if entry['state']=='ready' and image is None: raise RuntimeError('Snapshot has no image')
+        if entry['state'] in ('ready','deleting') and image is None: raise RuntimeError('Snapshot has no image')
         versions=entry.get('versions'); targets=entry.get('packages')
         if not isinstance(versions,dict) or not all(isinstance(k,str) and valid(k) and isinstance(v,str) and v and not any(c.isspace() for c in v) for k,v in versions.items()):
             raise RuntimeError('Invalid snapshot package versions')
@@ -1635,10 +1639,25 @@ def restore_snapshot(envs,data,sid,name):
     print('[OwOffload] Recovered snapshot '+sid+' into '+name+'; original environment unchanged.',flush=True)
 
 def snapshot_command(args):
-    usage='Usage: owo snapshot list | info ID | create [ENV] | restore ID NEW_ENV'
+    usage='Usage: owo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]'
     if not args: raise RuntimeError(usage)
     action,*rest=args
-    if not ((action=='list' and not rest) or (action=='create' and len(rest)<=1) or (action=='info' and len(rest)==1) or (action=='restore' and len(rest)==2)):
+    yes=False; allow_history=False; apply=False; keep=None
+    if action=='delete':
+        if not rest or len(rest[1:])!=len(set(rest[1:])) or any(x not in ('--yes','--history') for x in rest[1:]): raise RuntimeError(usage)
+        yes='--yes' in rest[1:]; allow_history='--history' in rest[1:]; rest=rest[:1]
+    elif action=='retain':
+        rest=list(rest)
+        if rest.count('--apply')>1 or rest.count('--yes')>1: raise RuntimeError(usage)
+        apply='--apply' in rest; yes='--yes' in rest
+        rest=[x for x in rest if x not in ('--apply','--yes')]
+        if rest:
+            if len(rest)!=2 or rest[0]!='--keep' or not re.fullmatch(r'[0-9]{1,4}',rest[1]): raise RuntimeError(usage)
+            keep=int(rest[1])
+        else: keep=settings()['snapshot_keep']
+        if yes and not apply: raise RuntimeError('--yes requires --apply')
+        rest=[]
+    if not ((action in ('list','retain') and not rest) or (action=='create' and len(rest)<=1) or (action in ('info','delete') and len(rest)==1) or (action=='restore' and len(rest)==2)):
         raise RuntimeError(usage)
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
@@ -1656,6 +1675,167 @@ def snapshot_command(args):
             print(json.dumps(dict(entry,id=sid),indent=2))
         elif action=='create': create_snapshot(envs,data,rest[0] if rest else 'default')
         elif action=='restore': restore_snapshot(envs,data,*rest)
+        elif action=='delete': snapshot_delete(data,rest[0],yes=yes,allow_history=allow_history)
+        elif action=='retain': snapshot_retention(data,keep,apply=apply,yes=yes)
+
+# Resource management. Destructive operations are explicitly scoped to the
+# verified graph and a registry identity. Never use force, volume deletion,
+# system prune, or container-name adoption.
+def resource_exists(kind,reference):
+    result=sp.run(['podman',kind,'exists',reference],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    if result.returncode not in (0,1): raise RuntimeError('Cannot verify '+kind+' existence: '+reference)
+    return result.returncode==0
+
+def confirm_cleanup(message,yes=False):
+    print(message,flush=True)
+    if yes: return
+    if not sys.stdin.isatty(): raise RuntimeError('Destructive operation requires a terminal or explicit --yes')
+    if input('Continue? [y/N] ').strip().lower() not in ('y','yes'):
+        raise RuntimeError('Cleanup canceled')
+
+def environment_delete(data,name,yes=False):
+    if not valid_environment(name): raise RuntimeError('The primary environment cannot be deleted')
+    entry=data['environments'].get(name)
+    if not entry: raise RuntimeError('Unknown environment: '+name)
+    container=entry['container']; ident=entry['container_id']
+    if entry['state'] not in ('ready','deleting') or ident is None:
+        raise RuntimeError('Pending environment requires manual identity inspection; refusing deletion')
+    exists=resource_exists('container',container)
+    if exists:
+        if environment_id(container)!=ident: raise RuntimeError('Environment container identity changed; refusing deletion')
+        stopped_environment(container,ident)
+    else:
+        if entry['state']!='deleting': raise RuntimeError('Registered container missing; refusing to forget its identity automatically')
+        if resource_exists('container',ident): raise RuntimeError('Registered container was renamed; refusing deletion')
+    confirm_cleanup('Delete environment '+name+' ('+ident+') and its owned launchers? Snapshots and shared home remain intact.',yes)
+    entry['state']='deleting'; save_environments(data)
+    if exists:
+        stopped_environment(container,ident)
+        # Exact immutable ID; Podman refuses running containers.
+        call('podman','rm',ident)
+    if resource_exists('container',ident) or resource_exists('container',container):
+        raise RuntimeError('Container removal not verified; registry retained in deleting state')
+    changed=reconcile_environment_exports(entry,{'bin':{},'desktop':{}})
+    del data['environments'][name]; save_environments(data)
+    if changed and shutil.which('kbuildsycoca6'):
+        sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    print('[OwOffload] Deleted environment '+name+'; snapshots and shared data retained.',flush=True)
+
+def snapshot_journal_references(scope):
+    refs={}
+    directory=transaction_dir()
+    if not directory.exists(): return refs
+    for p in directory.iterdir():
+        if p.suffix!='.json' or not TX_ID.fullmatch(p.stem): continue
+        record=read_transaction(p.stem)
+        if record.get('scope')!=scope: continue
+        sid=record.get('snapshot')
+        if sid is None: continue
+        if not isinstance(sid,str) or not SNAP_ID.fullmatch(sid):
+            raise RuntimeError('Invalid transaction snapshot reference')
+        refs.setdefault(sid,[]).append(record)
+    return refs
+
+def snapshot_dependents(image):
+    # Inspect all graph containers, including unmanaged ones. A referenced
+    # snapshot is kept even if Podman would allow removing just its tag.
+    ids=call('podman','ps','--all','--no-trunc','--format','{{.ID}}',capture=True).splitlines()
+    result=[]
+    for ident in ids:
+        if not ENV_ID.fullmatch(ident): raise RuntimeError('Invalid container identity in storage inventory')
+        used=snapshot_image_id(call('podman','container','inspect','--format','{{.Image}}',ident,capture=True))
+        if used==image: result.append(ident)
+    return result
+
+def snapshot_delete(data,sid,yes=False,allow_history=False):
+    tag=snapshot_tag(sid); entry=data['snapshots'].get(sid)
+    if not entry or entry['state'] not in ('ready','deleting') or entry['image_id'] is None:
+        raise RuntimeError('Snapshot is missing or incomplete; refusing deletion')
+    image=entry['image_id']
+    refs=snapshot_journal_references(data['scope']).get(sid,[])
+    if any(r['state']!='complete' for r in refs):
+        raise RuntimeError('Snapshot is a recovery point for a failed or pending transaction; retained')
+    if refs and not allow_history:
+        raise RuntimeError('Snapshot is referenced by completed transactions; pass --history to explicitly retire that recovery point')
+    exists=resource_exists('image',tag)
+    if exists:
+        if snapshot_inspect_image(tag)!=image: raise RuntimeError('Snapshot image identity changed; refusing deletion')
+        if snapshot_dependents(image): raise RuntimeError('Snapshot image is used by an existing container; delete dependent environments first')
+    elif entry['state']!='deleting':
+        raise RuntimeError('Registered snapshot tag is missing; refusing to forget it automatically')
+    confirm_cleanup('Delete snapshot '+sid+' ('+image+')? Any separate .owo bundle is retained.',yes)
+    entry['state']='deleting'; save_snapshots(data)
+    if exists:
+        if snapshot_inspect_image(tag)!=image: raise RuntimeError('Snapshot image identity changed during deletion')
+        if snapshot_dependents(image): raise RuntimeError('Snapshot gained a dependent container during deletion')
+        # Remove this exact tag only; never force or recursively prune layers.
+        call('podman','rmi','--no-prune',tag)
+    if resource_exists('image',tag): raise RuntimeError('Snapshot tag removal not verified; registry retained')
+    del data['snapshots'][sid]; save_snapshots(data)
+    print('[OwOffload] Deleted snapshot '+sid+'; shared layers may remain in use.',flush=True)
+
+def retention_candidates(data,keep,refs):
+    if type(keep) is not int or not 1<=keep<=1000: raise RuntimeError('Retention must keep 1–1000 successful checkpoints per source container')
+    groups={}
+    for sid,entry in data['snapshots'].items():
+        history=refs.get(sid,[])
+        # A manual snapshot, an incomplete snapshot, or any recovery point
+        # associated with a failed/interrupted transaction is never eligible.
+        if entry['state']!='ready' or not history or any(r['state']!='complete' for r in history): continue
+        key=entry['container_id']
+        groups.setdefault(key,[]).append((entry['created'],sid))
+    candidates=[]
+    for rows in groups.values():
+        candidates.extend(sid for _,sid in sorted(rows,reverse=True)[keep:])
+    return sorted(candidates)
+
+def snapshot_retention(data,keep,apply=False,yes=False):
+    refs=snapshot_journal_references(data['scope'])
+    candidates=retention_candidates(data,keep,refs)
+    eligible=[]
+    for sid in candidates:
+        entry=ready_snapshot(data,sid)
+        if snapshot_dependents(entry['image_id']):
+            print('[KEEP] '+sid+' — used by existing container'); continue
+        eligible.append(sid); print(('[DELETE] ' if apply else '[WOULD DELETE] ')+sid+' — '+entry['environment'])
+    if not eligible:
+        print('No eligible snapshots for retention cleanup.'); return
+    if not apply:
+        print('Preview only. Run again with --apply to retire these completed-transaction checkpoints.'); return
+    confirm_cleanup('Retire '+str(len(eligible))+' old completed-transaction checkpoints?',yes)
+    for sid in eligible: snapshot_delete(data,sid,yes=True,allow_history=True)
+
+def storage_accounting(scope,envs,snaps):
+    usage=shutil.disk_usage(STORE)
+    print(json.dumps({'graph_root':scope['graph_root'],'filesystem_uuid':scope['uuid'],
+        'filesystem_bytes':{'total':usage.total,'used':usage.used,'available':usage.free},
+        'registered_named_environments':len(envs['environments']),
+        'registered_snapshots':len(snaps['snapshots'])},indent=2))
+    print('\nPodman graph usage (includes shared layers; image sizes are not additive):',flush=True)
+    call('podman','system','df')
+    print('\nRegistered named environment writable-layer bytes:',flush=True)
+    for name,entry in sorted(envs['environments'].items()):
+        if entry['state']!='ready':
+            print(name+'\t'+entry['state']+'\tunknown'); continue
+        container=ready_environment(envs,name)
+        size=call('podman','container','inspect','--size','--format','{{.SizeRw}}',entry['container_id'],capture=True).strip()
+        print(name+'\t'+(size if size.isdigit() else 'unknown'))
+    print('\nRegistered snapshot logical image bytes:',flush=True)
+    for sid,entry in sorted(snaps['snapshots'].items()):
+        if entry['state']!='ready':
+            print(sid+'\t'+entry['state']+'\tunknown'); continue
+        ready_snapshot(snaps,sid)
+        size=call('podman','image','inspect','--format','{{.Size}}',entry['image_id'],capture=True).strip()
+        print(sid+'\t'+entry['environment']+'\t'+(size if size.isdigit() else 'unknown'))
+    print('Logical image sizes share layers; deleting one snapshot may reclaim less than its listed size.')
+
+def storage_command(args):
+    if args: raise RuntimeError('Usage: owo storage')
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        scope=environment_scope()
+        storage_accounting(scope,environment_registry(scope),snapshot_registry(scope))
 
 # Portable environments: versioned, software-only bundles. Integrity is not
 # authenticity; explicitly trust executable image content before importing.
@@ -2113,12 +2293,14 @@ def configure(args):
         data=settings()
         if not args:
             print(json.dumps(data,indent=2)); return
-        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | checkpoints on/off | storage-uuid UUID')
+        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID')
         key,value=args
         if key=='auto-update' and value in ('on','off'):
             data['auto_update']=value=='on'
         elif key=='checkpoints' and value in ('on','off'):
             data['checkpoints']=value=='on'
+        elif key=='snapshot-keep' and re.fullmatch(r'[0-9]{1,4}',value) and 1<=int(value)<=1000:
+            data['snapshot_keep']=int(value)
         elif key=='storage-uuid' and data.get('storage_mode')!='isolated' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
             data['storage_uuid']=value
         else: raise RuntimeError('Invalid configuration option')
@@ -2359,13 +2541,13 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
-    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export','remove','update'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))) or (action=='bundle' and (len(sys.argv)<3 or sys.argv[2] not in ('export','import'))): return main()
+    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export','remove','update','delete'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore','delete','retain'))) or (action=='bundle' and (len(sys.argv)<3 or sys.argv[2] not in ('export','import'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
         details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
     if action=='env':
-        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export','remove','update'): details={'subcommand':sys.argv[2]}
+        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export','remove','update','delete'): details={'subcommand':sys.argv[2]}
     if action in ('snapshot','bundle'):
         details={'subcommand':sys.argv[2]}
     if action=='flatpak':
@@ -2402,6 +2584,8 @@ def main():
         bundle_command(args); return
     if action=='transaction':
         transaction_command(args); return
+    if action=='storage':
+        storage_command(args); return
     if action=='flatpak':
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
@@ -2449,7 +2633,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | checkpoints on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
