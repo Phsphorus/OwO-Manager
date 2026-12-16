@@ -12,9 +12,9 @@ Software first. Environments second. Containers invisible. The default workflow 
 
 ## Implementation gates
 
-1. **Environment registry and identity** — separate registry scoped to the verified storage UUID, Podman graph and primary container name; explicit creation and execution; pending state on failed creation; legacy and isolated primary layouts retained. First code slice implements these pieces and explicit repository-package installation. No application placement or export switch yet.
+1. **Environment registry and identity** — separate registry scoped to the verified storage UUID, Podman graph and primary container name; explicit creation and execution; pending state on failed creation; legacy and isolated primary layouts retained. First code slice implements these pieces and explicit repository-package installation. No automatic application placement or export switch yet.
 2. **Transaction journal and snapshots** — capture exact package state, environment image identity, launch metadata and registry generation before mutations; verify storage space and quiescence; restore to a separately staged container, validate it, and switch routes atomically. Exclude personal files and bind-mounted home by default; never imply a container image captures mounted application data. Second code slice implements explicit stopped-container snapshots with local image identity and package-inventory validation, and recovery into a new named environment. Automatic transaction checkpoints and route switching remain pending. Refuse destructive cleanup without explicit confirmation.
-3. **Environment-aware exports and lifecycle** — map a package and each CLI/KDE launcher to an immutable environment identity; handle collisions visibly; preserve unmanaged files, existing default exports and portable imports. Add environment update, uninstall and safe retirement; reconcile diagnostics without starting or deleting containers by default.
+3. **Environment-aware exports and lifecycle** — map a package and each CLI/KDE launcher to an immutable environment identity; handle collisions visibly; preserve unmanaged files, existing default exports and portable imports. Add environment update, uninstall and safe retirement; reconcile diagnostics without starting or deleting containers by default. Third code slice adds named-environment CLI and basic KDE routes, with exact identity checks, ownership digests and explicit collision handling; automatic route switching, removal and lifecycle integration remain pending.
 4. **Dependency planning** — use structured package-manager transaction resolution against each candidate's actual dependency state, including versioned provides, conflicts and removals. Prefer compatible existing environments; stage and verify an independent one when a genuine conflict requires it. Missing packages, network/authentication failures, unsupported architectures and build failures are not proof of a conflict. Do not solve conflicts with forced removals, disabled signatures or partial Arch upgrades.
 5. **Portable environment bundles** — versioned manifest, OCI image, package inventory, route metadata and checksums; explicit configuration selection; verify architecture, host capabilities, archive bounds and integrity; require trust of executable content. Never include the entire home, secrets or arbitrary mounts by default.
 6. **Compatibility and efficiency** — share base layers where practical; retention policy, free-space checks and recovery tests; test on legacy and clean SteamOS, NTFS image and native filesystems, with reboot/A/B persistence and missing-drive cases. No stable designation until these gates are validated.
@@ -29,7 +29,7 @@ owo env info audio
 owo env run audio vlc
 ```
 
-These are deliberately explicit development controls. A separate container provides package/dependency isolation, not a security boundary: Distrobox shares home and host resources. Explicit local snapshots and staged recovery into new environments are now implemented in the second development slice. Automatic rollback, routing, normal CLI/KDE exports for named environments, migration, removal and portable archives remain future gates.
+These are deliberately explicit development controls. A separate container provides package/dependency isolation, not a security boundary: Distrobox shares home and host resources. Explicit local snapshots and staged recovery into new environments are now implemented in the second development slice. Named environment CLI/KDE export routing is implemented in the third slice; automatic rollback, dependency-based placement, migration, removal and portable archives remain future gates.
 
 ### Snapshot development controls
 
@@ -43,3 +43,7 @@ owo env run recovered-audio vlc
 ```
 
 Snapshots are local container images, not portable or sanitized backups. Keep sufficient offload capacity and do not externally prune referenced images. Restore does not overwrite or reroute the source environment. Runtime validation is pending.
+
+### Named environment routes
+
+`owo env install NAME PACKAGE` automatically attempts CLI and basic KDE exports; `owo env export NAME` refreshes them explicitly. Existing commands are not replaced. Launchers are scoped to the environment's exact container ID. The primary export system remains unchanged; an alias collision can be bypassed with `owo env run NAME COMMAND`.

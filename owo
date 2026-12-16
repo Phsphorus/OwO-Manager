@@ -812,6 +812,7 @@ def environment_registry(scope):
             raise RuntimeError('Invalid environment identity or state')
         if not isinstance(targets,list) or not all(isinstance(x,str) and valid(x) for x in targets) or len(set(targets))!=len(targets):
             raise RuntimeError('Invalid environment package registry')
+        validate_environment_exports(entry)
         seen.add(container)
     return data
 
@@ -888,13 +889,13 @@ def install_in_environment(data,name,targets):
     entry['packages']=sorted(set(entry['packages']) | (set(targets)&present))
     save_environments(data)
     if set(targets)-present: print('[WARN] Some requested targets are virtual packages or were not found in the installed inventory',file=sys.stderr)
-    print('[OwOffload] Installed into '+name+'. Use owo env run '+name+' COMMAND to launch.',flush=True)
+    print('[OwOffload] Installed into '+name+'.',flush=True)
 
 def environment_command(args):
-    usage='Usage: owo env list | info NAME | create NAME | stop NAME | install NAME PACKAGE... | run NAME COMMAND...'
+    usage='Usage: owo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...'
     if not args: raise RuntimeError(usage)
     action,*rest=args
-    if not ((action=='list' and not rest) or (action in ('info','create','stop') and len(rest)==1) or (action in ('install','run') and len(rest)>=2)):
+    if not ((action=='list' and not rest) or (action in ('info','create','stop','export') and len(rest)==1) or (action in ('install','run') and len(rest)>=2)):
         raise RuntimeError(usage)
     if rest and rest[0]!='default' and not valid_environment(rest[0]): raise RuntimeError('Invalid environment name')
     launch=None
@@ -921,12 +922,187 @@ def environment_command(args):
             container=ready_environment(data,rest[0]); ident=environment_id(container)
             print('[OwOffload] Stopping '+rest[0]+'; close running applications first.',flush=True)
             call('podman','stop','--time','30',ident)
-        elif action=='install': install_in_environment(data,rest[0],rest[1:])
+        elif action=='install':
+            install_in_environment(data,rest[0],rest[1:])
+            sync_environment_exports(data,rest[0])
+        elif action=='export': sync_environment_exports(data,rest[0])
         elif action=='run':
             container=ready_environment(data,rest[0])
             launch=['distrobox','enter',container,'--',*rest[1:]]
     # Do not hold the package-operation lock while an application is running.
     if launch: os.execvp(launch[0],launch)
+
+# Named environment exports are separate from the legacy primary export cache.
+# A launcher records the exact container ID, so a replacement cannot silently
+# receive a stale command. Never overwrite or remove unowned host files.
+ROUTE_MARK='# owo-managed environment route\n'
+ROUTE_DESKTOP_MARK='X-OwO-Environment-Route=true'
+ROUTE_DIGEST=re.compile(r'[a-f0-9]{64}\Z')
+
+def validate_environment_exports(entry):
+    exports=entry.get('exports',{'bin':{},'desktop':{}})
+    if not isinstance(exports,dict) or set(exports)!= {'bin','desktop'}:
+        raise RuntimeError('Invalid environment export registry')
+    for kind,rows in exports.items():
+        if not isinstance(rows,dict): raise RuntimeError('Invalid environment export inventory')
+        for name,digest in rows.items():
+            if not isinstance(name,str) or not valid(name) or not isinstance(digest,str) or not ROUTE_DIGEST.fullmatch(digest):
+                raise RuntimeError('Invalid environment export record')
+            if kind=='desktop' and (not name.startswith(entry['container']+'-') or not name.endswith('.desktop')):
+                raise RuntimeError('Invalid environment desktop export name')
+    return exports
+
+def route_wrapper(name,ident,path):
+    if not valid_environment(name) or not ENV_ID.fullmatch(ident) or not export_row_valid('B',path):
+        raise RuntimeError('Invalid executable route')
+    return '#!/bin/bash\n'+ROUTE_MARK+'exec '+shlex.quote(str(EXE))+' env-exec '+shlex.quote(name)+' '+ident+' '+shlex.quote(path)+' "$@"\n'
+
+def desktop_route(name,ident,raw):
+    if not valid_environment(name) or not ENV_ID.fullmatch(ident):
+        raise RuntimeError('Invalid desktop route')
+    # Preserve the original Exec field (including its desktop field codes)
+    # rather than shell-splitting it. Only ordinary Application entries are
+    # supported; actions and host-side working directories are omitted.
+    if len(raw)>256*1024: raise RuntimeError('Oversized desktop entry')
+    if any(c in str(EXE) for c in ('\\','"',chr(36),'%',chr(96),'\n','\r','\0')):
+        raise RuntimeError('Unsupported OwO executable path for desktop routing')
+    fields={}; active=False; seen=False
+    for line in raw.splitlines():
+        if line.startswith('[') and line.endswith(']'):
+            active=line=='[Desktop Entry]'
+            if active:
+                if seen: raise RuntimeError('Duplicate desktop entry group')
+                seen=True
+            continue
+        if not active or not line or line.startswith('#') or '=' not in line: continue
+        key,value=line.split('=',1)
+        if key in fields: raise RuntimeError('Duplicate desktop entry field: '+key)
+        fields[key]=value
+    if fields.get('Type')!='Application' or not fields.get('Name','').strip() or not fields.get('Exec','').strip() or '\0' in raw:
+        raise RuntimeError('Unsupported desktop application entry')
+    # Preserve safe presentation metadata and the package's executable field.
+    # Disable D-Bus activation: it would otherwise bypass the OwO route.
+    keep={'Name','GenericName','Comment','Categories','Keywords','Terminal','NoDisplay','Hidden','StartupNotify','StartupWMClass'}
+    rows=['[Desktop Entry]','Type=Application']
+    for key,value in fields.items():
+        base=key.split('[',1)[0]
+        if base in keep and re.fullmatch(r'[A-Za-z]+(?:\[[A-Za-z0-9_@.-]+\])?',key):
+            rows.append(key+'='+value)
+    icon=fields.get('Icon','')
+    rows.append('Icon='+(icon if re.fullmatch(r'[A-Za-z0-9_.+-]+',icon) else 'application-x-executable'))
+    rows.extend(['DBusActivatable=false',ROUTE_DESKTOP_MARK,
+        'Exec="'+str(EXE)+'" env-exec '+name+' '+ident+' '+fields['Exec']])
+    return '\n'.join(rows)+'\n'
+
+def route_owned(path,digest,kind):
+    if not digest or path.is_symlink() or not path.is_file(): return False
+    if path.stat().st_size>512*1024: return False
+    raw=path.read_bytes()
+    marker=(ROUTE_MARK if kind=='bin' else ROUTE_DESKTOP_MARK).encode()
+    return marker in raw and hashlib.sha256(raw).hexdigest()==digest
+
+def route_write_new(path,text,kind):
+    # Exclusive creation; unlike atomic replacement, this cannot clobber a
+    # file that appeared after the collision check.
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o755 if kind=='bin' else 0o644)
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write(text); f.flush(); os.fsync(f.fileno())
+    except BaseException:
+        # Leave interrupted output unowned for inspection, never unlink an
+        # unexpected replacement.
+        raise
+
+def reconcile_environment_exports(entry,desired):
+    old=validate_environment_exports(entry)
+    roots={'bin':H/'.local/bin','desktop':APPS}
+    result={'bin':{},'desktop':{}}
+    changed=False
+    for kind,root in roots.items():
+        root.mkdir(parents=True,exist_ok=True)
+        if root.is_symlink(): raise RuntimeError('Unsafe environment export directory: '+str(root))
+        for name,digest in old[kind].items():
+            path=root/name
+            if name not in desired[kind] and route_owned(path,digest,kind):
+                path.unlink(); changed=changed or kind=='desktop'
+        for name,text in sorted(desired[kind].items()):
+            path=root/name
+            old_digest=old[kind].get(name)
+            owned=route_owned(path,old_digest,kind)
+            if kind=='bin':
+                # Existing primary exports and native PATH commands win.
+                cleanpath=os.pathsep.join(x for x in os.environ.get('PATH','').split(os.pathsep) if x and Path(x).resolve()!=root.resolve())
+                primary=BIN/name
+                collision=(primary!=path and os.path.lexists(primary)) or shutil.which(name,path=cleanpath)
+                if collision:
+                    if owned: path.unlink()
+                    print('[SKIP] Command collision: '+name+'; use owo env run for the alternate environment',file=sys.stderr)
+                    continue
+            digest=hashlib.sha256(text.encode()).hexdigest()
+            if os.path.lexists(path):
+                if owned and old_digest==digest:
+                    result[kind][name]=digest; continue
+                if not owned:
+                    # A crash after exclusive creation may leave an exact
+                    # generated file. Do not adopt even an exact match: an
+                    # unregistered file could belong to another environment.
+                    print('[SKIP] Unmanaged or changed launcher: '+str(path),file=sys.stderr)
+                    continue
+                # Route identity and package paths are deterministic. Change
+                # only an exact previously owned file; use atomic replacement.
+                atomic_bytes(path,text.encode(),0o755 if kind=='bin' else 0o644)
+            else:
+                try: route_write_new(path,text,kind)
+                except FileExistsError:
+                    print('[SKIP] Launcher appeared during export: '+str(path),file=sys.stderr)
+                    continue
+            result[kind][name]=digest
+            changed=changed or kind=='desktop'
+            print('[EXPORT '+kind.upper()+'] '+name,flush=True)
+    entry['exports']=result
+    return changed
+
+def sync_environment_exports(data,name):
+    if name=='default': raise RuntimeError('Use owo sync-exports for the primary environment')
+    container=ready_environment(data,name); entry=data['environments'][name]
+    ident=entry['container_id']; desired={'bin':{},'desktop':{}}
+    with environment_box(container):
+        box('true')
+        if environment_id(container)!=ident: raise RuntimeError('Environment changed before export')
+        present=local_packages()
+        wanted=sorted(set(entry['packages']) & present)
+        if set(entry['packages'])-present: print('[WARN] Tracked environment packages missing; stale exports will be removed',file=sys.stderr)
+        rows=scan_package_exports(wanted)
+        for package in wanted:
+            for kind,path in rows[package]:
+                if not export_row_valid(kind,path): continue
+                basename=Path(path).name
+                if kind=='B':
+                    desired['bin'][basename]=route_wrapper(name,ident,path)
+                else:
+                    try:
+                        raw=capture('cat','--',path)
+                        desired['desktop'][container+'-'+basename]=desktop_route(name,ident,raw)
+                    except (RuntimeError,sp.CalledProcessError) as e:
+                        print('[WARN] Cannot export '+basename+': '+str(e),file=sys.stderr)
+    if environment_id(container)!=ident: raise RuntimeError('Environment changed during export inventory')
+    changed=reconcile_environment_exports(entry,desired)
+    save_environments(data)
+    if changed and shutil.which('kbuildsycoca6'):
+        sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+def environment_exec(args):
+    if len(args)<3 or not valid_environment(args[0]) or not ENV_ID.fullmatch(args[1]) or not args[2] or args[2].startswith('-'):
+        raise RuntimeError('Invalid environment launch route')
+    name,ident,*command=args
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        data=environment_registry(environment_scope())
+        container=ready_environment(data,name)
+        if data['environments'][name]['container_id']!=ident:
+            raise RuntimeError('Stale environment launcher; regenerate exports with owo env export '+name)
+    os.execvp('distrobox',['distrobox','enter',container,'--',*command])
 
 # Local software-only snapshots. No home/volume content is intentionally copied.
 # The source stays intact; restoration stages a separate named environment.
@@ -1508,13 +1684,13 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
-    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))): return main()
+    if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
         details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
     if action=='env':
-        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop'): details={'subcommand':sys.argv[2]}
+        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export'): details={'subcommand':sys.argv[2]}
     if action=='snapshot':
         details={'subcommand':sys.argv[2]}
     if action=='flatpak':
@@ -1541,6 +1717,8 @@ def main():
         configure(args); return
     if action=='env':
         environment_command(args); return
+    if action=='env-exec':
+        environment_exec(args); return
     if action=='snapshot':
         snapshot_command(args); return
     if action=='flatpak':
@@ -1590,7 +1768,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | export NAME | install NAME PACKAGE... | run NAME COMMAND...\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
