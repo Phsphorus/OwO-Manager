@@ -45,7 +45,27 @@ class SharedStorageTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Cannot inspect'): m.container_storage_probe('/mnt/Linux','7:42')
     def test_alias_script_syntax_and_non_overwrite(self):
         subprocess.run(['/bin/sh','-n','-c',m.LEGACY_ALIAS_SCRIPT],check=True)
-        self.assertIn('ln -sT --',m.LEGACY_ALIAS_SCRIPT); self.assertIn('= overlay',m.LEGACY_ALIAS_SCRIPT)
+        self.assertIn('ln -sT --',m.LEGACY_ALIAS_SCRIPT); self.assertIn('overlay|fuse.fuse-overlayfs|fuse-overlayfs',m.LEGACY_ALIAS_SCRIPT)
         self.assertNotIn('ln -sf',m.LEGACY_ALIAS_SCRIPT)
+
+    def test_alias_script_filesystem_and_collision_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp); parent=base/'mount'; parent.mkdir(); target=base/'target'; target.mkdir()
+            tools=base/'bin'; tools.mkdir()
+            for name,body in [('stat','echo 0\n'),('findmnt','case "$3" in TARGET) echo "$TEST_MOUNT";; FSTYPE) echo "$TEST_FS";; *) exit 1;; esac\n')]:
+                p=tools/name; p.write_text('#!/bin/sh\n'+body); p.chmod(0o755)
+            script=m.LEGACY_ALIAS_SCRIPT.replace('/var/mnt/Linux',str(target)).replace('/mnt',str(parent))
+            alias=parent/'Linux'
+            for fs,mount,ok in [('overlay','/',True),('fuse.fuse-overlayfs','/',True),('fuse-overlayfs','/',True),('ext4','/',False),('overlay','/mnt',False)]:
+                with self.subTest(fs=fs,mount=mount):
+                    env=dict(os.environ,PATH=str(tools)+':'+os.environ['PATH'],TEST_MOUNT=mount,TEST_FS=fs)
+                    result=subprocess.run(['/bin/sh','-ec',script],env=env)
+                    self.assertEqual(result.returncode==0,ok)
+                    if ok: self.assertEqual(alias.resolve(),target); alias.unlink()
+                    else: self.assertFalse(os.path.lexists(alias))
+            alias.mkdir()
+            env=dict(os.environ,PATH=str(tools)+':'+os.environ['PATH'],TEST_MOUNT='/',TEST_FS='fuse.fuse-overlayfs')
+            self.assertNotEqual(subprocess.run(['/bin/sh','-ec',script],env=env).returncode,0)
+            self.assertTrue(alias.is_dir()); self.assertFalse(alias.is_symlink())
 
 if __name__=='__main__': unittest.main()

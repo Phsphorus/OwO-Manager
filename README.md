@@ -89,3 +89,7 @@ If access is missing, fix host support or container device exposure before retry
 Run `owo storage-path` to print a verified writable absolute path usable on both the SteamOS host and the OwO container. OwO checks the configured filesystem UUID and compares device and inode identity as the unprivileged container user; it does not confuse the Podman storage directory with the application-data root. For the legacy `/mnt/Linux` layout on SteamOS, the canonical path is normally `/var/mnt/Linux`. If the legacy alias is missing inside the container, OwO attempts to add a non-overwriting symlink only when `/mnt` is a root-owned directory on the container's own overlay. Existing files, symlinks and mounts are never replaced. No host mount or root changes are made. Normal package operations and `owo doctor --repair` also attempt the alias repair; plain `owo doctor` reports without repairing. The canonical path remains usable if the legacy alias cannot safely be created. Custom storage locations are verified without creating arbitrary aliases; if they are not exposed at a common path, OwO reports the problem instead of recreating the container. No arbitrary command arguments are rewritten.
 
 Example: `DATA=$(owo storage-path) && mkdir -p "$DATA/Audio"`.
+
+### 2.6.2
+
+Recognizes native overlay and FUSE overlayfs container roots for the legacy alias repair. A missing or conflicting optional legacy alias produces a warning, not a failed doctor check, when the common storage path is verified. Failure to verify shared storage remains an error.

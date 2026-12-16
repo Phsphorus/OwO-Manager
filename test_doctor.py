@@ -69,6 +69,12 @@ class LogDoctorTests(unittest.TestCase):
         def call(*args,**kwargs): return 'good /Containers/storage ext4 rw' if args[0]=='findmnt' else 'running'
         with patch.object(m,'mount_info',return_value={'uuid':'good','options':'rw'}),patch.object(m,'call',side_effect=call),patch.object(m,'capture',return_value='ok'),patch.object(m,'local_packages',return_value={'htop'}),patch.object(m,'box') as box,patch.object(m,'sync') as sync: m.doctor([])
         box.assert_not_called(); sync.assert_not_called(); self.assertFalse((m.STATE/'exports.json.doctor-backup').exists())
+    def test_optional_alias_warning_is_not_fatal(self):
+        with patch.object(m,'mount_info',return_value={'uuid':'good','options':'rw'}),patch.object(m,'call',side_effect=['good /Containers/storage ext4 rw','running']),patch.object(m,'capture',return_value='ok'),patch.object(m,'local_packages',return_value={'htop'}),patch.object(m,'shared_storage_path',return_value=('/var/mnt/Linux','missing alias')):
+            m.doctor([])
+    def test_unverified_shared_storage_is_fatal(self):
+        with patch.object(m,'mount_info',return_value={'uuid':'good','options':'rw'}),patch.object(m,'call',side_effect=['good /Containers/storage ext4 rw','running']),patch.object(m,'capture',return_value='ok'),patch.object(m,'local_packages',return_value={'htop'}),patch.object(m,'shared_storage_path',side_effect=RuntimeError('no matching storage')):
+            with self.assertRaisesRegex(RuntimeError,'Shared storage path'): m.doctor([])
     def test_repair_existing_container_and_exports(self):
         (self.exe.parent/'pkg').unlink()
         with patch.object(m,'mount_info',return_value={'uuid':'good','options':'rw'}),patch.object(m,'call',side_effect=['good /Containers/storage ext4 rw','exited','running']),patch.object(m,'capture',return_value='ok'),patch.object(m,'local_packages',return_value={'htop'}),patch.object(m,'box') as box,patch.object(m,'sync') as sync: m.doctor(['--repair'])

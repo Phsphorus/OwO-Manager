@@ -4,7 +4,7 @@ import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfi
 from pathlib import Path
 import io, stat, tarfile
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.6.1'
+VERSION = '2.6.2'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -234,11 +234,16 @@ def container_storage_probe(path,identity):
 # container's own root overlay, never a shared mount or symlink.
 LEGACY_ALIAS_SCRIPT='''
 set -eu
-[ ! -L /mnt ] && [ -d /mnt ]
+[ ! -L /mnt ]
+[ -d /mnt ]
 [ "$(stat -c %u /mnt)" = 0 ]
 [ "$(findmnt -n -o TARGET -T /mnt)" = / ]
-[ "$(findmnt -n -o FSTYPE -T /mnt)" = overlay ]
-[ ! -e /mnt/Linux ] && [ ! -L /mnt/Linux ]
+case "$(findmnt -n -o FSTYPE -T /mnt)" in
+    overlay|fuse.fuse-overlayfs|fuse-overlayfs) ;;
+    *) exit 1 ;;
+esac
+[ ! -e /mnt/Linux ]
+[ ! -L /mnt/Linux ]
 ln -sT -- /var/mnt/Linux /mnt/Linux
 '''
 
@@ -862,7 +867,7 @@ def doctor(args):
         try:
             path,note=shared_storage_path(repair=repair)
             report('Shared storage path',True,path)
-            if note: report('Legacy storage alias',False,note)
+            if note: print('[WARN] Legacy storage alias: '+note,flush=True)
         except (RuntimeError,OSError,sp.CalledProcessError) as e:
             report('Shared storage path',False,str(e))
         try:
