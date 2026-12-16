@@ -46,7 +46,7 @@ ISOLATED=False
 
 def mount_info(path, exact=False):
     flag='--mountpoint' if exact else '--target'
-    rows=json.loads(call('findmnt','--json','--list','--output','TARGET,UUID,FSTYPE,OPTIONS',flag,path,capture=True))['filesystems']
+    rows=json.loads(call('findmnt','--json','--list','--output','TARGET,UUID,FSTYPE,OPTIONS,FSROOT',flag,path,capture=True))['filesystems']
     # A triggered systemd automount may have both autofs and the real filesystem.
     real=[row for row in rows if row.get('fstype')!='autofs']
     if real: rows=real
@@ -794,7 +794,17 @@ def flatpak_destination(data, host=False):
     if host:
         info=mount_info(system)
         native=mount_info(Path('/var'))
-        if not info.get('uuid') or info['uuid']!=native.get('uuid') or info.get('target')!=native.get('target') or 'rw' not in info['options'].split(','):
+        local_var=bool(info.get('uuid') and info['uuid']==native.get('uuid') and info.get('target')==native.get('target'))
+        local_home=False
+        # SteamOS moves system Flatpak to its native /home partition via a bind
+        # mount. Match the known backing subdirectory, not just a volume UUID.
+        if not local_var and info.get('target')==str(system):
+            home=mount_info(Path('/home'))
+            home_root=home.get('fsroot')
+            if home_root and home_root.startswith('/') and home.get('target')=='/home':
+                expected=str(Path(home_root)/'.steamos/offload/var/lib/flatpak')
+                local_home=bool(info.get('uuid') and info['uuid']==home.get('uuid') and info.get('fsroot')==expected and info.get('fstype')==home.get('fstype'))
+        if not (local_var or local_home) or 'rw' not in info['options'].split(','):
             raise RuntimeError('Cannot verify native Host Flatpak storage')
         return '--system'
     uuid=data.get('storage_uuid')

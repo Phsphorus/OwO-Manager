@@ -16,12 +16,32 @@ class FlatpakTests(unittest.TestCase):
         self.data={'storage_uuid':'offload','storage_root':str(self.root)}
         p=patch.object(m,'flatpak_paths',return_value=(self.user,self.system)); p.start(); self.addCleanup(p.stop)
     def info(self,path):
-        return {'uuid':'host' if path in (self.system,Path('/var')) else 'offload','options':'rw,relatime'}
+        return {'uuid':'host' if path in (self.system,Path('/var')) else 'offload','target':'/var' if path in (self.system,Path('/var')) else str(self.root),'options':'rw,relatime'}
     def test_verified_destinations(self):
         with patch.object(m,'mount_info',side_effect=self.info):
             self.assertEqual(m.flatpak_destination(self.data),'--user')
             self.assertEqual(m.flatpak_destination(self.data,True),'--system')
-    def test_local_user_directory_rejected(self):
+    def steamos_info(self,path):
+        if path==self.system:
+            return {'uuid':'home-uuid','target':str(self.system),'fsroot':'/.steamos/offload/var/lib/flatpak','fstype':'ext4','options':'rw,relatime'}
+        if path==Path('/home'):
+            return {'uuid':'home-uuid','target':'/home','fsroot':'/','fstype':'ext4','options':'rw,relatime'}
+        if path==Path('/var'):
+            return {'uuid':'var-uuid','target':'/var','fsroot':'/','fstype':'ext4','options':'rw,relatime'}
+        return self.info(path)
+    def test_steamos_native_home_bind(self):
+        with patch.object(m,'mount_info',side_effect=self.steamos_info):
+            self.assertEqual(m.flatpak_destination(self.data,True),'--system')
+    def test_steamos_native_home_bind_wrong_source_rejected(self):
+        for field,value in [('uuid','external-uuid'),('fsroot','/OwO/Flatpak'),('options','ro'),('fstype','ntfs3')]:
+            def info(path):
+                row=self.steamos_info(path)
+                if path==self.system: row[field]=value
+                return row
+            with self.subTest(field=field),patch.object(m,'mount_info',side_effect=info):
+                with self.assertRaisesRegex(RuntimeError,'Cannot verify native Host'):
+                    m.flatpak_destination(self.data,True)
+
         self.user.unlink(); self.user.mkdir()
         with patch.object(m,'mount_info',side_effect=self.info):
             with self.assertRaisesRegex(RuntimeError,'not mounted'):
