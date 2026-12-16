@@ -75,4 +75,24 @@ class ResourceTests(unittest.TestCase):
         for value in (0,1001,True):
             with self.assertRaises(RuntimeError): m.retention_candidates(self.snaps,value,{})
 
+
+    def test_scoped_arguments_exclude_primary(self):
+        self.assertEqual(m.scoped_placement_args(['test','--new','other','--','vim']),(['test'],'other',False,['vim']))
+        for args in (['default','--','vim'],['test','--new','default','--','vim'],['test','test','--','vim']):
+            with self.assertRaises(RuntimeError): m.scoped_placement_args(args)
+    def test_scoped_preview_does_not_create_or_install(self):
+        with patch.object(m,'snapshot_tracked',return_value=[]),patch.object(m,'ready_environment'),patch.object(m,'dependency_plan',return_value={'status':'conflict','detail':'conflict'}),patch.object(m,'create_environment') as create,patch.object(m,'environment_mutation') as mutate:
+            m.scoped_placement(self.envs,['test'],'other',False,['vim'])
+            create.assert_not_called(); mutate.assert_not_called()
+    def test_scoped_unknown_failure_not_conflict(self):
+        with patch.object(m,'snapshot_tracked',return_value=[]),patch.object(m,'ready_environment'),patch.object(m,'dependency_plan',return_value={'status':'blocked','detail':'missing Python'}),patch.object(m,'create_environment') as create:
+            with self.assertRaisesRegex(RuntimeError,'not a confirmed conflict'): m.scoped_placement(self.envs,['test'],'other',False,['vim'])
+            create.assert_not_called()
+    def test_scoped_candidate_reuse(self):
+        self.envs['environments']['other']=dict(self.entry,packages=[])
+        with patch.object(m,'snapshot_tracked',return_value=[]),patch.object(m,'ready_environment'),patch.object(m,'dependency_plan',side_effect=[{'status':'conflict','detail':'conflict'},{'status':'compatible','detail':'ok'}]) as plan,patch.object(m,'environment_mutation') as mutate,patch.object(m,'create_environment') as create:
+            m.scoped_placement(self.envs,['test','other'],None,False,['vim'])
+            self.assertEqual([x.args[1] for x in plan.call_args_list],['test','other'])
+            mutate.assert_not_called(); create.assert_not_called()
+
 if __name__=='__main__': unittest.main()

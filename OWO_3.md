@@ -63,3 +63,5 @@ Named lifecycle operations now share a journal, optional stopped-container recov
 ### Resource management
 
 Native identity-checked environment and snapshot deletion, restartable deletion state, graph accounting (`owo storage`) and preview-first retention (`owo snapshot retain`) are implemented. Retention applies only to older checkpoints referenced by successful transactions, preserving manual snapshots and failed/pending recovery references. No global prune, implicit application stop, shared-home deletion or primary deletion.
+
+Scoped conflict validation: `owo place NAME... [--new NAME] [--apply] -- PACKAGE...` allows preview or applied experimental placement exclusively within named candidates, without involving the primary environment. Live conflict and no-retry testing remains required.

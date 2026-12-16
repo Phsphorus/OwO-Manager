@@ -1512,6 +1512,77 @@ def experimental_install(primary,targets):
                 raise RuntimeError('NTSync provider requires repair; use named environment installation')
         environment_mutation(envs,name,'install',targets,refresh=False)
 
+# Explicit candidate scope for safe conflict testing and manual placement.
+# The primary environment is never a candidate for this command.
+def scoped_placement_args(args):
+    usage='Usage: owo place NAME... [--new NAME] [--apply] -- PACKAGE...'
+    if '--' not in args: raise RuntimeError(usage)
+    split=args.index('--'); options=args[:split]; targets=packages(args[split+1:])
+    names=[]; new=None; apply=False; i=0
+    while i<len(options):
+        opt=options[i]; i+=1
+        if opt=='--apply' and not apply: apply=True
+        elif opt=='--new' and new is None and i<len(options):
+            new=options[i]; i+=1
+            if not valid_environment(new): raise RuntimeError(usage)
+        elif valid_environment(opt): names.append(opt)
+        else: raise RuntimeError(usage)
+    if not names or len(set(names))!=len(names) or new in names:
+        raise RuntimeError(usage)
+    return names,new,apply,targets
+
+def scoped_placement(data,names,new,apply,targets):
+    if set(targets)&NTSYNC_TARGETS: raise RuntimeError('NTSync targets are not supported by experimental placement')
+    if apply and (not sys.stdin.isatty() or configured_checkpoint()):
+        raise RuntimeError('Applied placement requires an interactive terminal and checkpoints disabled')
+    if new is not None and new in data['environments']:
+        raise RuntimeError('New environment name already registered')
+    for name in names:
+        if not valid_environment(name): raise RuntimeError('Primary environment is excluded')
+        ready_environment(data,name)
+    # Do not adopt unrelated package owners or introduce duplicate owners.
+    primary=snapshot_tracked(data,'default')
+    if set(targets)&set(primary): raise RuntimeError('Target already tracked in primary; choose a different test target')
+    owners=[name for name,entry in data['environments'].items() if set(targets)&set(entry['packages'])]
+    if len(owners)>1 or (owners and owners[0] not in names):
+        raise RuntimeError('Target ownership is outside or ambiguous within candidate scope')
+    candidates=owners or names
+    selected=None
+    for name in candidates:
+        plan=dependency_plan(data,name,targets,refresh=apply)
+        print('[PLAN] '+name+': '+plan['status']+' — '+plan['detail'],flush=True)
+        if plan['status']=='compatible': selected=name; break
+        if plan['status'] not in ('conflict','removal'):
+            raise RuntimeError('Placement stopped; not a confirmed conflict: '+plan['detail'])
+    if selected is None:
+        if owners: raise RuntimeError('Existing package owner is incompatible; no duplicate created')
+        if new is None: raise RuntimeError('No compatible scoped environment; supply --new NAME to allow one new candidate')
+        if not apply:
+            print('[PREVIEW] Would create '+new+' and evaluate compatibility; no software installed.')
+            return
+        if shutil.disk_usage(STORE).free<2*1024**3: raise RuntimeError('Insufficient offload headroom for a new environment')
+        create_environment(data,new)
+        container=ready_environment(data,new)
+        with environment_box(container):
+            if sp.run(['podman','exec',container,'test','-x','/usr/bin/python']).returncode!=0:
+                box('sudo','pacman','-Syu','--needed','--','python')
+        plan=dependency_plan(data,new,targets,refresh=True)
+        if plan['status']!='compatible': raise RuntimeError('New candidate blocked: '+plan['detail']+'; no further environments created')
+        selected=new
+    if not apply:
+        print('[PREVIEW] Would select '+selected+'; no software installed.')
+        return
+    print('[OwOffload] Selected scoped environment: '+selected,flush=True)
+    environment_mutation(data,selected,'install',targets,refresh=False)
+
+def place_command(args):
+    names,new,apply,targets=scoped_placement_args(args)
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        scope=environment_scope()
+        scoped_placement(environment_registry(scope),names,new,apply,targets)
+
 # Local software-only snapshots. No home/volume content is intentionally copied.
 # The source stays intact; restoration stages a separate named environment.
 SNAPSHOT_SCHEMA=1
@@ -2406,7 +2477,7 @@ def nightly_update():
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'place','bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -2550,6 +2621,7 @@ def logged_main():
         if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run','stop','export','remove','update','delete'): details={'subcommand':sys.argv[2]}
     if action in ('snapshot','bundle'):
         details={'subcommand':sys.argv[2]}
+    if action=='place': details={'apply':'--apply' in sys.argv[2:]}
     if action=='flatpak':
         details={'host':any(x in ('--host','-C:') for x in sys.argv[3:])}
         if len(sys.argv)>2 and sys.argv[2] in ('setup','status','install'): details['subcommand']=sys.argv[2]
@@ -2578,6 +2650,8 @@ def main():
         environment_exec(args); return
     if action=='plan':
         plan_command(args); return
+    if action=='place':
+        place_command(args); return
     if action=='snapshot':
         snapshot_command(args); return
     if action=='bundle':
@@ -2633,7 +2707,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
