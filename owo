@@ -829,7 +829,7 @@ def flatpak_command(args):
         raise RuntimeError('Usage: owo flatpak setup | status | install [-C:] APP_ID...')
     host='-C:' in args[1:]
     targets=[x for x in args[1:] if x!='-C:']
-    if not targets or any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]+){2,}',x) for x in targets):
+    if not targets or any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*(?:[.][A-Za-z0-9_-]+){2,}',x) for x in targets):
         raise RuntimeError('Specify one or more Flatpak application IDs')
     scope=flatpak_destination(data,host)
     print('[FLATPAK] Target: '+('Host' if host else 'OwOffload'),flush=True)
