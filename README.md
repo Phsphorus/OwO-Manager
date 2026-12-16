@@ -37,6 +37,10 @@ owo config
 owo config auto-update off
 owo config auto-update on
 owo self-update
+owo self-update nightly
+owo doctor
+owo doctor --repair
+owo logs 50
 owo version
 ```
 
@@ -52,10 +56,24 @@ Automatic manager checks are enabled by default, once per 24 hours when running 
 
 The updater accepts only a higher stable `vMAJOR.MINOR.PATCH` GitHub Release from `Phsphorus/OwO-Manager` with exactly one uploaded asset named `owo`, matching size, GitHub SHA-256 digest, Python syntax, and embedded version. It backs up the previous executable to `~/.local/bin/owo.previous`, then atomically replaces it. Offline failures do not block normal package operations. HTTPS and GitHub release metadata are the trust root, not independent release signing.
 
+### Nightly development updates
+
+`owo self-update nightly` explicitly downloads `owo` from the current `main` commit, even when `auto-update` is off. It pins the commit before fetching the file, verifies its Git blob hash, validates the repository identifier, Python syntax and version, refuses lower versions, and supports changed source with an unchanged version number. It uses the same atomic replacement and `owo.previous` backup as stable updates. `owo self-update` (or `owo self-update stable`) still selects published stable releases. Nightly updates never change the auto-update setting and are never automatically selected; use `owo config auto-update off` to prevent stable updates replacing your development copy. Both channels trust GitHub and HTTPS, not independent cryptographic signatures. Nightly source may be less tested than a release.
+
+Users upgrading from 2.3 or 2.4 need to install the new manager once from a reviewed checkout with `bash install.sh --dev` before the nightly command is available. This preserves the existing configuration and explicitly disables automatic stable updates.
+
+### Diagnostics and local logs
+
+`owo doctor` checks the configuration, package registry, expected filesystem, container storage, container state, package database (`pacman -Dk`), tracked packages and registered desktop launchers. On legacy installs it also checks the compatibility symlink and optional native host restoration timer. It may trigger an existing automount while checking the filesystem, but does not start containers or rebuild launchers without `--repair`.
+
+`owo doctor --repair` can regenerate a missing private storage configuration after verifying the original filesystem and container directory, start an existing stopped container, refresh managed package exports, and restore a missing legacy `pkg` symlink. It backs up the existing export registry before refreshing it. It never formats or replaces drives, creates a replacement container, reinstalls missing packages, rewrites fstab, deletes Pacman locks, or performs automatic privileged repairs. Missing or damaged storage, database corruption, imported standalone application files, and broken system mount units may require manual recovery. A failed check exits nonzero. These are infrastructure diagnostics, not a full filesystem integrity check.
+
+`owo logs` shows the last 50 operation events; `owo logs N` accepts 1–500. The local JSON Lines history at `~/.local/state/pkg/operations.jsonl` persists across terminal sessions and reboots, with one 4 MiB rotated backup. Entries include UTC time, action, version, process ID, elapsed time, completion or failure, package-name targets where applicable, and successful update provenance. Arbitrary paths, application-launch arguments, subprocess output, and environment variables are not recorded. Nothing is uploaded. An unmatched start event can indicate interruption or a crash; see the original terminal output or retained build logs for detailed errors.
+
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
-3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates.
+3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
 Rollback: disable automatic updates and restore the previous executable atomically with no operation running. Do not remove storage directories or mounted images during rollback. For an interrupted first-run before configuration was saved, inspect the newly created `OwO` directory and any mount units rather than rerunning over unknown data.

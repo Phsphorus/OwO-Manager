@@ -8,8 +8,8 @@ class UpdateTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         p=Path(self.tmp.name); exe=p/'owo'; exe.write_bytes(Path(__file__).with_name('owo').read_bytes())
-        self.old=exe.read_bytes(); self.new=self.old.replace(b"VERSION = '2.4.0'",b"VERSION = '2.4.1'",1)
-        self.release={'tag_name':'v2.4.1','draft':False,'prerelease':False,'assets':[{'name':'owo','state':'uploaded','size':len(self.new),'digest':'sha256:'+hashlib.sha256(self.new).hexdigest(),'browser_download_url':'https://github.com/Phsphorus/OwO-Manager/releases/download/v2.4.1/owo'}]}
+        self.old=exe.read_bytes(); self.new=self.old.replace(b"VERSION = '2.5.0'",b"VERSION = '2.5.1'",1)
+        self.release={'tag_name':'v2.5.1','draft':False,'prerelease':False,'assets':[{'name':'owo','state':'uploaded','size':len(self.new),'digest':'sha256:'+hashlib.sha256(self.new).hexdigest(),'browser_download_url':'https://github.com/Phsphorus/OwO-Manager/releases/download/v2.5.1/owo'}]}
         for k,v in {'EXE':exe,'STATE':p/'state','CONFIG':p/'config.json','__file__':str(exe)}.items():
             pt=patch.object(m,k,v); pt.start(); self.addCleanup(pt.stop)
     def fake(self,url,limit): return json.dumps(self.release).encode() if 'api.github.com' in url else self.new
@@ -37,7 +37,7 @@ class UpdateTests(unittest.TestCase):
         with patch.object(m,'fetch',side_effect=OSError('offline')): self.assertFalse(m.update_manager())
         self.assertEqual(m.EXE.read_bytes(),self.old)
     def test_bad_version(self):
-        with self.assertRaises(RuntimeError): m.validate_asset(self.new,'2.4.2','sha256:'+hashlib.sha256(self.new).hexdigest())
+        with self.assertRaises(RuntimeError): m.validate_asset(self.new,'2.5.2','sha256:'+hashlib.sha256(self.new).hexdigest())
     def test_prerelease(self):
         self.release['prerelease']=True
         with patch.object(m,'fetch',side_effect=self.fake): self.assertFalse(m.update_manager())

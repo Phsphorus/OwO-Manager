@@ -1,9 +1,9 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: Apache-2.0
-import fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
+import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.4.0'
+VERSION = '2.5.0'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -25,6 +25,9 @@ ISOLATED=False
 def mount_info(path, exact=False):
     flag='--mountpoint' if exact else '--target'
     rows=json.loads(call('findmnt','--json','--list','--output','TARGET,UUID,FSTYPE,OPTIONS',flag,path,capture=True))['filesystems']
+    # A triggered systemd automount may have both autofs and the real filesystem.
+    real=[row for row in rows if row.get('fstype')!='autofs']
+    if real: rows=real
     if len(rows)!=1: raise RuntimeError('Ambiguous filesystem: '+str(path))
     return rows[0]
 
@@ -614,6 +617,7 @@ def update_manager(manual=False):
             validate_asset(content,version,a.get('digest'))
             atomic_bytes(EXE.with_name('owo.previous'),EXE.read_bytes(),0o755)
             atomic_bytes(EXE,content,0o755)
+            operation_event('self-update','stable-installed',target_version=version)
             print(f'[OWO] Updated {VERSION} -> {version}',flush=True)
             return True
         except Exception as e:
@@ -622,10 +626,177 @@ def update_manager(manual=False):
             return False
 
 
+def nightly_update():
+    if Path(__file__).resolve()!=EXE or EXE.is_symlink() or not EXE.is_file():
+        raise RuntimeError('Nightly updates require the installed ~/.local/bin/owo executable')
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: raise RuntimeError('Another OwO operation is running')
+        api='https://api.github.com/repos/'+REPO
+        ref=json.loads(fetch(api+'/git/ref/heads/main',MAX_ASSET))
+        commit=ref['object']['sha']
+        if ref['ref']!='refs/heads/main' or ref['object']['type']!='commit' or not re.fullmatch(r'[a-f0-9]{40}',commit):
+            raise RuntimeError('Invalid nightly commit reference')
+        obj=json.loads(fetch(api+'/contents/owo?ref='+commit,MAX_ASSET))
+        if obj['type']!='file' or obj['path']!='owo' or obj['encoding']!='base64' or not 0<obj['size']<=MAX_ASSET:
+            raise RuntimeError('Unexpected nightly executable metadata')
+        content=base64.b64decode(''.join(obj['content'].split()),validate=True)
+        blob=hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
+        if len(content)!=obj['size'] or blob!=obj['sha']:
+            raise RuntimeError('Nightly Git blob mismatch')
+        tree=ast.parse(content,filename='owo')
+        def literal(name):
+            vals=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id==name for t in n.targets) and isinstance(n.value,ast.Constant)]
+            if len(vals)!=1: raise RuntimeError('Invalid nightly '+name)
+            return vals[0]
+        version=literal('VERSION')
+        if literal('REPO')!=REPO or semver(version)<semver(VERSION):
+            raise RuntimeError('Nightly repository mismatch or version downgrade')
+        validate_asset(content,version,'sha256:'+hashlib.sha256(content).hexdigest())
+        if EXE.read_bytes()==content:
+            print('OwO nightly already current: '+commit[:12]); return False
+        atomic_bytes(EXE.with_name('owo.previous'),EXE.read_bytes(),0o755)
+        atomic_bytes(EXE,content,0o755)
+        operation_event('self-update','nightly-installed',commit=commit,target_version=version)
+        print(f'[OWO] Nightly {VERSION} -> {version} ({commit[:12]})'); return True
+
+
+# Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
+LOG_LIMIT=4*1024**2
+LOG_ACTIONS={'install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+
+def operation_event(action,event,**details):
+    try:
+        STATE.mkdir(parents=True,exist_ok=True)
+        with (STATE/'operations.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            p=STATE/'operations.jsonl'
+            if p.exists() and p.stat().st_size>=LOG_LIMIT:
+                old=STATE/'operations.jsonl.1'; os.replace(p,old)
+            fd=os.open(p,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'a') as f:
+                f.write(json.dumps(dict(time=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),pid=os.getpid(),version=VERSION,action=action,event=event,**details))+'\n')
+                f.flush(); os.fsync(f.fileno())
+    except OSError as e: print('[WARN] Operation log unavailable: '+str(e),file=sys.stderr)
+
+def show_logs(args):
+    from collections import deque
+    if len(args)>1 or (args and (not args[0].isdigit() or not 1<=int(args[0])<=500)):
+        raise RuntimeError('Usage: owo logs [1-500]')
+    rows=deque(maxlen=int(args[0]) if args else 50)
+    for p in (STATE/'operations.jsonl.1',STATE/'operations.jsonl'):
+        if p.is_file():
+            with p.open() as f: rows.extend(f)
+    if not rows: print('No operation history yet.')
+    for line in rows: print(line.rstrip())
+
+
+def doctor(args):
+    if args not in ([],['--repair']): raise RuntimeError('Usage: owo doctor [--repair]')
+    repair=bool(args); bad=[]
+    def report(label,ok,detail):
+        print(f"[{'OK' if ok else 'CHECK'}] {label}: {detail}",flush=True)
+        if not ok: bad.append(label)
+    def finish():
+        if bad: raise RuntimeError('Unresolved checks: '+', '.join(bad))
+        print('OwO infrastructure checks passed.')
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: raise RuntimeError('Another OwO operation is running')
+        try:
+            d=settings()
+            if not d.get('storage_uuid'): raise RuntimeError('Not configured; use owo setup')
+            report('Configuration',True,str(CONFIG))
+        except (RuntimeError,ValueError,OSError) as e:
+            report('Configuration',False,str(e)); return finish()
+        try:
+            data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[],'apps':[]}
+            if not isinstance(data,dict) or any(not isinstance(data.get(k),list) or not all(isinstance(x,str) and valid(x) for x in data[k]) for k in ('packages','apps')) or not isinstance(data.get('portable',{}),dict):
+                raise RuntimeError('Invalid registry; restore from a known-good backup')
+            report('Package registry',True,str(MAN) if MAN.exists() else 'No registry yet; existing package selections cannot be reconstructed automatically')
+        except (RuntimeError,ValueError,OSError) as e:
+            report('Package registry',False,str(e)); return finish()
+        try:
+            if d.get('storage_mode')=='isolated':
+                source_guard(d); root=Path(d['storage_root']); store=root/'Containers/storage'
+                with os.scandir(root): pass
+                info=mount_info(root,exact=d['image_backed'])
+                if info.get('uuid')!=d['storage_uuid'] or 'rw' not in info['options'].split(',') or root.is_symlink() or store.is_symlink() or store.parent.is_symlink(): raise RuntimeError('Offload filesystem missing, changed, read-only or unsafe')
+                if not d.get('initialized'): raise RuntimeError('Incomplete setup; use owo setup to resume')
+                if not store.is_dir() or mount_info(store).get('uuid')!=d['storage_uuid']: raise RuntimeError('Existing container storage missing; restore it, do not initialize over it')
+                conf=CONFIG.parent/'storage.conf'
+                if not conf.exists() and not repair: raise RuntimeError('Missing private storage.conf; run owo doctor --repair')
+                if conf.is_symlink(): raise RuntimeError('Unexpected storage.conf symlink')
+            else:
+                with os.scandir(STORE): pass
+                info=mount_info(STORE,exact=True)
+                rows=call('findmnt','-rn','-o','UUID,FSROOT,FSTYPE,OPTIONS','--mountpoint',STORE,capture=True).splitlines()
+                matching=[r.split(None,3) for r in rows]
+                if info.get('uuid')!=d['storage_uuid'] or not any(len(r)==4 and r[0]==d['storage_uuid'] and r[1]=='/Containers/storage' and r[2]!='autofs' and 'rw' in r[3].split(',') for r in matching): raise RuntimeError('Legacy storage bind mount missing or changed; restore the original mounts')
+            report('Storage',True,'Expected writable filesystem verified')
+            activate_storage(d)
+            if ISOLATED:
+                actual=call('podman','info','--format','{{.Store.GraphRoot}}',capture=True).strip()
+                if Path(actual).resolve()!=STORE.resolve(): raise RuntimeError('Podman graph root mismatch; refusing repair')
+            report('Podman storage',True,str(STORE))
+        except (RuntimeError,OSError,KeyError,ValueError,sp.CalledProcessError) as e:
+            report('Storage/container configuration',False,str(e)); return finish()
+        try:
+            state=call('podman','inspect','--type','container','--format','{{.State.Status}}',BOX,capture=True).strip()
+            if state!='running' and repair and state in ('configured','created','exited','stopped'):
+                box('true'); state=call('podman','inspect','--type','container','--format','{{.State.Status}}',BOX,capture=True).strip()
+            report('Container',state=='running',BOX+' '+state+(' (run owo doctor --repair to start it)' if state!='running' else ''))
+        except (OSError,sp.CalledProcessError) as e:
+            report('Container',False,'Cannot inspect/start existing container; no replacement created'); return finish()
+        if state!='running': return finish()
+        try:
+            capture('pacman','-Dk')
+            present=local_packages(); missing=sorted(set(data['packages'])-present)
+            report('Package database',True,'pacman -Dk passed')
+            report('Tracked packages',not missing,', '.join(missing) if missing else 'All present')
+        except (RuntimeError,OSError,sp.CalledProcessError) as e:
+            report('Package database',False,str(e)); return finish()
+        if repair:
+            # Only reconstruct exports for existing packages. Never reinstall missing packages.
+            if MAN.exists():
+                atomic_bytes(STATE/'exports.json.doctor-backup',MAN.read_bytes())
+                sync(data)
+                data=json.loads(MAN.read_text())
+            if not ISOLATED and not os.path.lexists(H/'.local/bin/pkg') and EXE.is_file() and not EXE.is_symlink():
+                (H/'.local/bin/pkg').symlink_to('owo')
+        missing_apps=[name for name in data['apps'] if not (APPS/name).is_file()]
+        report('Registered desktop launchers',not missing_apps,', '.join(missing_apps) if missing_apps else 'Present')
+        if not ISOLATED:
+            p=H/'.local/bin/pkg'; report('Legacy command',p.is_symlink() and p.resolve()==EXE.resolve(),'pkg compatibility symlink')
+        if not ISOLATED and Path(HOST).is_file():
+            result=sp.run(['systemctl','is-active','pkg-host-restore.timer'],capture_output=True,text=True)
+            report('Native host restore timer',result.returncode==0,result.stdout.strip() or 'inactive; inspect with systemctl status pkg-host-restore.timer')
+        if repair: print('Known package exports refreshed. No packages or containers were reinstalled.')
+        finish()
+
+
+def logged_main():
+    action=sys.argv[1] if len(sys.argv)>1 else 'setup'
+    if action not in LOG_ACTIONS: return main()
+    # Record only package-like names, never local paths, shell arguments or credentials.
+    details={}
+    if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
+        details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':'-C:' in sys.argv[2:]}
+    started=time.monotonic(); operation_event(action,'start',**details)
+    try: result=main()
+    except BaseException as e:
+        operation_event(action,'failed',error=type(e).__name__,returncode=getattr(e,'returncode',None),seconds=round(time.monotonic()-started,3)); raise
+    operation_event(action,'complete',seconds=round(time.monotonic()-started,3)); return result
+
+
 def main():
     global UUID
-    UUID=settings()['storage_uuid']
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as deck on the host, not with sudo or inside Distrobox.')
+    if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
+    if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
+    UUID=settings()['storage_uuid']
     action,*args=sys.argv[1:] or (['setup'] if not UUID and sys.stdin.isatty() else ['help'])
     action={'uninstall':'remove','-S':'install','-R':'remove','-Ss':'search','-Syu':'update','-h':'help','--help':'help'}.get(action,action)
     if action=='version':
@@ -640,16 +811,22 @@ def main():
             setup_if_needed()
         return
     if action=='self-update':
-        if args: raise RuntimeError('Usage: owo self-update')
+        if args==['nightly']:
+            try: nightly_update()
+            except (KeyError,ValueError,TypeError,SyntaxError) as e: raise RuntimeError('Invalid nightly update metadata or executable') from e
+            return
+        if args not in ([],['stable']): raise RuntimeError('Usage: owo self-update [stable|nightly]')
         update_manager(manual=True); return
     if action in ('install','remove','update','build','import','unimport','autoremove','export','sync-exports'):
-        if update_manager(): os.execv(sys.executable,[sys.executable,str(EXE),*sys.argv[1:]])
+        if update_manager():
+            operation_event(action,'reexec-after-update')
+            os.execv(sys.executable,[sys.executable,str(EXE),*sys.argv[1:]])
     if action=='status':
         if args: raise RuntimeError('Usage: owo status')
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update'); return
+        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -725,6 +902,6 @@ def main():
             data['packages']=sorted(set(data['packages'])|set(targets)); save(data)
         sync(data)
 if __name__=='__main__':
-    try: main()
+    try: logged_main()
     except KeyboardInterrupt: print('\nOwO interrupted. Existing storage was not erased.',file=sys.stderr); sys.exit(130)
     except (RuntimeError,OSError,sp.CalledProcessError,EOFError) as e: print('owo:',e,file=sys.stderr); sys.exit(1)
