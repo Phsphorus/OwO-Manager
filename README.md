@@ -2,6 +2,8 @@
 
 A SteamOS package manager that installs Arch packages and external Linux software in user-selected storage, while preserving the stock read-only operating system. Licensed under [Apache-2.0](LICENSE).
 
+**Development notice:** `main` is now the 3.0.0 development line, not a stable release. The last working 2.6.4 nightly checkpoint is [`4a3497d6def3`](https://github.com/Phsphorus/OwO-Manager/commit/4a3497d6def351659462b6db057d3068c1ee68d5), verified on the original SteamOS installation for Flatpak setup and both storage destinations. It was not a fully regression-tested stable release. See [the 3.0 plan](OWO_3.md).
+
 ## Install
 
 SteamOS 3.5+ with working Python 3, Bash, Podman, Distrobox and util-linux is required. From a reviewed checkout or downloaded source archive:
@@ -74,7 +76,7 @@ Users upgrading from 2.3 or 2.4 need to install the new manager once from a revi
 
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py test_exports.py test_flatpak.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py test_exports.py test_flatpak.py test_env.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
 3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
@@ -121,3 +123,8 @@ Existing legacy bind mounts are reused after verifying the filesystem UUID and d
 ### 2.6.4 — Incremental export reconciliation
 
 Normal package operations read installed package versions once and cache per-package export inventories in the existing registry, scoped to the exact container ID and storage. New or version-changed tracked packages are scanned together in one container call. Local archive/recipe reinstalls and explicit `owo export PACKAGE` invalidate the affected package entries even at the same version. Unchanged owned desktop launchers are skipped when their saved fingerprint and current file digest match; missing or changed managed launchers are reconciled and unmanaged collisions remain untouched. Removed packages are excluded from the desired export set. KDE's cache is refreshed only when desktop entries change or a full rebuild is requested. The first run after upgrade populates the cache and refreshes managed launchers once. `owo sync-exports` and `owo doctor --repair` deliberately rebuild the inventory and launchers from scratch; use these after externally reinstalling a package at the same version or editing its installed files outside OwO. No new host packages or privileges are needed.
+
+
+### 3.0.0 development — environment engine, first slice
+
+After updating a working installation, `owo env list` shows the existing primary environment and any registered named environments. `owo env create audio` provisions an additional independent Arch Distrobox in the verified existing rootless Podman graph; `owo env install audio vlc` installs repository packages there, and `owo env run audio vlc` launches them explicitly. `owo env info audio` reports the recorded identity and tracked packages. Named environments do not alter the primary package registry or export cache. All named operations verify the graph root and exact container ID; a failed create is left pending for inspection, not silently adopted or erased. These environments share the usual Distrobox home and host resources: dependency isolation, not a security sandbox. Automatic routing, exports, snapshots, rollback, portability, recovery and lifecycle commands are not implemented yet. Existing `owo install`, `owo run`, Flatpak and host operations remain unchanged. Treat this as a development build until the test suite and real SteamOS tests pass.

@@ -1,0 +1,32 @@
+# OwO 3.0 — Environment-aware software management
+
+## Checkpoint
+
+The final known-working 2.6.4 nightly baseline is commit [4a3497d6def351659462b6db057d3068c1ee68d5](https://github.com/Phsphorus/OwO-Manager/commit/4a3497d6def351659462b6db057d3068c1ee68d5). The maintainer confirmed the Flatpak setup and both OwOffload/Host destination checks on the existing SteamOS machine. This is not a claim of a clean-machine or full regression pass. Intended prerelease tag: `v2.6.4-nightly-final`. A GitHub prerelease must be published against that exact commit, never against later 3.0 development source.
+
+The main branch is the nightly channel; stable is an explicitly published and tested GitHub Release. Development uses 3.0.0 as its embedded version. The existing updater will not downgrade to 2.6.x or replace a same-version nightly with stable automatically; keep the 2.6.4 executable backup and configuration before testing.
+
+## Product contract
+
+Software first. Environments second. Containers invisible. The default workflow stays `owo install PACKAGE`, then launch by normal CLI or KDE. OwO shares compatible dependencies, resolves conflicts before destructive changes, and chooses another environment only when needed. Advanced users can opt into explicit isolation or inspect the placement decision. Host and Flatpak retain their existing semantics; no unintended host writes or local-storage fallback.
+
+## Implementation gates
+
+1. **Environment registry and identity** — separate registry scoped to the verified storage UUID, Podman graph and primary container name; explicit creation and execution; pending state on failed creation; legacy and isolated primary layouts retained. First code slice implements these pieces and explicit repository-package installation. No application placement or export switch yet.
+2. **Transaction journal and snapshots** — capture exact package state, environment image identity, launch metadata and registry generation before mutations; verify storage space and quiescence; restore to a separately staged container, validate it, and switch routes atomically. Exclude personal files and bind-mounted home by default; never imply a container image captures mounted application data. Refuse destructive cleanup without explicit confirmation.
+3. **Environment-aware exports and lifecycle** — map a package and each CLI/KDE launcher to an immutable environment identity; handle collisions visibly; preserve unmanaged files, existing default exports and portable imports. Add environment update, uninstall and safe retirement; reconcile diagnostics without starting or deleting containers by default.
+4. **Dependency planning** — use structured package-manager transaction resolution against each candidate's actual dependency state, including versioned provides, conflicts and removals. Prefer compatible existing environments; stage and verify an independent one when a genuine conflict requires it. Missing packages, network/authentication failures, unsupported architectures and build failures are not proof of a conflict. Do not solve conflicts with forced removals, disabled signatures or partial Arch upgrades.
+5. **Portable environment bundles** — versioned manifest, OCI image, package inventory, route metadata and checksums; explicit configuration selection; verify architecture, host capabilities, archive bounds and integrity; require trust of executable content. Never include the entire home, secrets or arbitrary mounts by default.
+6. **Compatibility and efficiency** — share base layers where practical; retention policy, free-space checks and recovery tests; test on legacy and clean SteamOS, NTFS image and native filesystems, with reboot/A/B persistence and missing-drive cases. No stable designation until these gates are validated.
+
+## First-slice commands
+
+```sh
+owo env list
+owo env create audio
+owo env install audio vlc
+owo env info audio
+owo env run audio vlc
+```
+
+These are deliberately explicit development controls. A separate container provides package/dependency isolation, not a security boundary: Distrobox shares home and host resources. Snapshots, automatic routing, normal CLI/KDE exports for named environments, migration, removal and recovery are future gates, not working features yet.

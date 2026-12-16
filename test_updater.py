@@ -8,8 +8,8 @@ class UpdateTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         p=Path(self.tmp.name); exe=p/'owo'; exe.write_bytes(Path(__file__).with_name('owo').read_bytes())
-        self.old=exe.read_bytes(); self.new=self.old.replace(b"VERSION = '2.6.4'",b"VERSION = '2.6.5'",1)
-        self.release={'tag_name':'v2.6.5','draft':False,'prerelease':False,'assets':[{'name':'owo','state':'uploaded','size':len(self.new),'digest':'sha256:'+hashlib.sha256(self.new).hexdigest(),'browser_download_url':'https://github.com/Phsphorus/OwO-Manager/releases/download/v2.6.5/owo'}]}
+        self.old=exe.read_bytes(); major,minor,patch_no=m.semver(m.VERSION); self.next_version=f'{major}.{minor}.{patch_no+1}'; self.new=self.old.replace(f"VERSION = '{m.VERSION}'".encode(),f"VERSION = '{self.next_version}'".encode(),1)
+        self.release={'tag_name':'v'+self.next_version,'draft':False,'prerelease':False,'assets':[{'name':'owo','state':'uploaded','size':len(self.new),'digest':'sha256:'+hashlib.sha256(self.new).hexdigest(),'browser_download_url':'https://github.com/Phsphorus/OwO-Manager/releases/download/v'+self.next_version+'/owo'}]}
         for k,v in {'EXE':exe,'STATE':p/'state','CONFIG':p/'config.json','__file__':str(exe)}.items():
             pt=patch.object(m,k,v); pt.start(); self.addCleanup(pt.stop)
     def fake(self,url,limit): return json.dumps(self.release).encode() if 'api.github.com' in url else self.new

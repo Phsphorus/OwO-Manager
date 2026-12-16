@@ -5,7 +5,7 @@ from pathlib import Path
 import io, stat, tarfile, threading
 from contextlib import contextmanager
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.6.4'
+VERSION = '3.0.0'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -772,6 +772,146 @@ def atomic_bytes(path,content,mode=0o600):
     finally:
         if os.path.lexists(tmp): os.unlink(tmp)
 
+# 3.0 environment engine, phase one. The primary container and its export
+# registry remain unchanged; additional environments have distinct identities.
+ENV_SCHEMA=1
+ENV_NAME=re.compile(r'[a-z0-9][a-z0-9-]{0,31}\Z')
+ENV_BOX=re.compile(r'owo-env-[a-f0-9]{16}\Z')
+ENV_ID=re.compile(r'[a-f0-9]{64}\Z')
+
+def valid_environment(name):
+    return isinstance(name,str) and name!='default' and bool(ENV_NAME.fullmatch(name))
+
+def environment_scope():
+    setup_for_launch()
+    actual=Path(call('podman','info','--format','{{.Store.GraphRoot}}',capture=True).strip()).resolve(strict=True)
+    if actual!=STORE.resolve(strict=True) or mount_info(actual).get('uuid')!=UUID:
+        raise RuntimeError('Environment graph root does not match verified OwO storage')
+    return {'uuid':UUID,'graph_root':str(actual),'primary':BOX}
+
+def environment_registry(scope):
+    path=STATE/'environments.json'
+    if not os.path.lexists(path):
+        return {'schema':ENV_SCHEMA,'scope':scope,'environments':{}}
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError('Unsafe environment registry path')
+    try: data=json.loads(path.read_text())
+    except (ValueError,OSError) as e: raise RuntimeError('Invalid environment registry; restore its backup before continuing') from e
+    if not isinstance(data,dict) or data.get('schema')!=ENV_SCHEMA or data.get('scope')!=scope or not isinstance(data.get('environments'),dict):
+        raise RuntimeError('Environment registry schema or storage identity mismatch')
+    seen=set()
+    for name,entry in data['environments'].items():
+        if not valid_environment(name) or not isinstance(entry,dict):
+            raise RuntimeError('Invalid environment entry')
+        container=entry.get('container'); ident=entry.get('container_id'); state=entry.get('state'); targets=entry.get('packages')
+        if not isinstance(container,str) or not ENV_BOX.fullmatch(container) or container in seen:
+            raise RuntimeError('Invalid or duplicate environment container')
+        if state not in ('pending','ready') or (ident is not None and (not isinstance(ident,str) or not ENV_ID.fullmatch(ident))) or (state=='ready' and ident is None):
+            raise RuntimeError('Invalid environment identity or state')
+        if not isinstance(targets,list) or not all(isinstance(x,str) and valid(x) for x in targets) or len(set(targets))!=len(targets):
+            raise RuntimeError('Invalid environment package registry')
+        seen.add(container)
+    return data
+
+def save_environments(data):
+    path=STATE/'environments.json'
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_file(): raise RuntimeError('Unsafe environment registry path')
+        atomic_bytes(STATE/'environments.json.previous',path.read_bytes())
+    atomic_bytes(path,(json.dumps(data,indent=2)+'\n').encode())
+
+def environment_id(container):
+    ident=call('podman','inspect','--type','container','--format','{{.Id}}',container,capture=True).strip()
+    if not ENV_ID.fullmatch(ident): raise RuntimeError('Invalid environment container identity')
+    return ident
+
+def ready_environment(data,name):
+    if name=='default': return BOX
+    entry=data['environments'].get(name)
+    if not entry: raise RuntimeError('Unknown environment: '+name)
+    if entry['state']!='ready': raise RuntimeError('Environment setup incomplete; inspect owo env info '+name+' before manual recovery')
+    if environment_id(entry['container'])!=entry['container_id']:
+        raise RuntimeError('Environment container identity changed; refusing to use replacement')
+    return entry['container']
+
+@contextmanager
+def environment_box(container):
+    global BOX
+    previous=BOX
+    BOX=container
+    try: yield
+    finally: BOX=previous
+
+def create_environment(data,name):
+    if not valid_environment(name): raise RuntimeError('Environment name must be 1–32 lowercase letters, digits or hyphens; default is reserved')
+    if name in data['environments']: raise RuntimeError('Environment already registered: '+name)
+    container='owo-env-'+os.urandom(8).hex()
+    result=sp.run(['podman','container','exists',container])
+    if result.returncode!=1: raise RuntimeError('Cannot prove new environment container name is unused')
+    entry={'container':container,'container_id':None,'state':'pending','packages':[]}
+    data['environments'][name]=entry
+    save_environments(data)
+    # Never adopt, overwrite or remove a container after an interrupted create.
+    with progress('Create independent software environment '+name):
+        call('distrobox','create','--yes','--name',container,'--image','docker.io/library/archlinux:latest')
+        entry['container_id']=environment_id(container)
+        save_environments(data)
+        with environment_box(container): box('true')
+        if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during initialization')
+    entry['state']='ready'; save_environments(data)
+    print('[OwOffload] Environment ready: '+name,flush=True)
+
+def install_in_environment(data,name,targets):
+    if name=='default': raise RuntimeError('Use owo install PACKAGE for the primary environment')
+    targets=packages(targets)
+    container=ready_environment(data,name)
+    entry=data['environments'][name]
+    with environment_box(container):
+        box('true')
+        if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during startup')
+        ensure_ntsync(targets)
+        box('sudo','pacman','-Syu','--needed','--',*targets)
+        present=local_packages()
+    if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during installation')
+    entry['packages']=sorted(set(entry['packages']) | (set(targets)&present))
+    save_environments(data)
+    if set(targets)-present: print('[WARN] Some requested targets are virtual packages or were not found in the installed inventory',file=sys.stderr)
+    print('[OwOffload] Installed into '+name+'. Use owo env run '+name+' COMMAND to launch.',flush=True)
+
+def environment_command(args):
+    usage='Usage: owo env list | info NAME | create NAME | install NAME PACKAGE... | run NAME COMMAND...'
+    if not args: raise RuntimeError(usage)
+    action,*rest=args
+    if not ((action=='list' and not rest) or (action in ('info','create') and len(rest)==1) or (action in ('install','run') and len(rest)>=2)):
+        raise RuntimeError(usage)
+    if rest and rest[0]!='default' and not valid_environment(rest[0]): raise RuntimeError('Invalid environment name')
+    launch=None
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        scope=environment_scope()
+        data=environment_registry(scope)
+        if action=='list':
+            print('default\tprimary\t'+BOX)
+            for name,entry in sorted(data['environments'].items()):
+                print(name+'\t'+entry['state']+'\t'+entry['container'])
+        elif action=='info':
+            name=rest[0]
+            if name=='default':
+                print(json.dumps({'name':name,'container':BOX,'container_id':environment_id(BOX),'state':'primary'},indent=2))
+            else:
+                entry=data['environments'].get(name)
+                if not entry: raise RuntimeError('Unknown environment: '+name)
+                if entry['state']=='ready': ready_environment(data,name)
+                print(json.dumps(dict(entry,name=name),indent=2))
+        elif action=='create': create_environment(data,rest[0])
+        elif action=='install': install_in_environment(data,rest[0],rest[1:])
+        elif action=='run':
+            container=ready_environment(data,rest[0])
+            launch=['distrobox','enter',container,'--',*rest[1:]]
+    # Do not hold the package-operation lock while an application is running.
+    if launch: os.execvp(launch[0],launch)
+
 # Destinations are explicit, independent of physical drive names.
 def destination_args(args):
     host=any(x in ('--host','-C:') for x in args)
@@ -1069,7 +1209,7 @@ def nightly_update():
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -1209,6 +1349,8 @@ def logged_main():
     details={}
     if action in ('install','remove','uninstall','export','host-track','host-forget','-S','-R'):
         details={'targets':[a for a in sys.argv[2:] if valid(a)][:64], 'host':any(x in ('--host','-C:') for x in sys.argv[2:])}
+    if action=='env':
+        if len(sys.argv)>2 and sys.argv[2] in ('list','info','create','install','run'): details={'subcommand':sys.argv[2]}
     if action=='flatpak':
         details={'host':any(x in ('--host','-C:') for x in sys.argv[3:])}
         if len(sys.argv)>2 and sys.argv[2] in ('setup','status','install'): details['subcommand']=sys.argv[2]
@@ -1231,6 +1373,8 @@ def main():
         print('OwO Manager '+VERSION); return
     if action=='config':
         configure(args); return
+    if action=='env':
+        environment_command(args); return
     if action=='flatpak':
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
@@ -1278,7 +1422,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | install NAME PACKAGE... | run NAME COMMAND...'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
