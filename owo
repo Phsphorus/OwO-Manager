@@ -4,7 +4,7 @@ import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfi
 from pathlib import Path
 import io, stat, tarfile
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.6.0'
+VERSION = '2.6.1'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -210,7 +210,62 @@ def guard():
     if not UUID: raise RuntimeError('Storage not configured. Run owo install PACKAGE to set up OwO.')
     list(STORE.iterdir())
     if call('findmnt','-n','-o','UUID','-T',STORE,capture=True).strip()!=UUID: raise RuntimeError('HDD software volume unavailable')
-def start(): guard(); box('true')
+# Shared application data is distinct from Podman's backing storage.
+def storage_identity():
+    root=STORAGE_ROOT.resolve(strict=True)
+    info=mount_info(root)
+    if info.get('uuid')!=UUID or 'rw' not in info['options'].split(',') or not root.is_dir() or not os.access(root,os.R_OK|os.W_OK|os.X_OK):
+        raise RuntimeError('OwO application storage is unavailable or not writable')
+    st=root.stat()
+    return str(root),f'{st.st_dev}:{st.st_ino}'
+
+def container_storage_probe(path,identity):
+    result=sp.run(['podman','exec','--user',f'{os.getuid()}:{os.getgid()}',BOX,'/bin/sh','-ec',
+        'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo missing; '
+        'elif [ -d "$1" ] && [ -r "$1" ] && [ -w "$1" ] && [ -x "$1" ]; then stat -Lc "%d:%i" -- "$1"; '
+        'else echo inaccessible; fi','sh',path],capture_output=True,text=True)
+    if result.returncode: raise RuntimeError('Cannot inspect container storage: '+result.stderr.strip())
+    value=result.stdout.strip()
+    if value==identity: return 'match'
+    if value=='missing': return 'missing'
+    return 'conflict'
+
+# Only this fixed legacy alias can be created. Its parent must be on the
+# container's own root overlay, never a shared mount or symlink.
+LEGACY_ALIAS_SCRIPT='''
+set -eu
+[ ! -L /mnt ] && [ -d /mnt ]
+[ "$(stat -c %u /mnt)" = 0 ]
+[ "$(findmnt -n -o TARGET -T /mnt)" = / ]
+[ "$(findmnt -n -o FSTYPE -T /mnt)" = overlay ]
+[ ! -e /mnt/Linux ] && [ ! -L /mnt/Linux ]
+ln -sT -- /var/mnt/Linux /mnt/Linux
+'''
+
+def shared_storage_path(repair=False):
+    canonical,identity=storage_identity()
+    configured=str(STORAGE_ROOT)
+    for path in dict.fromkeys((canonical,configured)):
+        if container_storage_probe(path,identity)=='match': break
+    else: raise RuntimeError('No matching writable OwO storage path in the container; check host mount exposure')
+    note=''
+    if not ISOLATED and configured=='/mnt/Linux' and canonical=='/var/mnt/Linux' and path==canonical:
+        state=container_storage_probe(configured,identity)
+        if state=='missing' and repair:
+            try: rootbox('/bin/sh','-ec',LEGACY_ALIAS_SCRIPT)
+            except sp.CalledProcessError: pass
+            state=container_storage_probe(configured,identity)
+        if state!='match': note='Legacy /mnt/Linux alias '+('missing' if state=='missing' else 'conflicts or is inaccessible')+'; use '+path
+    return path,note
+
+def prepare_shared_storage():
+    try:
+        _,note=shared_storage_path(repair=True)
+        if note: print('[WARN] '+note,file=sys.stderr)
+    except (RuntimeError,OSError,sp.CalledProcessError) as e:
+        print('[WARN] Shared application storage: '+str(e),file=sys.stderr)
+
+def start(): guard(); box('true'); prepare_shared_storage()
 def save(data):
     fd,tmp=tempfile.mkstemp(dir=STATE)
     with os.fdopen(fd,'w') as f: json.dump(data,f,indent=2); f.write('\n')
@@ -805,6 +860,12 @@ def doctor(args):
             report('Container',False,'Cannot inspect/start existing container; no replacement created'); return finish()
         if state!='running': return finish()
         try:
+            path,note=shared_storage_path(repair=repair)
+            report('Shared storage path',True,path)
+            if note: report('Legacy storage alias',False,note)
+        except (RuntimeError,OSError,sp.CalledProcessError) as e:
+            report('Shared storage path',False,str(e))
+        try:
             capture('pacman','-Dk')
             present=local_packages(); missing=sorted(set(data['packages'])-present)
             report('Package database',True,'pacman -Dk passed')
@@ -882,12 +943,23 @@ def main():
         if update_manager():
             operation_event(action,'reexec-after-update')
             os.execv(sys.executable,[sys.executable,str(EXE),*sys.argv[1:]])
+    if action=='storage-path':
+        if args: raise RuntimeError('Usage: owo storage-path')
+        STATE.mkdir(parents=True,exist_ok=True)
+        with (STATE/'lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            setup_for_launch()
+            call('distrobox','enter',BOX,'--','true',capture=True)
+            path,note=shared_storage_path(repair=True)
+            if note: print('[WARN] '+note,file=sys.stderr)
+            print(path)
+        return
     if action=='status':
         if args: raise RuntimeError('Usage: owo status')
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]'); return
+        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

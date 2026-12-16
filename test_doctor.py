@@ -44,6 +44,7 @@ class LogDoctorTests(unittest.TestCase):
         self.root=Path(self.tmp.name); self.store=self.root/'storage'; self.store.mkdir(); self.apps=self.root/'apps'; self.apps.mkdir(); self.exe=self.root/'.local/bin/owo'; self.exe.parent.mkdir(parents=True); self.exe.write_text('test')
         for k,v in {'H':self.root,'EXE':self.exe,'STATE':self.root/'state','CONFIG':self.root/'config.json','STORE':self.store,'MAN':self.root/'state/exports.json','APPS':self.apps,'ISOLATED':False,'BOX':'arch-apps','HOST':str(self.root/'no-helper')}.items():
             p=patch.object(m,k,v); p.start(); self.addCleanup(p.stop)
+        p=patch.object(m,'shared_storage_path',return_value=('/var/mnt/Linux','')); p.start(); self.addCleanup(p.stop)
         m.persist_settings({'storage_uuid':'good','auto_update':False}); m.STATE.mkdir(); m.save({'packages':['htop'],'apps':[]}); (self.exe.parent/'pkg').symlink_to('owo')
     def test_log_operation(self):
         with patch.object(m.sys,'argv',['owo','install','htop','/secret/path']),patch.object(m,'main',return_value=None): m.logged_main()

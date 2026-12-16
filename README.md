@@ -72,7 +72,7 @@ Users upgrading from 2.3 or 2.4 need to install the new manager once from a revi
 
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
 3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
@@ -83,3 +83,9 @@ Rollback: disable automatic updates and restore the previous executable atomical
 OwO checks the host and unprivileged container user can open `/dev/ntsync` before installing Wine, Wine Staging, yabridge, yabridgectl, winetricks or ntsync-autoload, and before upgrading containers that already have these packages or `owo-host-ntsync`. If `pacman -T NTSYNC-MODULE` is unsatisfied, OwO creates a metadata-only local package `owo-host-ntsync` inside the selected container. This avoids pulling an Arch kernel that the container cannot boot. Existing providers are respected. No signature policy, host module, permissions, device passthrough or kernel is changed. `owo doctor` reports device access and dependency status; repair does not fabricate a provider.
 
 If access is missing, fix host support or container device exposure before retrying. The check is targeted, not a general dependency resolver: unrelated packages that transitively introduce Wine and arbitrary AUR recipes may still need an explicit `owo install wine` first. Native `-C:` operations are unchanged.
+
+## Shared application storage (2.6.1)
+
+Run `owo storage-path` to print a verified writable absolute path usable on both the SteamOS host and the OwO container. OwO checks the configured filesystem UUID and compares device and inode identity as the unprivileged container user; it does not confuse the Podman storage directory with the application-data root. For the legacy `/mnt/Linux` layout on SteamOS, the canonical path is normally `/var/mnt/Linux`. If the legacy alias is missing inside the container, OwO attempts to add a non-overwriting symlink only when `/mnt` is a root-owned directory on the container's own overlay. Existing files, symlinks and mounts are never replaced. No host mount or root changes are made. Normal package operations and `owo doctor --repair` also attempt the alias repair; plain `owo doctor` reports without repairing. The canonical path remains usable if the legacy alias cannot safely be created. Custom storage locations are verified without creating arbitrary aliases; if they are not exposed at a common path, OwO reports the problem instead of recreating the container. No arbitrary command arguments are rewritten.
+
+Example: `DATA=$(owo storage-path) && mkdir -p "$DATA/Audio"`.
