@@ -72,7 +72,7 @@ Users upgrading from 2.3 or 2.4 need to install the new manager once from a revi
 
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py test_storage.py test_progress.py test_exports.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
 3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
@@ -97,3 +97,7 @@ Recognizes native overlay and FUSE overlayfs container roots for the legacy alia
 ### 2.6.3 — Operation progress
 
 Storage-path lookup, package preparation, export scanning, desktop export, KDE cache rebuilding and manual updates report their current stage on stderr, with a five-second elapsed-time heartbeat for slow stages. Export scanning prints real package counts. `owo storage-path` still prints only the verified path on stdout and avoids Distrobox entry when the existing container is already running. Waiting messages do not imply that the underlying process is making forward progress, and long operations are not automatically killed.
+
+### 2.6.4 — Incremental export reconciliation
+
+Normal package operations read installed package versions once and cache per-package export inventories in the existing registry, scoped to the exact container ID and storage. New or version-changed tracked packages are scanned together in one container call. Local archive/recipe reinstalls and explicit `owo export PACKAGE` invalidate the affected package entries even at the same version. Unchanged owned desktop launchers are skipped when their saved fingerprint and current file digest match; missing or changed managed launchers are reconciled and unmanaged collisions remain untouched. Removed packages are excluded from the desired export set. KDE's cache is refreshed only when desktop entries change or a full rebuild is requested. The first run after upgrade populates the cache and refreshes managed launchers once. `owo sync-exports` and `owo doctor --repair` deliberately rebuild the inventory and launchers from scratch; use these after externally reinstalling a package at the same version or editing its installed files outside OwO. No new host packages or privileges are needed.

@@ -5,7 +5,7 @@ from pathlib import Path
 import io, stat, tarfile, threading
 from contextlib import contextmanager
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.6.3'
+VERSION = '2.6.4'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -313,23 +313,96 @@ def legacy(p):
     txt=p.read_text(errors='replace')
     return txt==f'#!/bin/bash\nexec "$HOME/.local/bin/pkg" run /usr/bin/{p.name} "$@"\n'
 def wrapper(p): return p.is_file() and not p.is_symlink() and p.stat().st_size<4096 and MARK in p.read_text(errors='replace')
-def sync(data):
-    with progress('Read installed package inventory'): present=local_packages()
-    wanted=set(data['packages']) & present
-    # Keep the explicitly selected package registry even if an external removal occurred.
-    desired_bin={}; desired_app={}
-    for index,package in enumerate(sorted(wanted),1):
-        print(f'[OWO] Scan package exports {index}/{len(wanted)}: {package}',file=sys.stderr,flush=True)
-        with progress('Inspect package files'):
-            files=capture('/bin/bash','-c', '''set -e; files=$(pacman -Qlq -- "$1"); while IFS= read -r f; do
-case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
-/usr/share/applications/*.desktop) [[ -f "$f" ]] && printf 'A\\t%s\\n' "$f";; esac
- done <<< "$files"; exit 0''','bash',package)
-        for line in files.splitlines():
-            kind,sep,path=line.partition('\t'); name=Path(path).name
-            if not sep or not valid(name): continue
-            if kind=='B' and path=='/usr/bin/'+name: desired_bin[name]=path
-            if kind=='A' and path=='/usr/share/applications/'+name: desired_app[BOX+'-'+name]=path
+# Package-version keyed inventory. A cache miss is safe and costs one batch scan.
+EXPORT_CACHE_SCHEMA=1
+
+def package_versions():
+    versions={}
+    for line in capture('pacman','-Q').splitlines():
+        fields=line.split()
+        if len(fields)!=2 or not valid(fields[0]) or fields[0] in versions:
+            raise RuntimeError('Unexpected installed package inventory')
+        versions[fields[0]]=fields[1]
+    return versions
+
+def export_row_valid(kind,path):
+    if not isinstance(path,str): return False
+    name=Path(path).name
+    return valid(name) and ((kind=='B' and path=='/usr/bin/'+name) or
+        (kind=='A' and name.endswith('.desktop') and path=='/usr/share/applications/'+name))
+
+def scan_package_exports(names):
+    result={name:[] for name in names}
+    if not names: return result
+    # One container exec and one pacman invocation, not one per package.
+    files=capture('/bin/bash','-ec',r'''files=$(pacman -Ql -- "$@")
+while IFS= read -r line; do
+    pkg=${line%% *}; f=${line#* }
+    case "$f" in
+      /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf '%s\tB\t%s\n' "$pkg" "$f";;
+      /usr/share/applications/*.desktop) [[ -f "$f" ]] && printf '%s\tA\t%s\n' "$pkg" "$f";;
+    esac
+done <<< "$files"
+exit 0''','bash',*names)
+    for line in files.splitlines():
+        fields=line.split('\t',2)
+        if len(fields)!=3 or fields[0] not in result:
+            raise RuntimeError('Unexpected package export inventory')
+        package,kind,path=fields
+        if export_row_valid(kind,path): result[package].append([kind,path])
+    return result
+
+def cached_package_valid(entry,version):
+    return (isinstance(entry,dict) and entry.get('version')==version and
+        isinstance(entry.get('revision'),str) and entry['revision'].isdigit() and
+        isinstance(entry.get('rows'),list) and
+        all(isinstance(row,list) and len(row)==2 and export_row_valid(*row) for row in entry['rows']))
+
+def invalidate_export_packages(data,names):
+    cache=data.get('export_cache')
+    if isinstance(cache,dict) and isinstance(cache.get('packages'),dict):
+        for name in names: cache['packages'].pop(name,None)
+
+def export_inventory(data,force=False):
+    with progress('Read installed package versions'): versions=package_versions()
+    with progress('Identify export container'):
+        container_id=call('podman','inspect','--type','container','--format','{{.Id}}',BOX,capture=True).strip()
+    if not re.fullmatch(r'[a-f0-9]{64}',container_id): raise RuntimeError('Invalid export container identity')
+    scope=[BOX,str(UUID),str(STORE),container_id]
+    previous=data.get('export_cache')
+    if (force or not isinstance(previous,dict) or previous.get('schema')!=EXPORT_CACHE_SCHEMA or
+        previous.get('scope')!=scope or not isinstance(previous.get('packages'),dict) or
+        not isinstance(previous.get('launchers'),dict)):
+        previous={'packages':{},'launchers':{}}
+    wanted=sorted(set(data['packages']) & versions.keys())
+    entries={}; changed=[]
+    for name in wanted:
+        entry=previous['packages'].get(name)
+        if cached_package_valid(entry,versions[name]): entries[name]=entry
+        else: changed.append(name)
+    print(f'[OWO] Export inventory: {len(changed)} to scan, {len(entries)} cached',file=sys.stderr,flush=True)
+    if changed:
+        with progress(f'Scan {len(changed)} package export inventories'): scanned=scan_package_exports(changed)
+        revision=str(time.time_ns())
+        for name in changed: entries[name]={'version':versions[name],'revision':revision,'rows':scanned[name]}
+    desired_bin={}; desired_app={}; stamps={}
+    for package in wanted:
+        entry=entries[package]
+        for kind,path in entry['rows']:
+            name=Path(path).name
+            if kind=='B': desired_bin[name]=path
+            else:
+                app=BOX+'-'+name; desired_app[app]=path
+                stamps[app]=[package,entry['version'],entry['revision']]
+    new_cache={'schema':EXPORT_CACHE_SCHEMA,'scope':scope,'packages':entries,'launchers':{}}
+    return desired_bin,desired_app,stamps,previous['launchers'],new_cache
+
+def launcher_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def sync(data,force=False):
+    desired_bin,desired_app,stamps,old_launchers,new_cache=export_inventory(data,force)
+    desktop_changed=False
     BIN.mkdir(parents=True,exist_ok=True); APPS.mkdir(parents=True,exist_ok=True)
     # Dedicated generated bin directory: only remove recognizable pkg wrappers.
     for p in BIN.iterdir():
@@ -361,15 +434,19 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
         if valid(name) and name.startswith(BOX+'-') and p.is_file() and not p.is_symlink():
             txt=p.read_text(errors='replace')
             if 'X-Pkg-Managed=arch-apps' in txt:
-                p.unlink(); print('[UNEXPORT APP]',name)
+                p.unlink(); desktop_changed=True; print('[UNEXPORT APP]',name)
         managed.discard(name)
     for name,path in desired_app.items():
         p=APPS/name
         if os.path.lexists(p):
             if p.is_symlink() or not p.is_file() or 'X-Pkg-Managed=arch-apps' not in p.read_text(errors='replace'):
                 print('[SKIP] unmanaged desktop file:',p,file=sys.stderr); continue
+            if name in managed and old_launchers.get(name)==stamps[name]+[launcher_digest(p)]:
+                new_cache['launchers'][name]=old_launchers[name]
+                continue
         # Distrobox handles Exec, icons, and desktop integration.
         try:
+            desktop_changed=True
             with progress('Export desktop launcher '+name): box('distrobox-export','--app',path)
             if not p.is_file() or p.is_symlink(): raise RuntimeError('Unexpected Distrobox desktop export path')
             text=p.read_text()
@@ -379,10 +456,10 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
                 text=re.sub(r'^DBusActivatable=true$', 'DBusActivatable=false', text, flags=re.M|re.I)
             text=text.replace('[Desktop Entry]\n','[Desktop Entry]\nX-Pkg-Managed=arch-apps\n',1)
             if 'X-Pkg-Managed=arch-apps' not in text: raise RuntimeError('Invalid desktop entry')
-            p.write_text(text); managed.add(name); print('[EXPORT APP]',name)
+            p.write_text(text); managed.add(name); new_cache['launchers'][name]=stamps[name]+[launcher_digest(p)]; print('[EXPORT APP]',name)
         except (sp.CalledProcessError,RuntimeError) as e: print('[WARN] desktop export:',e,file=sys.stderr)
-    data['apps']=sorted(managed); save(data)
-    if shutil.which('kbuildsycoca6'):
+    data['apps']=sorted(managed); data['export_cache']=new_cache; save(data)
+    if (desktop_changed or force) and shutil.which('kbuildsycoca6'):
         with progress('Rebuild KDE application cache'):
             sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
@@ -556,6 +633,7 @@ def install_archives(data,files):
         print('[LOCAL] '+', '.join(names),flush=True)
         ensure_ntsync(names)
         box('sudo','pacman','-Syu')
+        invalidate_export_packages(data,names); save(data)
         box('sudo','pacman','-U','--',*paths)
         track(data,names)
     finally: cleanup_stage(d)
@@ -583,6 +661,7 @@ def build_recipe(data,source,aur=False):
         paths=sorted(x for x in paths if PACKAGE_FILE.fullmatch(Path(x).name))
         names=package_names(paths)
         if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+        invalidate_export_packages(data,names); save(data)
         box('sudo','pacman','-U','--',*paths)
         track(data,names)
     except BaseException:
@@ -921,7 +1000,7 @@ def doctor(args):
             # Only reconstruct exports for existing packages. Never reinstall missing packages.
             if MAN.exists():
                 atomic_bytes(STATE/'exports.json.doctor-backup',MAN.read_bytes())
-                sync(data)
+                sync(data,force=True)
                 data=json.loads(MAN.read_text())
             if not ISOLATED and not os.path.lexists(H/'.local/bin/pkg') and EXE.is_file() and not EXE.is_symlink():
                 (H/'.local/bin/pkg').symlink_to('owo')
@@ -1080,8 +1159,9 @@ def main():
         elif action=='export':
             targets=packages(args); present=local_packages()
             if set(targets)-present: raise RuntimeError('Not installed: '+', '.join(sorted(set(targets)-present)))
+            invalidate_export_packages(data,targets)
             data['packages']=sorted(set(data['packages'])|set(targets)); save(data)
-        sync(data)
+        sync(data,force=action=='sync-exports')
 if __name__=='__main__':
     try: logged_main()
     except KeyboardInterrupt: print('\nOwO interrupted. Existing storage was not erased.',file=sys.stderr); sys.exit(130)
