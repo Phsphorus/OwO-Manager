@@ -1,20 +1,38 @@
-# OwO Manager — 2.3.0
+# OwO Manager
 
-A user-level package manager for a SteamOS installation with an HDD-backed Arch Distrobox. Based on pkg 2.2. This release adds the OwO name and a stable release updater.
+A SteamOS package manager that installs Arch packages and external Linux software in user-selected storage, while preserving the stock read-only operating system. Licensed under [Apache-2.0](LICENSE).
 
-## Install / migrate
+## Install
 
-Finish any active `pkg` command first. Extract this repository and run `bash install.sh` **without sudo**. For development, run `bash install.sh --dev` instead. A recognized pkg 2.2 installation is backed up and replaced with a compatibility symlink to `owo`. Existing package and export records, applications, and host restoration units retain their original paths. There is no disk repartitioning or root unlock.
-
-Prerequisites: SteamOS; Python 3, Podman, Distrobox, Bash, util-linux; an `arch-apps` container and an existing ext4 volume at `/mnt/Linux` with `/Containers/storage` bind-mounted to `~/.local/share/containers/storage`. The installer detects the actual volume UUID. Optional native host operations require the pre-existing `/home/.pkg-host/hostctl` helper; this release does **not** provision the storage layout, host service, containers, or Flatpak bind mounts on a clean machine. This is not yet a universal SteamOS installer. The original registry paths are intentionally retained for compatibility.
+SteamOS 3.5+ with working Python 3, Bash, Podman, Distrobox and util-linux is required. From a reviewed checkout or downloaded source archive:
 
 ```sh
+bash install.sh
+```
+
+Open a new terminal, then run `owo` or `owo install htop`. OwO asks one setup question: **Offload directory:**. Enter a mounted writable absolute directory (or `~/path`), such as `/run/media/deck/FilesA/db/Software/Software/Linux`. OwO creates an exclusive `OwO` subdirectory, saves the chosen path and volume identity, initializes its own rootless Podman storage, and creates an Arch Distrobox named `owo-arch`. Subsequent commands do not ask again. An interrupted container download can be retried with `owo setup` or another install command.
+
+- ext4, btrfs and XFS: software resides directly in the selected `OwO` directory. No administrator authorization is needed for storage setup.
+- NTFS (ntfs3/ntfs-3g): OwO creates an initially allocated 32 GiB `OwO/Software.img` and formats that new file as ext4, using `mkfs.ext4` and `blkid`. Administrator authentication is required to configure an on-demand systemd mount at `/var/mnt/owo-UID`, using `nosuid,nodev`. Only choose a trusted local drive. Never replace or externally edit a mounted image. Image expansion for new installations is not yet automated.
+- The selected backing filesystem must already be mounted at the same location. If a removable or desktop-mounted disk is absent after reboot, mount it normally first. OwO verifies its identity and refuses to fall back to the system SSD. OwO does not format drives, overwrite an existing `OwO` directory, rewrite fstab, or move existing Podman containers.
+
+This is a development implementation: new-machine runtime tests on SteamOS (including NTFS loop mounts, KDE exports, and A/B update persistence) remain necessary. Missing prerequisites are reported instead of automatically unlocking or replacing host packages. Unconfigured `owo help`, `owo version`, `owo config` and `owo status` do not provision storage. A first `owo` without arguments in a terminal, `owo setup`, or an installation command starts setup.
+
+## Commands
+
+```sh
+owo setup
 owo install gcc
 owo install aur:NAME
 owo install ./app.pkg.tar.zst
 owo install ./app.AppImage
 owo build ./PKGBUILD
+owo import NAME ./binary
 owo uninstall PACKAGE
+owo update
+owo shell
+owo run COMMAND
+owo status
 owo config
 owo config auto-update off
 owo config auto-update on
@@ -22,21 +40,22 @@ owo self-update
 owo version
 ```
 
-## Update policy
+Package files and build inputs are installed into the chosen storage. AUR and local build recipes execute user-level code with access to the shared home directory: inspect recipes and their sources before approving. Applications are exported where possible; AppImages run with host compatibility requirements. The original optional `-C:` native SteamOS operations require the existing privileged `/home/.pkg-host/hostctl` helper; fresh setup does not install it, reconfigure Flatpak, or create a host package restoration service. The core container setup needs none of those.
 
-Automatic manager checks are enabled by default, once per 24 hours when running a package-changing command. No background service, checks on program launch, or checks from `owo run`/`owo shell`. Development mode (`owo config auto-update off`) prevents automatic checks and replacement. `owo self-update` explicitly requests a check even with auto-updates off. `owo update` still updates Arch packages in development mode. Configuration lives at `~/.config/owo/config.json`. Existing `pkg` exports resolve to the same manager through the symlink.
+## Existing pkg/OwO installations and development
 
-The updater retrieves the latest stable GitHub Release from `Phsphorus/OwO-Manager`. It accepts only a higher `vMAJOR.MINOR.PATCH` tag with exactly one uploaded asset named `owo`, matching size, GitHub SHA-256 digest, Python syntax and embedded version. It backs up the previous executable to `~/.local/bin/owo.previous`, then atomically replaces the user-level manager. Offline/network failures do not block normal package operations. No sudo or remote shell installer. HTTPS and GitHub release metadata are the trust root; this does not protect against a compromised maintainer account. Signed releases/independent signature verification and schema migration across major versions are future work. Review release changes before publishing.
+A recognized pkg 2.2 installation is backed up and replaced with a compatibility symlink to `owo`; its existing mounts, container, package registry, and exports are retained. Existing OwO installations can be explicitly updated from a reviewed development checkout using `bash install.sh --dev`. This backs up the previous executable, preserves its configuration, and disables automatic manager updates. Do not remove your existing storage configuration to try first-run setup on a live installation.
 
-## Release workflow (maintainers)
+## Updates and release policy
 
-1. Upload or commit `owo`, `install.sh`, `README.md` and `test_updater.py` to the repository. Choose a license before broad distribution.
-2. Run `python3 -m unittest -v test_updater.py` and `bash -n install.sh`.
-3. Create a GitHub Release with tag `v2.3.0` and attach the actual **`owo` file** (not a ZIP). Mark as latest, not pre-release.
-4. Future releases: change `VERSION` in `owo`, test, commit, tag with matching version, and attach the new file. The `main` branch is never used by the automatic updater. Enable immutable releases in GitHub settings if available.
+Automatic manager checks are enabled by default, once per 24 hours when running a package-changing command. There is no background updater. `owo config auto-update off` prevents automatic checks and replacement; `owo self-update` is an explicit request even with auto-updates off. `owo update` still updates Arch packages. Configuration lives at `~/.config/owo/config.json`; new installs also use a private `~/.config/owo/storage.conf` instead of changing the default Podman storage configuration.
 
-For local development, keep automatic updates disabled and edit the source in a checkout. To manually deploy a reviewed local change after checking syntax, back up the installed file and atomically replace it using `install` into a temporary file and `mv` in the same directory, with no package operation running.
+The updater accepts only a higher stable `vMAJOR.MINOR.PATCH` GitHub Release from `Phsphorus/OwO-Manager` with exactly one uploaded asset named `owo`, matching size, GitHub SHA-256 digest, Python syntax, and embedded version. It backs up the previous executable to `~/.local/bin/owo.previous`, then atomically replaces it. Offline failures do not block normal package operations. HTTPS and GitHub release metadata are the trust root, not independent release signing.
 
-## Rollback
+### Maintainer release workflow
 
-Disable auto-updates (`owo config auto-update off`), then copy the saved `owo.previous` over the installed manager via a temporary file and atomic rename. Do not restore an older executable while an operation is running. The pre-migration `pkg.pre-owo.*` backup can also restore the original manager if needed; older launchers depend on the compatibility path.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py` and `bash -n install.sh`.
+2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
+3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates.
+
+Rollback: disable automatic updates and restore the previous executable atomically with no operation running. Do not remove storage directories or mounted images during rollback. For an interrupted first-run before configuration was saved, inspect the newly created `OwO` directory and any mount units rather than rerunning over unknown data.

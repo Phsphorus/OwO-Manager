@@ -1,8 +1,9 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
 import fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.3.0'
+VERSION = '2.4.0'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -16,8 +17,193 @@ def call(*args, capture=False):
 
 def box(*args): return call('distrobox','enter',BOX,'--',*args)
 def capture(*args): return call('podman','exec',BOX,*args,capture=True)
+# New installations have their own rootless Podman graph, not the user's default one.
+# Legacy installations intentionally retain their existing mount and registry paths.
+STORAGE_ROOT=Path('/mnt/Linux')
+ISOLATED=False
+
+def mount_info(path, exact=False):
+    flag='--mountpoint' if exact else '--target'
+    rows=json.loads(call('findmnt','--json','--list','--output','TARGET,UUID,FSTYPE,OPTIONS',flag,path,capture=True))['filesystems']
+    if len(rows)!=1: raise RuntimeError('Ambiguous filesystem: '+str(path))
+    return rows[0]
+
+def persist_settings(data):
+    atomic_bytes(CONFIG,(json.dumps(data,indent=2)+'\n').encode())
+
+def source_guard(data):
+    try: info=mount_info(data['source_mount'],exact=True)
+    except (sp.CalledProcessError,KeyError,ValueError) as e: raise RuntimeError('Mount the selected offload drive at '+data['source_mount']) from e
+    if info.get('uuid')!=data['source_uuid'] or 'rw' not in info['options'].split(','):
+        raise RuntimeError('Selected offload drive is missing, changed, or read-only')
+
+def systemd_arg(value):
+    # ExecStart and RequiresMountsFor use systemd's quoted word syntax.
+    return json.dumps(str(value).replace('%','%%').replace('$','$$'),ensure_ascii=False)
+
+def systemd_path(value):
+    # What= and Where= take a single path rather than an ExecStart word list.
+    value=str(value)
+    if any(ord(c)<32 or ord(c)==127 for c in value) or value!=value.strip() or '\\' in value:
+        raise RuntimeError('Unsupported character in mount path')
+    return value.replace('%','%%')
+
+def image_units(image, target, source):
+    unit=call('systemd-escape','--path','--suffix=mount',target,capture=True).strip()
+    auto=unit.removesuffix('.mount')+'.automount'
+    check='owo-source-'+str(os.getuid())+'.service'
+    return auto,{
+        check:'[Unit]\nDescription=Verify OwO backing drive\nDefaultDependencies=no\nConflicts=shutdown.target\nBefore=shutdown.target\nRequiresMountsFor='+systemd_arg(source['target'])+'\n[Service]\nType=oneshot\nExecStart=/usr/bin/findmnt --noheadings --raw --mountpoint '+systemd_arg(source['target'])+' --source '+systemd_arg('UUID='+source['uuid'])+'\n',
+        unit:'[Unit]\nDescription=OwO software image\nRequires='+check+'\nAfter='+check+'\nRequiresMountsFor='+systemd_arg(image)+'\n[Mount]\nWhat='+systemd_path(image)+'\nWhere='+systemd_path(target)+'\nType=ext4\nOptions=loop,rw,nosuid,nodev\nTimeoutSec=30\n',
+        auto:'[Unit]\nDescription=OwO software image automount\n[Automount]\nWhere='+systemd_path(target)+'\n[Install]\nWantedBy=local-fs.target\n'}
+
+# Run only during explicit NTFS first-run setup. No arbitrary existing unit or fstab is replaced.
+ROOT_SETUP='''
+import json, os, subprocess as sp, sys
+from pathlib import Path
+uid=int(os.environ['SUDO_UID']); target=Path('/var/mnt')/('owo-'+str(uid))
+auto, units=json.loads(sys.argv[1]); base=Path('/etc/systemd/system')
+parent=target.parent; parent.mkdir(exist_ok=True)
+if parent.is_symlink() or parent.stat().st_uid!=0 or parent.stat().st_mode & 0o022:
+    raise SystemExit('Unsafe mount parent')
+keepdir=Path('/etc/atomic-update.conf.d'); keepdir.mkdir(exist_ok=True)
+keep=keepdir/('95-owo-'+str(uid)+'.conf')
+files={base/name:content for name,content in units.items()}
+files[keep]=''.join(str(p)+'\\n' for p in files)+str(base/'local-fs.target.wants'/auto)+'\\n'
+if target.exists() or target.is_symlink() or any(os.path.lexists(p) for p in files):
+    raise SystemExit('Existing OwO mount infrastructure; refusing to overwrite')
+made=[]
+try:
+    target.mkdir(mode=0o000)
+    for p,content in files.items():
+        fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+        made.append(p)
+        with os.fdopen(fd,'w') as f: f.write(content)
+    sp.run(['/usr/bin/systemctl','daemon-reload'],check=True)
+    sp.run(['/usr/bin/systemctl','enable','--now',auto],check=True)
+except BaseException:
+    sp.run(['/usr/bin/systemctl','disable','--now',auto],check=False)
+    for p in reversed(made): p.unlink(missing_ok=True)
+    sp.run(['/usr/bin/systemctl','daemon-reload'],check=False)
+    try: target.rmdir()
+    except OSError: pass
+    raise
+'''
+
+def allocate_image(image, size=32*1024**3):
+    # Never format an existing file, disk, or partition. Allocate the entire backing file.
+    with image.open('xb') as f:
+        os.fchmod(f.fileno(),0o600)
+        try: os.posix_fallocate(f.fileno(),0,size)
+        except OSError as e:
+            import errno
+            if e.errno not in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL): raise
+            f.seek(0); block=b'\0'*(4*1024**2)
+            left=size
+            while left:
+                n=min(left,len(block)); f.write(block[:n]); left-=n
+        f.flush(); os.fsync(f.fileno())
+    call('mkfs.ext4','-F','-m','0','-E',f'nodiscard,root_owner={os.getuid()}:{os.getgid()}',image)
+    return call('blkid','-p','-s','UUID','-o','value',image,capture=True).strip()
+
+def prepare_storage(selected, data):
+    chosen=Path(selected).expanduser()
+    if not chosen.is_absolute(): raise RuntimeError('Enter an absolute directory path (or ~/path)')
+    chosen=chosen.resolve()
+    if any(ord(c)<32 or ord(c)==127 or c in '$\\' for c in str(chosen)):
+        raise RuntimeError('Unsupported character in storage path')
+    parent=chosen
+    while not parent.exists(): parent=parent.parent
+    if not parent.is_dir(): raise RuntimeError('Offload path is not a directory')
+    source=mount_info(parent)
+    if not source.get('uuid') or source['target']=='/' or 'rw' not in source['options'].split(','):
+        raise RuntimeError('Choose a mounted, writable data filesystem, not the SteamOS root')
+    native=source['fstype'] in ('ext4','btrfs','xfs')
+    ntfs=source['fstype'] in ('ntfs','ntfs3','fuseblk')
+    if not (native or ntfs): raise RuntimeError('Supported filesystems: ext4, btrfs, xfs and NTFS')
+    if ntfs:
+        for program in ('mkfs.ext4','blkid','systemd-escape','sudo'):
+            if not shutil.which(program): raise RuntimeError('Missing NTFS setup prerequisite: '+program)
+    chosen.mkdir(parents=True,exist_ok=True)
+    if mount_info(chosen).get('uuid')!=source['uuid']: raise RuntimeError('Offload filesystem changed during setup')
+    private=chosen/'OwO'; private.mkdir(mode=0o700) # exclusive; never adopt unknown data
+    root=private; uuid=source['uuid']
+    if ntfs:
+        print('[SETUP] Creating an allocated 32 GiB ext4 image on the selected NTFS disk.',flush=True)
+        image=private/'Software.img'; target=Path('/var/mnt')/('owo-'+str(os.getuid()))
+        auto,units=image_units(image,target,source)
+        uuid=allocate_image(image)
+        print('[SETUP] Administrator authorization is required to mount this image.',flush=True)
+        call('sudo','/usr/bin/python3','-I','-c',ROOT_SETUP,json.dumps([auto,units]))
+        root=target
+    result=dict(data,storage_mode='isolated',offload_path=str(chosen),storage_root=str(root),source_mount=source['target'],source_uuid=source['uuid'],storage_uuid=uuid,initialized=False,image_backed=ntfs)
+    if not uuid: raise RuntimeError('Could not identify software filesystem')
+    persist_settings(result) # retain path if download or container initialization fails
+    return result
+
+def activate_storage(data):
+    global UUID, STORE, STORAGE_ROOT, PORTABLE, ISOLATED, BOX, BIN, MARK
+    UUID=data.get('storage_uuid')
+    if data.get('storage_mode')!='isolated': return
+    ISOLATED=True; BOX='owo-arch'; BIN=H/'.local/bin'; MARK='# owo-managed isolated\n'
+    STORAGE_ROOT=Path(data['storage_root']); STORE=STORAGE_ROOT/'Containers/storage'
+    PORTABLE=STORAGE_ROOT/'Applications/pkg-managed'
+    conf=CONFIG.parent/'storage.conf'
+    if not conf.exists():
+        runroot=Path('/run/user')/str(os.getuid())/'owo-storage'
+        atomic_bytes(conf,('[storage]\ndriver = "overlay"\nrunroot = '+json.dumps(str(runroot))+'\ngraphroot = '+json.dumps(str(STORE))+'\n').encode())
+    os.environ['CONTAINERS_STORAGE_CONF']=str(conf)
+    os.environ['DBX_CONTAINER_MANAGER']='podman'
+
+def isolated_guard(data):
+    source_guard(data)
+    # Access triggers the NTFS image automount; fail closed if the mount did not occur.
+    with os.scandir(STORAGE_ROOT): pass
+    info=mount_info(STORAGE_ROOT,exact=data['image_backed'])
+    if info.get('uuid')!=data['storage_uuid'] or 'rw' not in info['options'].split(','):
+        raise RuntimeError('OwO software filesystem unavailable')
+    if STORAGE_ROOT.is_symlink() or STORE.is_symlink() or PORTABLE.is_symlink(): raise RuntimeError('Unexpected storage symlink')
+    for sub in ('Containers','Applications'):
+        if (STORAGE_ROOT/sub).is_symlink(): raise RuntimeError('Unexpected storage symlink')
+    STORE.mkdir(parents=True,exist_ok=True)
+    PORTABLE.mkdir(parents=True,exist_ok=True)
+    if mount_info(STORE).get('uuid')!=UUID or mount_info(PORTABLE).get('uuid')!=UUID:
+        raise RuntimeError('OwO storage escaped the configured filesystem')
+    actual=call('podman','info','--format','{{.Store.GraphRoot}}',capture=True).strip()
+    if Path(actual).resolve()!=STORE.resolve(): raise RuntimeError('Podman graph root mismatch; refusing to use default storage')
+
+def setup_if_needed():
+    # Called under the existing operation lock, before any container or package command.
+    data=settings()
+    if not data.get('storage_uuid'):
+        if not sys.stdin.isatty(): raise RuntimeError('Run owo install PACKAGE in a terminal to choose an offload directory first')
+        print('OwO first-run setup. Choose a mounted directory for software and build files.\nOwO creates its own subdirectory; existing files are not moved or erased.')
+        if MAN.exists(): raise RuntimeError('Existing package registry found without configuration; restore its config instead of initializing new storage')
+        selected=input('Offload directory: ').strip()
+        if not selected: raise RuntimeError('Setup canceled')
+        for program in ('podman','distrobox','findmnt'):
+            if not shutil.which(program): raise RuntimeError('Missing SteamOS prerequisite: '+program)
+        data=prepare_storage(selected,data)
+    activate_storage(data)
+    guard()
+    if ISOLATED and not data.get('initialized'):
+        result=sp.run(['podman','container','exists',BOX])
+        if result.returncode==1:
+            call('distrobox','create','--yes','--name',BOX,'--image','docker.io/library/archlinux:latest')
+        elif result.returncode!=0: raise RuntimeError('Cannot inspect isolated container')
+        box('true')
+        data['initialized']=True; persist_settings(data)
+        print('[SETUP] OwO is ready.',flush=True)
+
+def setup_for_launch():
+    data=settings()
+    if not data.get('storage_uuid') or (data.get('storage_mode')=='isolated' and not data.get('initialized')):
+        raise RuntimeError('Complete first-run setup in a terminal with owo install PACKAGE')
+    activate_storage(data); guard()
+
 def guard():
-    if not UUID: raise RuntimeError('Storage not configured; run owo config storage-uuid UUID after setting up HDD mounts.')
+    if ISOLATED: return isolated_guard(settings())
+    if not UUID: raise RuntimeError('Storage not configured. Run owo install PACKAGE to set up OwO.')
     list(STORE.iterdir())
     if call('findmnt','-n','-o','UUID','-T',STORE,capture=True).strip()!=UUID: raise RuntimeError('HDD software volume unavailable')
 def start(): guard(); box('true')
@@ -35,7 +221,7 @@ def write_new(p,text):
     with p.open('x') as f: f.write(text)
     p.chmod(0o755)
 def legacy(p):
-    if p.is_symlink() or not p.is_file() or p.stat().st_size>4096: return False
+    if ISOLATED or p.is_symlink() or not p.is_file() or p.stat().st_size>4096: return False
     txt=p.read_text(errors='replace')
     return txt==f'#!/bin/bash\nexec "$HOME/.local/bin/pkg" run /usr/bin/{p.name} "$@"\n'
 def wrapper(p): return p.is_file() and not p.is_symlink() and p.stat().st_size<4096 and MARK in p.read_text(errors='replace')
@@ -52,7 +238,7 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
             kind,sep,path=line.partition('\t'); name=Path(path).name
             if not sep or not valid(name): continue
             if kind=='B' and path=='/usr/bin/'+name: desired_bin[name]=path
-            if kind=='A' and path=='/usr/share/applications/'+name: desired_app['arch-apps-'+name]=path
+            if kind=='A' and path=='/usr/share/applications/'+name: desired_app[BOX+'-'+name]=path
     BIN.mkdir(parents=True,exist_ok=True); APPS.mkdir(parents=True,exist_ok=True)
     # Dedicated generated bin directory: only remove recognizable pkg wrappers.
     for p in BIN.iterdir():
@@ -60,7 +246,7 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
             p.unlink(); print('[UNEXPORT]',p.name)
     # Adopt the one manually exported htop launcher from the earlier setup, if recognized.
     old=H/'.local/bin/htop'
-    if old.is_file() and not old.is_symlink() and old.stat().st_size<16384:
+    if not ISOLATED and old.is_file() and not old.is_symlink() and old.stat().st_size<16384:
         txt=old.read_text(errors='replace')
         if '# distrobox_binary' in txt and 'arch-apps' in txt and '/usr/bin/htop' in txt:
             backup=STATE/'htop.manual-backup'
@@ -81,7 +267,7 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
     managed=set(data['apps'])
     for name in sorted(managed-set(desired_app)):
         p=APPS/name
-        if valid(name) and name.startswith('arch-apps-') and p.is_file() and not p.is_symlink():
+        if valid(name) and name.startswith(BOX+'-') and p.is_file() and not p.is_symlink():
             txt=p.read_text(errors='replace')
             if 'X-Pkg-Managed=arch-apps' in txt:
                 p.unlink(); print('[UNEXPORT APP]',name)
@@ -95,7 +281,12 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
         try:
             box('distrobox-export','--app',path)
             if not p.is_file() or p.is_symlink(): raise RuntimeError('Unexpected Distrobox desktop export path')
-            text=p.read_text(); text=text.replace('[Desktop Entry]\n','[Desktop Entry]\nX-Pkg-Managed=arch-apps\n',1)
+            text=p.read_text()
+            if ISOLATED:
+                prefix='Exec='+json.dumps(str(EXE))+' desktop-exec '
+                text=re.sub(r'^Exec=(?!'+re.escape(prefix[5:])+r')',lambda m:prefix,text,flags=re.M)
+                text=re.sub(r'^DBusActivatable=true$', 'DBusActivatable=false', text, flags=re.M|re.I)
+            text=text.replace('[Desktop Entry]\n','[Desktop Entry]\nX-Pkg-Managed=arch-apps\n',1)
             if 'X-Pkg-Managed=arch-apps' not in text: raise RuntimeError('Invalid desktop entry')
             p.write_text(text); managed.add(name); print('[EXPORT APP]',name)
         except (sp.CalledProcessError,RuntimeError) as e: print('[WARN] desktop export:',e,file=sys.stderr)
@@ -103,6 +294,17 @@ case "$f" in /usr/bin/*) [[ -f "$f" && -x "$f" ]] && printf 'B\\t%s\\n' "$f";;
     if shutil.which('kbuildsycoca6'): sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
 def status():
+    if ISOLATED:
+        guard()
+        print('OwO '+VERSION+' | isolated software storage')
+        print('Offload directory:',settings()['offload_path'])
+        print('Software root:',STORAGE_ROOT)
+        print('Podman graph root:',STORE)
+        print('Automatic manager updates:',settings()['auto_update'])
+        call('df','-h',STORAGE_ROOT)
+        call('podman','ps','-a')
+        print('Native host helper:', 'available' if Path(HOST).is_file() else 'not installed (optional)')
+        return
     bad=[]
     def report(label, ok, detail):
         print(f"[{'OK' if ok else 'CHECK'}] {label}: {detail}",flush=True)
@@ -244,6 +446,7 @@ def build_recipe(data,source,aur=False):
         print('[KEEP] Built packages and logs in arch-apps:'+d)
 def portable_guard():
     guard()
+    if ISOLATED: return
     if call('findmnt','-n','-o','UUID','-T','/mnt/Linux',capture=True).strip()!=UUID:
         raise RuntimeError('HDD application volume unavailable')
 def portable_paths(name):
@@ -353,7 +556,7 @@ def configure(args):
         key,value=args
         if key=='auto-update' and value in ('on','off'):
             data['auto_update']=value=='on'
-        elif key=='storage-uuid' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
+        elif key=='storage-uuid' and data.get('storage_mode')!='isolated' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
             data['storage_uuid']=value
         else: raise RuntimeError('Invalid configuration option')
         atomic_bytes(CONFIG,(json.dumps(data,indent=2)+'\n').encode())
@@ -423,12 +626,19 @@ def main():
     global UUID
     UUID=settings()['storage_uuid']
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as deck on the host, not with sudo or inside Distrobox.')
-    action,*args=sys.argv[1:] or ['help']
+    action,*args=sys.argv[1:] or (['setup'] if not UUID and sys.stdin.isatty() else ['help'])
     action={'uninstall':'remove','-S':'install','-R':'remove','-Ss':'search','-Syu':'update','-h':'help','--help':'help'}.get(action,action)
     if action=='version':
         print('OwO Manager '+VERSION); return
     if action=='config':
         configure(args); return
+    if action=='setup':
+        if args: raise RuntimeError('Usage: owo setup')
+        STATE.mkdir(parents=True,exist_ok=True)
+        with (STATE/'lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            setup_if_needed()
+        return
     if action=='self-update':
         if args: raise RuntimeError('Usage: owo self-update')
         update_manager(manual=True); return
@@ -436,29 +646,35 @@ def main():
         if update_manager(): os.execv(sys.executable,[sys.executable,str(EXE),*sys.argv[1:]])
     if action=='status':
         if args: raise RuntimeError('Usage: owo status')
-        status(); return
+        if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
+        activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo version | config [auto-update on/off | storage-uuid UUID] | self-update'); return
+        print('owo install [-C:] PACKAGE... | remove/uninstall [-C:] PACKAGE... | search [-C:] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status\nowo run COMMAND... | shell | update | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | storage-uuid UUID] | self-update'); return
     if action=='launch':
-        launch_portable(args); return
+        setup_for_launch(); launch_portable(args); return
+    if action=='desktop-exec':
+        if not args: raise RuntimeError('Missing desktop command')
+        setup_for_launch(); os.execvp(args[0],args)
     if action=='run':
         if not args: raise RuntimeError('Specify a command')
-        guard(); os.execvp('distrobox',['distrobox','enter',BOX,'--',*args])
+        setup_for_launch(); os.execvp('distrobox',['distrobox','enter',BOX,'--',*args])
     if action=='shell':
-        guard(); os.execvp('distrobox',['distrobox','enter',BOX])
+        setup_for_launch(); os.execvp('distrobox',['distrobox','enter',BOX])
     host='-C:' in args; args=[x for x in args if x!='-C:']
     if host:
         if action=='search': call('pacman','-Ss','--',*args); return
         if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')
+        if not Path(HOST).is_file(): raise RuntimeError('Optional native SteamOS host helper is not installed; no root changes made')
         call('sudo',HOST,action,*packages(args)); return
     if action in ('host-list','host-track','host-forget','restore'):
         mode={'host-list':'list','host-track':'track','host-forget':'forget','restore':'restore'}[action]
+        if not Path(HOST).is_file(): raise RuntimeError('Optional native SteamOS host helper is not installed')
         call('sudo',HOST,mode,*(packages(args) if mode in ('track','forget') else [])); return
     if action not in ('install','remove','search','update','sync-exports','export','orphans','autoremove','build','import','unimport'): raise RuntimeError('Unknown action; run owo help')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        start()
+        setup_if_needed(); start()
         data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[], 'apps':[]}
         if action=='search': box('pacman','-Ss','--',*args); return
         if action in ('orphans','autoremove'):
@@ -510,4 +726,5 @@ def main():
         sync(data)
 if __name__=='__main__':
     try: main()
+    except KeyboardInterrupt: print('\nOwO interrupted. Existing storage was not erased.',file=sys.stderr); sys.exit(130)
     except (RuntimeError,OSError,sp.CalledProcessError,EOFError) as e: print('owo:',e,file=sys.stderr); sys.exit(1)
