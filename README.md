@@ -72,8 +72,14 @@ Users upgrading from 2.3 or 2.4 need to install the new manager once from a revi
 
 ### Maintainer release workflow
 
-1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py` and `bash -n install.sh`.
+1. Run `python3 -m unittest -v test_updater.py test_setup.py test_doctor.py test_ntsync.py` and `bash -n install.sh`.
 2. Test the clean-machine storage initialization and existing-install migration on actual SteamOS. Verify package installation, exports, reboot, and A/B behavior before distributing.
 3. Commit reviewed source, create a stable GitHub Release with the matching version tag, and attach the actual `owo` executable as the `owo` asset (not a ZIP). The main branch alone is never used for automatic updates. Nightly updates are explicitly requested.
 
 Rollback: disable automatic updates and restore the previous executable atomically with no operation running. Do not remove storage directories or mounted images during rollback. For an interrupted first-run before configuration was saved, inspect the newly created `OwO` directory and any mount units rather than rerunning over unknown data.
+
+## Host NTSync compatibility (2.6)
+
+OwO checks the host and unprivileged container user can open `/dev/ntsync` before installing Wine, Wine Staging, yabridge, yabridgectl, winetricks or ntsync-autoload, and before upgrading containers that already have these packages or `owo-host-ntsync`. If `pacman -T NTSYNC-MODULE` is unsatisfied, OwO creates a metadata-only local package `owo-host-ntsync` inside the selected container. This avoids pulling an Arch kernel that the container cannot boot. Existing providers are respected. No signature policy, host module, permissions, device passthrough or kernel is changed. `owo doctor` reports device access and dependency status; repair does not fabricate a provider.
+
+If access is missing, fix host support or container device exposure before retrying. The check is targeted, not a general dependency resolver: unrelated packages that transitively introduce Wine and arbitrary AUR recipes may still need an explicit `owo install wine` first. Native `-C:` operations are unchanged.

@@ -30,7 +30,7 @@ class NightlyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'blob mismatch'): m.nightly_update()
         self.assertEqual(m.EXE.read_bytes(),self.old); self.assertFalse(m.EXE.with_name('owo.previous').exists())
     def test_downgrade_rejected(self):
-        self.new=self.old.replace(b"VERSION = '2.5.0'",b"VERSION = '2.4.0'",1)
+        self.new=self.old.replace(f"VERSION = '{m.VERSION}'".encode(),b"VERSION = '2.4.0'",1)
         with patch.object(m,'fetch',side_effect=self.fake):
             with self.assertRaisesRegex(RuntimeError,'downgrade'): m.nightly_update()
         self.assertEqual(m.EXE.read_bytes(),self.old)

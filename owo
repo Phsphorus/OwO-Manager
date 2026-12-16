@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
+import io, stat, tarfile
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '2.5.0'
+VERSION = '2.6.0'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -402,6 +403,56 @@ def package_names(paths):
     names=[row[0] for row in rows]
     if not names or not all(valid(n) for n in names): raise RuntimeError('Invalid archive package names')
     return names
+# The container uses the running host kernel, not an Arch kernel package.
+NTSYNC_PROVIDER='owo-host-ntsync'
+NTSYNC_TARGETS={'wine','wine-staging','yabridge','yabridgectl','winetricks','ntsync-autoload',NTSYNC_PROVIDER}
+
+def ntsync_access():
+    try:
+        fd=os.open('/dev/ntsync',os.O_RDWR|os.O_CLOEXEC|os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISCHR(os.fstat(fd).st_mode): return False,'Host /dev/ntsync is not a character device'
+        finally: os.close(fd)
+    except OSError as e: return False,'Host /dev/ntsync unavailable: '+str(e)
+    result=sp.run(['podman','exec','--user',f'{os.getuid()}:{os.getgid()}',BOX,'/bin/sh','-ec','test -c /dev/ntsync; : <> /dev/ntsync'],capture_output=True,text=True)
+    if result.returncode: return False,'Container user cannot open /dev/ntsync; check device passthrough and permissions'
+    return True,'Host and container user can open /dev/ntsync read/write'
+
+def ntsync_provided():
+    result=sp.run(['podman','exec',BOX,'pacman','-T','NTSYNC-MODULE'],capture_output=True,text=True)
+    if result.returncode==0 and not result.stdout.strip(): return True
+    if result.returncode==127 and result.stdout.strip()=='NTSYNC-MODULE' and not result.stderr.strip(): return False
+    raise RuntimeError('Unable to verify NTSYNC-MODULE dependency: '+result.stderr.strip())
+
+def ntsync_archive(path):
+    # A metadata-only ALPM package: no kernel, executable, hooks or host files.
+    meta=(f'pkgname = {NTSYNC_PROVIDER}\npkgbase = {NTSYNC_PROVIDER}\n'
+          'pkgver = 1.0-1\npkgdesc = NTSync provided by the running host kernel\n'
+          'url = https://github.com/Phsphorus/OwO-Manager\nbuilddate = 0\n'
+          'packager = OwO Manager\nsize = 0\narch = any\nlicense = Apache-2.0\n'
+          'provides = NTSYNC-MODULE\nxdata = pkgtype=pkg\n').encode()
+    with tarfile.open(path,'w:gz',format=tarfile.USTAR_FORMAT) as archive:
+        info=tarfile.TarInfo('.PKGINFO'); info.size=len(meta); info.mode=0o644
+        archive.addfile(info,io.BytesIO(meta))
+
+def ensure_ntsync(targets=()):
+    if not (set(targets)|local_packages()) & NTSYNC_TARGETS: return
+    ok,detail=ntsync_access()
+    if not ok: raise RuntimeError('NTSync: '+detail+'. No kernel or compatibility provider installed; fix host/device access and retry.')
+    if ntsync_provided(): return
+    print('[NTSYNC] Verified host device access; registering container-only provider.',flush=True)
+    d=stage()
+    try:
+        with tempfile.TemporaryDirectory(prefix='owo-ntsync-') as tmp:
+            archive=Path(tmp)/(NTSYNC_PROVIDER+'-1.0-1-any.pkg.tar.gz')
+            ntsync_archive(archive)
+            dest=d+'/'+archive.name
+            cp_into(archive,dest)
+            if package_names([dest])!=[NTSYNC_PROVIDER]: raise RuntimeError('Unexpected NTSync package metadata')
+            box('sudo','pacman','-U','--asdeps','--noconfirm','--',dest)
+        if not ntsync_provided(): raise RuntimeError('NTSync provider installation did not satisfy dependency')
+    finally: cleanup_stage(d)
+
 def install_archives(data,files):
     d=stage()
     try:
@@ -414,12 +465,14 @@ def install_archives(data,files):
         names=package_names(paths)
         if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
         print('[LOCAL] '+', '.join(names),flush=True)
+        ensure_ntsync(names)
         box('sudo','pacman','-Syu')
         box('sudo','pacman','-U','--',*paths)
         track(data,names)
     finally: cleanup_stage(d)
 def build_recipe(data,source,aur=False):
     # Work inside the container, never in a host-owned build environment.
+    ensure_ntsync([source] if aur else [])
     box('sudo','pacman','-Syu','--needed','base-devel','git')
     d=stage(); work=d+'/recipe'; out=d+'/out'
     try:
@@ -758,6 +811,14 @@ def doctor(args):
             report('Tracked packages',not missing,', '.join(missing) if missing else 'All present')
         except (RuntimeError,OSError,sp.CalledProcessError) as e:
             report('Package database',False,str(e)); return finish()
+        if present & NTSYNC_TARGETS:
+            try:
+                ok,detail=ntsync_access()
+                report('NTSync device',ok,detail)
+                provided=ntsync_provided()
+                report('NTSync provider',provided,'NTSYNC-MODULE '+('satisfied' if provided else 'missing; run owo install wine or owo update'))
+            except (RuntimeError,OSError,sp.CalledProcessError) as e:
+                report('NTSync',False,str(e))
         if repair:
             # Only reconstruct exports for existing packages. Never reinstall missing packages.
             if MAN.exists():
@@ -884,6 +945,7 @@ def main():
             if install_external(data,args): sync(data); return
             targets=packages(args)
             if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
+            ensure_ntsync(targets)
             box('sudo','pacman','-Syu','--needed','--',*targets)
             present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); save(data)
             if set(targets)-present: print('[WARN] only exact installed package names are exported; use owo export NAME',file=sys.stderr)
@@ -895,7 +957,9 @@ def main():
                 remove_portable(data,targets[0]); return
             box('sudo','pacman','-R','--',*targets)
             data['packages']=sorted(set(data['packages'])-set(targets)); save(data)
-        elif action=='update': box('sudo','pacman','-Syu')
+        elif action=='update':
+            ensure_ntsync()
+            box('sudo','pacman','-Syu')
         elif action=='export':
             targets=packages(args); present=local_packages()
             if set(targets)-present: raise RuntimeError('Not installed: '+', '.join(sorted(set(targets)-present)))
