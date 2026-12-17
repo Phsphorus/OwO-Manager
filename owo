@@ -650,12 +650,28 @@ def ensure_ntsync(targets=()):
 # package extraction, even if repository metadata changed after planning.
 NO_REMOVE_HOOK='[Trigger]\nOperation = Remove\nType = Package\nTarget = *\n\n[Action]\nDescription = OwO safety: refusing package removal during installation or upgrade\nWhen = PreTransaction\nExec = /usr/bin/false\nAbortOnFail\n'
 
-def guarded_pacman(*args):
-    if not args or args[0] not in ('-Su','-U'): raise RuntimeError('Unsupported protected pacman operation')
+def existing_hook_dirs():
     dirs=capture('pacman-conf','HookDir').splitlines()
     if not dirs: dirs=['/etc/pacman.d/hooks']
     if any(not d.startswith('/') or any(c in d for c in ('\n','\r','\0')) for d in dirs):
         raise RuntimeError('Unexpected pacman hook configuration')
+    # pacman-conf reports the default even when absent. Pacman accepts
+    # that implicit default, but rejects a nonexistent explicit --hookdir.
+    # Do not create persistent directories or silently drop custom hooks.
+    result=[]
+    for directory in dirs:
+        path=directory.rstrip('/') or '/'
+        state=rootbox('/bin/sh','-ec',
+            'if [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; then printf present; elif [ ! -e "$1" ] && [ ! -L "$1" ]; then printf absent; else printf invalid; fi',
+            'sh',path,capture=True).strip()
+        if state=='present': result.append(directory)
+        elif state=='absent' and path=='/etc/pacman.d/hooks': continue
+        else: raise RuntimeError('Configured pacman hook directory is unavailable: '+directory)
+    return result
+
+def guarded_pacman(*args):
+    if not args or args[0] not in ('-Su','-U'): raise RuntimeError('Unsupported protected pacman operation')
+    dirs=existing_hook_dirs()
     d=rootbox('mktemp','-d','/var/tmp/owo-hook.XXXXXXXX',capture=True).strip()
     if not re.fullmatch(r'/var/tmp/owo-hook\.[A-Za-z0-9]+',d):
         raise RuntimeError('Invalid private hook directory')

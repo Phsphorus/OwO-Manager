@@ -8,7 +8,7 @@ m=importlib.util.module_from_spec(spec); loader.exec_module(m)
 class HardeningTests(unittest.TestCase):
     def test_no_removal_hook_retains_configured_dirs(self):
         d='/var/tmp/owo-hook.abcdefgh'
-        with patch.object(m,'capture',return_value='/etc/pacman.d/hooks/\n/custom/hooks/\n'),patch.object(m,'rootbox',side_effect=[d,None,None]) as root,patch.object(m,'box') as box:
+        with patch.object(m,'capture',return_value='/etc/pacman.d/hooks/\n/custom/hooks/\n'),patch.object(m,'rootbox',side_effect=['present','present',d,None,None]) as root,patch.object(m,'box') as box:
             m.guarded_pacman('-Su','--needed','--','htop')
         box.assert_called_once_with('sudo','pacman','--hookdir','/etc/pacman.d/hooks/','--hookdir','/custom/hooks/','--hookdir',d,'-Su','--needed','--','htop')
         self.assertIn('Operation = Remove',m.NO_REMOVE_HOOK)
@@ -17,9 +17,22 @@ class HardeningTests(unittest.TestCase):
         root.assert_called_with('rm','-rf','--',d)
     def test_hook_failure_aborts_and_cleans(self):
         d='/var/tmp/owo-hook.abcdefgh'
-        with patch.object(m,'capture',return_value=''),patch.object(m,'rootbox',side_effect=[d,None,None]) as root,patch.object(m,'box',side_effect=RuntimeError('transaction aborted')):
+        with patch.object(m,'capture',return_value=''),patch.object(m,'rootbox',side_effect=['absent',d,None,None]) as root,patch.object(m,'box',side_effect=RuntimeError('transaction aborted')):
             with self.assertRaisesRegex(RuntimeError,'aborted'): m.guarded_pacman('-Su')
         root.assert_called_with('rm','-rf','--',d)
+    def test_missing_default_hook_dir_is_not_passed_explicitly(self):
+        d='/var/tmp/owo-hook.abcdefgh'
+        with patch.object(m,'capture',return_value='/etc/pacman.d/hooks/\n/custom/hooks/\n'),patch.object(m,'rootbox',side_effect=['absent','present',d,None,None]),patch.object(m,'box') as box:
+            m.guarded_pacman('-Su','--needed','--','figlet')
+        box.assert_called_once_with('sudo','pacman','--hookdir','/custom/hooks/','--hookdir',d,'-Su','--needed','--','figlet')
+    def test_missing_custom_hook_dir_fails_closed(self):
+        with patch.object(m,'capture',return_value='/custom/hooks/\n'),patch.object(m,'rootbox',return_value='absent'),patch.object(m,'box') as box:
+            with self.assertRaisesRegex(RuntimeError,'Configured pacman hook directory is unavailable'): m.guarded_pacman('-Su')
+        box.assert_not_called()
+    def test_invalid_default_hook_dir_fails_closed(self):
+        with patch.object(m,'capture',return_value='/etc/pacman.d/hooks/\n'),patch.object(m,'rootbox',return_value='invalid'),patch.object(m,'box') as box:
+            with self.assertRaisesRegex(RuntimeError,'Configured pacman hook directory is unavailable'): m.guarded_pacman('-Su')
+        box.assert_not_called()
     def test_guard_refuses_remove_command(self):
         with patch.object(m,'box') as box:
             with self.assertRaises(RuntimeError): m.guarded_pacman('-R','htop')
