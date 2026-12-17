@@ -1155,9 +1155,10 @@ def growth_plan(required,available,identity):
 # loop filesystem. Backing-file writes use a descriptor opened as the
 # invoking user; no privileged arbitrary file creation/truncation.
 ROOT_GROW=r'''
-import errno,json,os,re,stat,subprocess as sp,sys
+import errno,json,os,pwd,re,stat,subprocess as sp,sys
 from pathlib import Path
 r=json.loads(sys.argv[1]); uid=int(os.environ['SUDO_UID']); gid=int(os.environ['SUDO_GID'])
+if uid<=0: raise SystemExit('Image growth must be requested by the unprivileged owner')
 GIB=1024**3
 def fail(message): raise SystemExit(message)
 def cmd(*args): return sp.check_output(args,text=True,env={'PATH':'/usr/bin:/usr/sbin','LC_ALL':'C'}).strip()
@@ -1192,20 +1193,22 @@ remaining=max(target-st.st_size,target-old-max(0,st.st_blocks*512-r['old_allocat
 fs=os.statvfs(image.parent)
 if remaining and fs.f_bavail*fs.f_frsize<remaining+2*GIB: fail('Insufficient physical NTFS free space; no further allocation performed')
 # Open the verified file with the caller's permissions.
-os.setegid(gid); os.seteuid(uid)
+groups=os.getgroups(); original_gid=os.getegid()
+os.initgroups(pwd.getpwuid(uid).pw_name,gid); os.setegid(gid); os.seteuid(uid)
 try: fd=os.open(image,os.O_RDWR|os.O_NOFOLLOW)
-finally: os.seteuid(0); os.setegid(0)
+finally:
+    os.seteuid(0); os.setegid(original_gid); os.setgroups(groups)
 try:
     cur=os.fstat(fd)
     if (cur.st_dev,cur.st_ino,cur.st_size)!=(st.st_dev,st.st_ino,st.st_size): fail('Backing file changed before allocation')
     # Allocate without rewriting existing bytes. On NTFS implementations
     # lacking fallocate, append only new bytes; never zero the live filesystem.
     if remaining:
-        # An already enlarged live filesystem must never be zero-filled or
-        # reallocated by a retry. Only resume allocation before loop growth.
-        if int(cmd('/usr/bin/blockdev','--getsize64',device))>old:
-            fail('Loop capacity already increased but allocation is incomplete; inspect manually')
-        try: os.posix_fallocate(fd,old,target-old)
+        # Append from the current EOF only. A reboot may already have
+        # refreshed loop capacity; never write over any existing extent.
+        if int(cmd('/usr/bin/blockdev','--getsize64',device))>cur.st_size or cur.st_size>=target:
+            fail('Incomplete physical allocation cannot be resumed by appending; inspect manually')
+        try: os.posix_fallocate(fd,cur.st_size,target-cur.st_size)
         except OSError as e:
             if e.errno not in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL): raise
             pos=os.fstat(fd).st_size; block=b'\0'*(4*1024**2)
