@@ -1,0 +1,20 @@
+name: OwO regression checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile owo
+          bash -n install.sh
+      - name: Unit tests
+        run: python3 -m unittest discover -v
