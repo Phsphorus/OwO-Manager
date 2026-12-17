@@ -73,3 +73,7 @@ Mandatory host-side transaction journals, pre-mutation barriers, explicit verifi
 ### Automatic NTFS growth
 
 Default repository placement and NTFS-only grow-on-demand are implemented. Increment selection, physical reserve, mount and backing inode verification, preallocated extension, online loop/ext4 expansion and retryable journal are separate from package transactions. Native partitions are never resized. Real loop/NTFS integration is a release gate.
+
+### Release candidate hardening
+
+AUR approval before mutation, source provenance, explicit equal-version stable migration, verified manager executable rollback, and a temporary pretransaction removal guard are implemented; runtime integration testing remains mandatory. The guard does not guarantee an exact version commit. Snapshot route switching, independent clean installation and destructive recovery tests remain release gates.

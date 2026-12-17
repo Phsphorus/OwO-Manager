@@ -546,6 +546,32 @@ PACKAGE_FILE=re.compile(r'.+\.pkg\.tar(?:\.(?:zst|xz|gz|bz2|lz4|lrz|lzo|Z))?\Z')
 PMARK='# pkg-managed portable\n'
 def rootbox(*args, capture=False):
     return call('podman','exec','--user','0',BOX,*args,capture=capture)
+def record_package_origins(data,names,kind,source=None,commit=None):
+    if kind not in ('repository','aur','archive','recipe'): raise RuntimeError('Invalid package origin')
+    versions=package_versions()
+    origins=data.setdefault('origins',{})
+    if not isinstance(origins,dict): raise RuntimeError('Invalid package provenance registry')
+    for name in names:
+        if kind=='repository' and name in origins and origins[name].get('version')==versions.get(name): continue
+        if name not in versions: raise RuntimeError('Cannot record provenance for missing package')
+        origins[name]={'kind':kind,'version':versions[name],'source':source,'commit':commit}
+    # The recorded version is the last explicit install; later upgrades
+    # must not silently claim a different source for an existing package.
+
+def package_origins_command(args):
+    if args: raise RuntimeError('Usage: owo provenance')
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        envs=environment_registry(environment_scope())
+        primary=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[]}
+        rows={}
+        for name,entry in [('default',primary),*sorted(envs['environments'].items())]:
+            origins=entry.get('origins',{})
+            if not isinstance(origins,dict): raise RuntimeError('Invalid package provenance registry')
+            rows[name]={p:origins.get(p,{'kind':'unknown'}) for p in sorted(entry['packages'])}
+        print(json.dumps(rows,indent=2))
+
 def track(data,names):
     present=local_packages()
     if not names or not all(valid(n) for n in names) or not set(names)<=present:
@@ -618,6 +644,31 @@ def ensure_ntsync(targets=()):
         if not ntsync_provided(): raise RuntimeError('NTSync provider installation did not satisfy dependency')
     finally: cleanup_stage(d)
 
+# Keep pacman's normal signature checks, dependency solver and hooks.
+# A private extra hook directory applies only to this invocation. A
+# transaction that would remove an existing package must abort before
+# package extraction, even if repository metadata changed after planning.
+NO_REMOVE_HOOK='[Trigger]\nOperation = Remove\nType = Package\nTarget = *\n\n[Action]\nDescription = OwO safety: refusing package removal during installation or upgrade\nWhen = PreTransaction\nExec = /usr/bin/false\nAbortOnFail\n'
+
+def guarded_pacman(*args):
+    if not args or args[0] not in ('-Su','-U'): raise RuntimeError('Unsupported protected pacman operation')
+    dirs=capture('pacman-conf','HookDir').splitlines()
+    if not dirs: dirs=['/etc/pacman.d/hooks']
+    if any(not d.startswith('/') or any(c in d for c in ('\n','\r','\0')) for d in dirs):
+        raise RuntimeError('Unexpected pacman hook configuration')
+    d=rootbox('mktemp','-d','/var/tmp/owo-hook.XXXXXXXX',capture=True).strip()
+    if not re.fullmatch(r'/var/tmp/owo-hook\.[A-Za-z0-9]+',d):
+        raise RuntimeError('Invalid private hook directory')
+    try:
+        # Root owns the temporary directory; no host config is modified.
+        rootbox('/bin/sh','-ec','umask 022; printf "%s" "$1" > "$2"','sh',NO_REMOVE_HOOK,d+'/00-owo-no-removal-'+os.urandom(8).hex()+'.hook')
+        options=[x for directory in [*dirs,d] for x in ('--hookdir',directory)]
+        box('sudo','pacman',*options,*args)
+    finally:
+        try: rootbox('rm','-rf','--',d)
+        except (OSError,sp.CalledProcessError,RuntimeError):
+            print('[WARN] Private transaction hook directory retained: '+d,file=sys.stderr)
+
 def install_archives(data,files):
     d=stage()
     try:
@@ -633,39 +684,45 @@ def install_archives(data,files):
         ensure_ntsync(names)
         direct_package_preflight(update=True)
         storage_preflight(sum(f.stat().st_size for f in files)*4)
-        box('sudo','pacman','-Su')
+        guarded_pacman('-Su')
         invalidate_export_packages(data,names); save(data)
-        box('sudo','pacman','-U','--',*paths)
+        guarded_pacman('-U','--',*paths)
         track(data,names)
+        record_package_origins(data,names,'archive',None,None); save(data)
     finally: cleanup_stage(d)
-def build_recipe(data,source,aur=False):
-    # Work inside the container, never in a host-owned build environment.
-    ensure_ntsync([source] if aur else [])
-    direct_package_preflight(['base-devel','git'])
-    box('sudo','pacman','-Su','--needed','base-devel','git')
+def build_recipe(data,source,aur=False,approved=None):
+    # Work inside the container, never execute recipes on the host.
     d=stage(); work=d+'/recipe'; out=d+'/out'
     try:
         box('mkdir','-p',out)
         if aur:
-            box('git','clone','--','https://aur.archlinux.org/'+source+'.git',work)
+            raise RuntimeError('AUR recipes require prior explicit approval')
         else:
             rootbox('mkdir','-p',work)
             cp_into(str(source.parent)+'/.',work)
             rootbox('chown','-hR',f'{os.getuid()}:{os.getgid()}',work)
-        print('[REVIEW] Recipe files (inspect other scripts before approving):',flush=True)
-        box('ls','-la',work)
-        box('cat',work+'/PKGBUILD')
-        print('Build recipes execute code as your user and may access your shared home.',flush=True)
-        if input('Trust this recipe and build/install its packages? [y/N] ').strip().lower()!='y':
-            raise RuntimeError('Build declined')
+        if approved is None:
+            print('[REVIEW] Recipe files (inspect other scripts before approving):',flush=True)
+            box('ls','-la',work)
+            box('cat',work+'/PKGBUILD')
+            print('Build recipes execute code as your user and may access your shared home.',flush=True)
+            if input('Trust this recipe and build/install its packages? [y/N] ').strip().lower()!='y':
+                raise RuntimeError('Build declined')
+        else:
+            digest=capture('sha256sum',work+'/PKGBUILD').split()[0]
+            if digest!=approved[2]: raise RuntimeError('Approved AUR recipe changed before build')
+        ensure_ntsync([approved[0]] if approved else [])
+        direct_package_preflight(['base-devel','git'])
+        guarded_pacman('-Su','--needed','base-devel','git')
         box('/bin/bash','-ec','test "$(id -u)" != 0; cd "$1"; export PKGDEST="$2"; makepkg --syncdeps --cleanbuild --log','bash',work,out)
         paths=capture('find',out,'-maxdepth','1','-type','f','-printf','%p\n').splitlines()
         paths=sorted(x for x in paths if PACKAGE_FILE.fullmatch(Path(x).name))
         names=package_names(paths)
         if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
         invalidate_export_packages(data,names); save(data)
-        box('sudo','pacman','-U','--',*paths)
+        guarded_pacman('-U','--',*paths)
         track(data,names)
+        record_package_origins(data,names,'aur' if approved else 'recipe',approved[0] if approved else source.name,approved[1] if approved else None); save(data)
     except BaseException:
         print('[KEEP] Build files/logs in arch-apps:'+d,file=sys.stderr); raise
     else:
@@ -819,14 +876,39 @@ def validate_aur_request(args):
         if hits[0].get('PackageBase')!=name:
             raise RuntimeError('Split AUR package; review package base manually: '+aur_safe_text(hits[0].get('PackageBase'),128))
 
+@contextmanager
+def approved_aur_recipes(args):
+    validate_aur_request(args)
+    if not sys.stdin.isatty(): raise RuntimeError('AUR recipe review requires an interactive terminal')
+    if not shutil.which('git'): raise RuntimeError('Host git is required to review AUR recipes before dependency changes')
+    with tempfile.TemporaryDirectory(prefix='owo-aur-review-',dir=STATE) as tmp:
+        recipes=[]
+        for i,arg in enumerate(args):
+            name=arg[4:]; path=Path(tmp)/str(i)
+            call('git','-c','core.hooksPath=/dev/null','clone','--no-recurse-submodules','--','https://aur.archlinux.org/'+name+'.git',path)
+            commit=call('git','-C',path,'rev-parse','HEAD',capture=True).strip()
+            recipe=path/'PKGBUILD'
+            if not re.fullmatch(r'[a-f0-9]{40}',commit) or recipe.is_symlink() or not recipe.is_file() or recipe.stat().st_size>1024**2:
+                raise RuntimeError('AUR checkout does not contain a safe regular PKGBUILD')
+            raw=recipe.read_bytes()
+            print('[REVIEW] AUR '+name+' at '+commit,flush=True)
+            # Display control characters harmlessly; the original bytes are
+            # copied unchanged, not evaluated by this review.
+            print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in raw.decode('utf-8',errors='replace')),flush=True)
+            print('[REVIEW] Checkout: '+str(path)+' (inspect other scripts in a second terminal)',flush=True)
+            print('Recipes execute as your user and can access your shared home.',flush=True)
+            if input('Trust this recipe and build/install its packages? [y/N] ').strip().lower()!='y':
+                raise RuntimeError('Build declined; no package mutation started')
+            recipes.append((name,recipe,commit,hashlib.sha256(raw).hexdigest()))
+        yield recipes
+
 def external_install_requested(args):
     return any(x.startswith('aur:') or Path(x).expanduser().is_file() or '/' in x or x.startswith('.') or PACKAGE_FILE.fullmatch(x) or x.lower().endswith('.appimage') for x in args)
 
 def install_external(data,args):
     if not args: raise RuntimeError('Specify a package or file')
     if all(x.startswith('aur:') for x in args):
-        for x in args: build_recipe(data,packages([x[4:]])[0],aur=True)
-        return True
+        raise RuntimeError('AUR targets require the explicit preapproved install path')
     if any(x.startswith('aur:') for x in args): raise RuntimeError('Install AUR targets separately from repository targets')
     candidates=[Path(x).expanduser() for x in args]
     isfile=[x.is_file() for x in candidates]
@@ -999,8 +1081,9 @@ def install_in_environment(data,name,targets,refresh=True):
         if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during startup')
         ensure_ntsync(targets)
         if refresh: direct_package_preflight(targets)
-        box('sudo','pacman','-Su','--needed','--',*targets)
+        guarded_pacman('-Su','--needed','--',*targets)
         present=local_packages()
+        record_package_origins(entry,set(targets)&present,'repository')
     if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during installation')
     entry['packages']=sorted(set(entry['packages']) | (set(targets)&present))
     save_environments(data)
@@ -1596,12 +1679,13 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
                 else:
                     ensure_ntsync()
                     direct_package_preflight(update=True)
-                    box('sudo','pacman','-Su')
+                    guarded_pacman('-Su')
                 present=local_packages()
             if environment_id(container)!=ident: raise RuntimeError('Environment changed during package transaction')
             if action=='remove':
                 if set(targets)&present: raise RuntimeError('Requested package removal incomplete')
                 entry['packages']=sorted(tracked-set(targets))
+                for target in targets: entry.get('origins',{}).pop(target,None)
                 save_environments(data)
         with environment_box(container):
             if environment_id(container)!=ident: raise RuntimeError('Environment changed before transaction verification')
@@ -2054,7 +2138,7 @@ def bootstrap_planner(envs,name):
     record=start_record(scope,name,ident,'planner-bootstrap',['python'],before,snapshot_tracked(envs,name),None)
     try:
         direct_package_preflight(['python'])
-        box('sudo','pacman','-Su','--needed','--','python')
+        guarded_pacman('-Su','--needed','--','python')
         package_health(); after=package_versions(); record['after']=after
         if 'python' not in after or not set(before)<=after.keys() or environment_id(BOX)!=ident:
             raise RuntimeError('Planner bootstrap inventory verification failed')
@@ -2105,9 +2189,9 @@ def experimental_install(primary,targets):
             raise RuntimeError('NTSync provider requires repair; use normal installation path')
         with primary_transaction(primary,'install',targets,plan=plans[name]):
             ensure_ntsync(targets)
-            box('sudo','pacman','-Su','--needed','--',*targets)
+            guarded_pacman('-Su','--needed','--',*targets)
             present=local_packages()
-            primary['packages']=sorted(set(primary['packages'])|(set(targets)&present)); save(primary)
+            primary['packages']=sorted(set(primary['packages'])|(set(targets)&present)); record_package_origins(primary,set(targets)&present,'repository'); save(primary)
     else:
         container=ready_environment(envs,name)
         with environment_box(container):
@@ -3013,6 +3097,49 @@ def validate_asset(content,version,digest):
     if versions!=[version] or not content.startswith(b'#!/usr/bin/python3\n'): raise RuntimeError('Release version or executable header mismatch')
     compile(tree,'owo','exec')
 
+def manager_identity(content):
+    if not isinstance(content,bytes) or not 0<len(content)<=MAX_ASSET: raise RuntimeError('Invalid manager executable size')
+    tree=ast.parse(content,filename='owo')
+    def literal(name):
+        vals=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id==name for t in n.targets) and isinstance(n.value,ast.Constant)]
+        if len(vals)!=1: raise RuntimeError('Invalid manager '+name)
+        return vals[0]
+    version=literal('VERSION')
+    if literal('REPO')!=REPO: raise RuntimeError('Manager repository identity mismatch')
+    semver(version)
+    digest=hashlib.sha256(content).hexdigest()
+    validate_asset(content,version,'sha256:'+digest)
+    return {'version':version,'sha256':digest}
+
+def install_manager_content(content):
+    previous=EXE.read_bytes()
+    identity=manager_identity(previous)
+    atomic_bytes(EXE.with_name('owo.previous'),previous,0o755)
+    atomic_bytes(STATE/'manager-previous.json',(json.dumps(identity,sort_keys=True)+'\n').encode())
+    atomic_bytes(EXE,content,0o755)
+
+def manager_rollback(args):
+    if args: raise RuntimeError('Usage: owo self-update rollback')
+    if Path(__file__).resolve()!=EXE or EXE.is_symlink() or not EXE.is_file():
+        raise RuntimeError('Rollback requires the installed OwO executable')
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: raise RuntimeError('Another OwO operation is running')
+        backup=EXE.with_name('owo.previous'); meta=STATE/'manager-previous.json'
+        if any(p.is_symlink() or not p.is_file() for p in (backup,meta)) or backup.stat().st_size>MAX_ASSET or meta.stat().st_size>4096:
+            raise RuntimeError('No verified manager backup; do not overwrite the current executable')
+        content=backup.read_bytes(); identity=manager_identity(content)
+        if json.loads(meta.read_text())!=identity: raise RuntimeError('Manager backup digest or version mismatch')
+        if semver(identity['version'])[0]!=semver(VERSION)[0] or semver(identity['version'])>semver(VERSION):
+            raise RuntimeError('Manager backup version is outside the compatible rollback range')
+        if content==EXE.read_bytes(): raise RuntimeError('Previous manager is identical to current executable')
+        if not sys.stdin.isatty() or input('Restore previous manager executable '+identity['version']+'? Software/storage changes are not reverted. [y/N] ').strip().lower()!='y':
+            raise RuntimeError('Manager rollback declined')
+        install_manager_content(content)
+        operation_event('self-update','manager-rollback',target_version=identity['version'])
+        print('[OWO] Restored previous manager executable; package state unchanged.')
+
 def update_manager(manual=False):
     if not manual and not settings()['auto_update']: return False
     if Path(__file__).resolve()!=EXE or EXE.is_symlink() or not EXE.is_file():
@@ -3032,7 +3159,7 @@ def update_manager(manual=False):
             release=json.loads(fetch('https://api.github.com/repos/'+REPO+'/releases/latest',MAX_ASSET))
             tag=release['tag_name']; version=tag.removeprefix('v')
             if tag!='v'+version or release.get('draft') or release.get('prerelease'): raise RuntimeError('Not a stable versioned release')
-            if semver(version)<=semver(VERSION):
+            if semver(version)<semver(VERSION) or (semver(version)==semver(VERSION) and not manual):
                 if manual: print('OwO is already current ('+VERSION+')')
                 return False
             assets=[a for a in release['assets'] if a.get('name')=='owo' and a.get('state')=='uploaded']
@@ -3042,8 +3169,10 @@ def update_manager(manual=False):
             content=fetch(url,MAX_ASSET)
             if len(content)!=a['size']: raise RuntimeError('Release asset size mismatch')
             validate_asset(content,version,a.get('digest'))
-            atomic_bytes(EXE.with_name('owo.previous'),EXE.read_bytes(),0o755)
-            atomic_bytes(EXE,content,0o755)
+            if EXE.read_bytes()==content:
+                if manual: print('OwO stable already current ('+VERSION+')')
+                return False
+            install_manager_content(content)
             operation_event('self-update','stable-installed',target_version=version)
             print(f'[OWO] Updated {VERSION} -> {version}',flush=True)
             return True
@@ -3083,8 +3212,7 @@ def nightly_update():
         validate_asset(content,version,'sha256:'+hashlib.sha256(content).hexdigest())
         if EXE.read_bytes()==content:
             print('OwO nightly already current: '+commit[:12]); return False
-        atomic_bytes(EXE.with_name('owo.previous'),EXE.read_bytes(),0o755)
-        atomic_bytes(EXE,content,0o755)
+        install_manager_content(content)
         operation_event('self-update','nightly-installed',commit=commit,target_version=version)
         print(f'[OWO] Nightly {VERSION} -> {version} ({commit[:12]})'); return True
 
@@ -3295,6 +3423,8 @@ def main():
         transaction_command(args); return
     if action=='storage':
         storage_command(args); return
+    if action=='provenance':
+        package_origins_command(args); return
     if action=='flatpak':
         STATE.mkdir(parents=True,exist_ok=True)
         with (STATE/'lock').open('a') as lock:
@@ -3309,12 +3439,14 @@ def main():
             with progress('Initialize configured storage'): setup_if_needed()
         return
     if action=='self-update':
+        if args==['rollback']:
+            manager_rollback([]); return
         if args==['nightly']:
             try:
                 with progress('Fetch and verify nightly update'): nightly_update()
             except (KeyError,ValueError,TypeError,SyntaxError) as e: raise RuntimeError('Invalid nightly update metadata or executable') from e
             return
-        if args not in ([],['stable']): raise RuntimeError('Usage: owo self-update [stable|nightly]')
+        if args not in ([],['stable']): raise RuntimeError('Usage: owo self-update [stable|nightly|rollback]')
         with progress('Fetch and verify stable update'): update_manager(manual=True)
         return
     if action in ('install','remove','update','build','import','unimport','autoremove','export','sync-exports'):
@@ -3342,7 +3474,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply]\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -3380,7 +3512,15 @@ def main():
         with progress('Acquire OwO operation lock'): fcntl.flock(lock,fcntl.LOCK_EX)
         with progress('Verify configured storage'): setup_if_needed()
         data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[], 'apps':[]}
-        if action=='install': validate_aur_request(args)
+        if action=='install' and any(x.startswith('aur:') for x in args):
+            transaction_barrier(environment_scope(),environment_id(BOX))
+            with approved_aur_recipes(args) as recipes:
+                checkpoint=prepare_primary_checkpoint(action,args,data,False,update_all)
+                start()
+                with primary_transaction(data,'external-install',targets=[r[0] for r in recipes],checkpoint=checkpoint):
+                    for name,recipe,commit,digest in recipes:
+                        build_recipe(data,recipe,approved=(name,commit,digest))
+            return
         checkpoint=prepare_primary_checkpoint(action,args,data,auto_isolate,update_all)
         start()
         if action=='search': box('pacman','-Ss','--',*args); return
@@ -3433,8 +3573,8 @@ def main():
             with primary_transaction(data,'install',targets,checkpoint):
                 ensure_ntsync(targets)
                 direct_package_preflight(targets)
-                box('sudo','pacman','-Su','--needed','--',*targets)
-                present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); save(data)
+                guarded_pacman('-Su','--needed','--',*targets)
+                present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); record_package_origins(data,set(targets)&present,'repository'); save(data)
                 if set(targets)-present: print('[WARN] only exact installed package names are exported; use owo export NAME',file=sys.stderr)
             return
         elif action=='remove':
@@ -3448,7 +3588,9 @@ def main():
                 remove_portable(data,targets[0]); return
             with primary_transaction(data,'remove',targets,checkpoint):
                 box('sudo','pacman','-R','--',*targets)
-                data['packages']=sorted(set(data['packages'])-set(targets)); save(data)
+                data['packages']=sorted(set(data['packages'])-set(targets))
+                for target in targets: data.get('origins',{}).pop(target,None)
+                save(data)
             return
         elif action=='update':
             envs=None
@@ -3460,7 +3602,7 @@ def main():
             with primary_transaction(data,'update',checkpoint=checkpoint):
                 ensure_ntsync()
                 direct_package_preflight(update=True)
-                box('sudo','pacman','-Su')
+                guarded_pacman('-Su')
             if update_all and envs: update_named_environments(envs)
             return
         elif action=='export':
