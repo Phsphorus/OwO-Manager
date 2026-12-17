@@ -755,13 +755,14 @@ INTERVAL=86400
 MAX_ASSET=2*1024*1024
 
 def settings():
-    data={'auto_update':True,'storage_uuid':None,'checkpoints':False,'snapshot_keep':3}
+    data={'auto_update':True,'storage_uuid':None,'checkpoints':False,'snapshot_keep':3,'auto_isolate':False}
     if CONFIG.exists():
         raw=json.loads(CONFIG.read_text())
         if not isinstance(raw,dict): raise RuntimeError('Invalid OwO configuration')
         data.update(raw)
     if type(data['auto_update']) is not bool: raise RuntimeError('Invalid auto_update configuration')
     if type(data['checkpoints']) is not bool: raise RuntimeError('Invalid checkpoints configuration')
+    if type(data['auto_isolate']) is not bool: raise RuntimeError('Invalid auto_isolate configuration')
     if type(data['snapshot_keep']) is not int or not 1<=data['snapshot_keep']<=1000: raise RuntimeError('Invalid snapshot retention setting')
     return data
 
@@ -772,6 +773,10 @@ def atomic_bytes(path,content,mode=0o600):
         with os.fdopen(fd,'wb') as f:
             os.fchmod(f.fileno(),mode); f.write(content); f.flush(); os.fsync(f.fileno())
         os.replace(tmp,path)
+        if path.parent==STATE or path.parent==STATE/'transactions':
+            fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
     finally:
         if os.path.lexists(tmp): os.unlink(tmp)
 
@@ -851,6 +856,7 @@ def environment_box(container):
 def create_environment(data,name,image='docker.io/library/archlinux:latest',snapshot=None):
     if not valid_environment(name): raise RuntimeError('Environment name must be 1–32 lowercase letters, digits or hyphens; default is reserved')
     if name in data['environments']: raise RuntimeError('Environment already registered: '+name)
+    storage_preflight(1024**3)
     container='owo-env-'+os.urandom(8).hex()
     result=sp.run(['podman','container','exists',container])
     if result.returncode!=1: raise RuntimeError('Cannot prove new environment container name is unused')
@@ -1067,6 +1073,11 @@ def fail_record(record,error):
     print('[RECOVERY] owo transaction verify '+tid,file=sys.stderr)
     if sid: print('[RECOVERY] owo transaction recover '+tid+' recovery-'+tid[:8],file=sys.stderr)
 
+def validate_plan_before(before,plan):
+    if plan is None: return
+    if plan['status']!='compatible' or plan['remove']: raise RuntimeError('Unsafe execution plan')
+    if '_before' in plan and before!=plan['_before']: raise RuntimeError('Installed inventory changed after planning; retry the plan before mutation')
+
 def validate_planned_result(before,after,plan):
     if plan is None: return
     if plan['status']!='compatible' or plan['remove']: raise RuntimeError('Unsafe execution plan')
@@ -1080,6 +1091,7 @@ def primary_transaction(data,action,targets=(),checkpoint=None,plan=None):
     package_health()
     before=package_versions(); tracked=set(data['packages'])
     if not tracked<=before.keys(): raise RuntimeError('Tracked primary packages missing before mutation')
+    validate_plan_before(before,plan)
     sid=None
     if checkpoint is not None:
         sid,entry=checkpoint
@@ -1191,6 +1203,7 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
         package_health()
         before=package_versions()
     if not tracked<=before.keys(): raise RuntimeError('Tracked packages are missing before mutation; inspect environment first')
+    validate_plan_before(before,plan)
     if checkpoint and before!=snaps['snapshots'][sid]['versions']:
         raise RuntimeError('Environment changed after checkpoint; no package mutation started')
     record=start_record(data['scope'],name,ident,action,targets,before,tracked,sid)
@@ -1497,6 +1510,7 @@ def planner_main():
     dbvalid=fn('db_get_valid',I,P)
     getpkg=fn('db_get_pkg',P,P,S)
     getname=fn('pkg_get_name',S,P); getversion=fn('pkg_get_version',S,P)
+    getsize=fn('pkg_get_size',c.c_int64,P); getisize=fn('pkg_get_isize',c.c_int64,P)
     localdb=fn('get_localdb',P,P)
     init=fn('trans_init',I,P,I)
     sysupgrade=fn('sync_sysupgrade',I,P,I)
@@ -1559,6 +1573,9 @@ def planner_main():
                 if name not in adds and (not installed or getversion(installed)!=getversion(pkg)):
                     raise RuntimeError('Target skipped by transaction: '+name)
             result=answer('removal' if removes else 'compatible','Prepared full-upgrade transaction',adds,removes)
+            sizes=[(getsize(pkg),getisize(pkg)) for pkg in alpm_list_items(getadd(h))]
+            if any(a<0 or b<0 for a,b in sizes): raise RuntimeError('Invalid package size metadata')
+            result['required_bytes']=sum(a+b for a,b in sizes)
         if os.path.lexists(lock) or before!=fingerprint():
             raise RuntimeError('Package databases changed while planning')
         return result
@@ -1585,10 +1602,13 @@ def parse_dependency_plan(raw):
         raise RuntimeError('Inconsistent dependency plan removal inventory')
     if result['status'] not in ('compatible','removal') and result['add']:
         raise RuntimeError('Unexpected additions in failed dependency plan')
+    if 'required_bytes' in result and (type(result['required_bytes']) is not int or not 0<=result['required_bytes']<=2**63-1):
+        raise RuntimeError('Invalid dependency plan storage estimate')
     return result
 
 def dependency_plan(envs,name,targets,refresh=False):
     container=ready_environment(envs,name); ident=environment_id(container)
+    if refresh: transaction_preflight(envs['scope'],ident)
     with environment_box(container):
         box('true')
         if environment_id(container)!=ident: raise RuntimeError('Environment changed during dependency planning')
@@ -1598,7 +1618,7 @@ def dependency_plan(envs,name,targets,refresh=False):
         if result.returncode==127:
             probe=sp.run(['podman','exec',container,'test','-x','/usr/bin/python'],text=True,capture_output=True)
             if probe.returncode==1:
-                prepare='owo install python' if name=='default' else 'owo env install '+name+' python'
+                prepare='owo install --primary python' if name=='default' else 'owo env install '+name+' python'
                 if before!=package_versions() or environment_id(container)!=ident:
                     raise RuntimeError('Environment changed during dependency planning')
                 return {'status':'blocked','detail':'Python planner runtime is missing in '+name+'; explicitly prepare with '+prepare+' (installs Python and performs a normal package upgrade), then retry planning','add':{},'remove':{}}
@@ -1609,6 +1629,7 @@ def dependency_plan(envs,name,targets,refresh=False):
         plan=parse_dependency_plan(result.stdout)
         if before!=package_versions(): raise RuntimeError('Installed package inventory changed while planning')
         if environment_id(container)!=ident: raise RuntimeError('Environment changed during dependency planning')
+    plan['_before']=before
     return plan
 
 def placement_candidates(envs,primary,targets):
@@ -1644,7 +1665,24 @@ def plan_command(args):
         fcntl.flock(lock,fcntl.LOCK_EX)
         envs=environment_registry(environment_scope())
         plan=dependency_plan(envs,name,targets)
-        print(json.dumps(dict(plan,environment=name,targets=targets),indent=2))
+        print(json.dumps(dict({k:v for k,v in plan.items() if k!='_before'},environment=name,targets=targets),indent=2))
+
+def bootstrap_planner(envs,name):
+    # Already in the named container context. Python is an internal runtime,
+    # not a user-tracked application; do not export its host commands.
+    ident=environment_id(BOX); scope=envs['scope']
+    transaction_preflight(scope,ident)
+    package_health(); before=package_versions()
+    record=start_record(scope,name,ident,'planner-bootstrap',['python'],before,envs['environments'][name]['packages'],None)
+    try:
+        box('sudo','pacman','-Syu','--needed','--','python')
+        package_health(); after=package_versions(); record['after']=after
+        if 'python' not in after or not set(before)<=after.keys() or environment_id(BOX)!=ident:
+            raise RuntimeError('Planner bootstrap inventory verification failed')
+        guard()
+        record['state']='complete'; write_transaction(record)
+    except BaseException as error:
+        fail_record(record,error); raise
 
 def experimental_install(primary,targets):
     if not sys.stdin.isatty(): raise RuntimeError('Experimental automatic placement requires an interactive terminal')
@@ -1652,7 +1690,10 @@ def experimental_install(primary,targets):
     envs=environment_registry(environment_scope())
     if set(targets)&NTSYNC_TARGETS:
         raise RuntimeError('NTSync targets are not supported by experimental placement; use the normal install path')
-    name=choose_placement(envs,primary,targets,lambda n,t:dependency_plan(envs,n,t,refresh=True))
+    plans={}
+    def evaluate(n,t):
+        plans[n]=dependency_plan(envs,n,t,refresh=True); return plans[n]
+    name=choose_placement(envs,primary,targets,evaluate)
     if name is None:
         if shutil.disk_usage(STORE).free<2*1024**3:
             raise RuntimeError('Insufficient OwOffload headroom for a new environment')
@@ -1662,8 +1703,8 @@ def experimental_install(primary,targets):
         container=ready_environment(envs,name)
         with environment_box(container):
             if sp.run(['podman','exec',container,'test','-x','/usr/bin/python']).returncode!=0:
-                box('sudo','pacman','-Syu','--needed','--','python')
-        plan=dependency_plan(envs,name,targets,refresh=True)
+                bootstrap_planner(envs,name)
+        plan=evaluate(name,targets)
         if plan['status']!='compatible':
             raise RuntimeError('New environment cannot resolve targets: '+plan['detail']+'; no further environments created')
     print('[OwOffload] Selected environment: '+name,flush=True)
@@ -1673,7 +1714,7 @@ def experimental_install(primary,targets):
     if name=='default':
         if local_packages() & NTSYNC_TARGETS and not ntsync_provided():
             raise RuntimeError('NTSync provider requires repair; use normal installation path')
-        with primary_transaction(primary,'install',targets):
+        with primary_transaction(primary,'install',targets,plan=plans[name]):
             ensure_ntsync(targets)
             box('sudo','pacman','-Su','--needed','--',*targets)
             present=local_packages()
@@ -1683,7 +1724,7 @@ def experimental_install(primary,targets):
         with environment_box(container):
             if local_packages() & NTSYNC_TARGETS and not ntsync_provided():
                 raise RuntimeError('NTSync provider requires repair; use named environment installation')
-        environment_mutation(envs,name,'install',targets,refresh=False)
+        environment_mutation(envs,name,'install',targets,refresh=False,plan=plans[name])
 
 # Explicit candidate scope for safe conflict testing and manual placement.
 # The primary environment is never a candidate for this command.
@@ -1738,7 +1779,7 @@ def scoped_placement(data,names,new,apply,targets):
         container=ready_environment(data,new)
         with environment_box(container):
             if sp.run(['podman','exec',container,'test','-x','/usr/bin/python']).returncode!=0:
-                box('sudo','pacman','-Syu','--needed','--','python')
+                bootstrap_planner(data,new)
         plan=dependency_plan(data,new,targets,refresh=True)
         if plan['status']!='compatible': raise RuntimeError('New candidate blocked: '+plan['detail']+'; no further environments created')
         selected=new
@@ -1746,7 +1787,7 @@ def scoped_placement(data,names,new,apply,targets):
         print('[PREVIEW] Would select '+selected+'; no software installed.')
         return
     print('[OwOffload] Selected scoped environment: '+selected,flush=True)
-    environment_mutation(data,selected,'install',targets,refresh=False)
+    environment_mutation(data,selected,'install',targets,refresh=False,plan=plan)
 
 def place_command(args):
     names,new,apply,targets=scoped_placement_args(args)
@@ -1845,7 +1886,7 @@ def create_snapshot(envs,data,name):
     raw=call('podman','container','inspect','--size','--format','{{.SizeRw}}',ident,capture=True).strip()
     if not raw.isdigit(): raise RuntimeError('Cannot estimate snapshot storage requirement')
     required=max(256*1024**2,2*int(raw)+128*1024**2)
-    if shutil.disk_usage(STORE).free<required: raise RuntimeError('Insufficient free OwOffload space for snapshot; free space or expand storage first')
+    if shutil.disk_usage(STORE).free<required+MIN_FREE_BYTES: raise RuntimeError('Insufficient free OwOffload space for snapshot and safety reserve; free space or expand storage first')
     tracked=snapshot_tracked(envs,name)
     sid=os.urandom(8).hex(); tag=snapshot_tag(sid)
     if sid in data['snapshots'] or sp.run(['podman','image','exists',tag]).returncode!=1:
@@ -2537,12 +2578,14 @@ def configure(args):
         data=settings()
         if not args:
             print(json.dumps(data,indent=2)); return
-        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID')
+        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | auto-isolate on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID')
         key,value=args
         if key=='auto-update' and value in ('on','off'):
             data['auto_update']=value=='on'
         elif key=='checkpoints' and value in ('on','off'):
             data['checkpoints']=value=='on'
+        elif key=='auto-isolate' and value in ('on','off'):
+            data['auto_isolate']=value=='on'
         elif key=='snapshot-keep' and re.fullmatch(r'[0-9]{1,4}',value) and 1<=int(value)<=1000:
             data['snapshot_keep']=int(value)
         elif key=='storage-uuid' and data.get('storage_mode')!='isolated' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
@@ -2880,7 +2923,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage\nowo plan [--env NAME] PACKAGE... | install --auto-isolate PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -2895,11 +2938,14 @@ def main():
     host,args=destination_args(args)
     update_all=action=='update' and args==['--all']
     if action=='update' and args and not update_all: raise RuntimeError('Usage: owo update [--all]')
-    auto_isolate='--auto-isolate' in args
-    if auto_isolate:
-        if action!='install' or host: raise RuntimeError('--auto-isolate is only for offloaded repository installs')
-        args=[x for x in args if x!='--auto-isolate']
+    explicit_auto='--auto-isolate' in args
+    explicit_primary='--primary' in args
+    if explicit_auto or explicit_primary:
+        if action!='install' or host or explicit_auto and explicit_primary: raise RuntimeError('Choose --auto-isolate or --primary for offloaded repository installs')
+        args=[x for x in args if x not in ('--auto-isolate','--primary')]
         packages(args)
+        if external_install_requested(args): raise RuntimeError('Placement flags require repository package names')
+    auto_isolate=explicit_auto or (action=='install' and not host and not explicit_primary and settings()['auto_isolate'] and args and all(valid(x) for x in args) and not external_install_requested(args) and not (set(args)&NTSYNC_TARGETS))
     if host:
         if action=='search': call('pacman','-Ss','--',*args); return
         if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')
@@ -2959,6 +3005,7 @@ def main():
             if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
             envs,owner=named_registry_if_present(data,targets)
             if owner:
+                if explicit_primary: raise RuntimeError('Target belongs to '+owner+'; use explicit environment command')
                 environment_mutation(envs,owner,'install',targets,checkpoint=configured_checkpoint()); return
             with primary_transaction(data,'install',targets,checkpoint):
                 ensure_ntsync(targets)

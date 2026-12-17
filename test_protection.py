@@ -39,6 +39,14 @@ class ProtectionTests(unittest.TestCase):
         m.validate_planned_result({'htop':'1'},{'htop':'1','vim':'1'},plan)
         for after in ({'vim':'1'},{'htop':'1','vim':'2'},{'htop':'1','vim':'1','other':'1'}):
             with self.assertRaises(RuntimeError): m.validate_planned_result({'htop':'1'},after,plan)
+    def test_plan_baseline_drift_prevents_mutation(self):
+        with self.assertRaisesRegex(RuntimeError,'changed after planning'):
+            m.validate_plan_before({'htop':'2'},{'status':'compatible','add':{},'remove':{},'_before':{'htop':'1'}})
+    def test_invalid_size_metadata(self):
+        import json
+        for size in (-1,True,2**64):
+            with self.assertRaisesRegex(RuntimeError,'storage estimate'):
+                m.parse_dependency_plan(json.dumps({'status':'compatible','detail':'test','add':{},'remove':{},'required_bytes':size}))
     def test_primary_journal_written_before_mutation(self):
         data={'packages':['htop'],'apps':[]}
         with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'guard'),patch.object(m,'package_health'),patch.object(m,'package_versions',side_effect=[{'htop':'1'},{'htop':'1','vim':'1'}]),patch.object(m,'sync'):

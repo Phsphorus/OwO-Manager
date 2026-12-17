@@ -19,6 +19,7 @@ class EnvironmentTests(unittest.TestCase):
         self.data=m.environment_registry(self.scope)
     def ready(self):
         self.data['environments']['audio']={'container':self.box,'container_id':self.ident,'state':'ready','packages':['vlc']}
+        p=patch.object(m,'storage_preflight'); p.start(); self.addCleanup(p.stop)
     def test_empty_registry_does_not_create_or_adopt_containers(self):
         self.assertEqual(self.data,{'schema':1,'scope':self.scope,'environments':{}})
         self.assertFalse((m.STATE/'environments.json').exists())

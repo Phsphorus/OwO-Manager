@@ -65,3 +65,7 @@ Named lifecycle operations now share a journal, optional stopped-container recov
 Native identity-checked environment and snapshot deletion, restartable deletion state, graph accounting (`owo storage`) and preview-first retention (`owo snapshot retain`) are implemented. Retention applies only to older checkpoints referenced by successful transactions, preserving manual snapshots and failed/pending recovery references. No global prune, implicit application stop, shared-home deletion or primary deletion.
 
 Scoped conflict validation: `owo place NAME... [--new NAME] [--apply] -- PACKAGE...` allows preview or applied experimental placement exclusively within named candidates, without involving the primary environment. Live conflict and no-retry testing remains required.
+
+### Daily-driver reliability hardening
+
+Mandatory host-side transaction journals, pre-mutation barriers, explicit verification or staged recovery, primary checkpoints, minimum space/inode reserve, size-aware placement and before/after plan verification are implemented in nightly. Automatic placement is opt-in by configuration; no automatic in-place primary rollback, package-content transaction atomicity, or automatic snapshotting of active applications. Runtime validation remains required.
