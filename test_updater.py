@@ -42,4 +42,28 @@ class UpdateTests(unittest.TestCase):
         self.release['prerelease']=True
         with patch.object(m,'fetch',side_effect=self.fake): self.assertFalse(m.update_manager())
         self.assertEqual(m.EXE.read_bytes(),self.old)
+    def test_same_version_stable_manual_migration(self):
+        self.new=self.old+b'\n# stable asset\n'
+        self.release['tag_name']='v'+m.VERSION
+        self.release['assets'][0].update(size=len(self.new),digest='sha256:'+hashlib.sha256(self.new).hexdigest(),browser_download_url='https://github.com/Phsphorus/OwO-Manager/releases/download/v'+m.VERSION+'/owo')
+        with patch.object(m,'fetch',side_effect=self.fake):
+            self.assertFalse(m.update_manager())
+            self.assertTrue(m.update_manager(manual=True))
+        self.assertEqual(m.EXE.read_bytes(),self.new)
+    def test_verified_rollback(self):
+        self.new=self.old+b'\n# different same version\n'
+        m.STATE.mkdir(parents=True)
+        m.install_manager_content(self.new)
+        with patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input',return_value='y'):
+            m.manager_rollback([])
+        self.assertEqual(m.EXE.read_bytes(),self.old)
+        self.assertEqual(m.EXE.with_name('owo.previous').read_bytes(),self.new)
+    def test_rollback_rejects_tampered_backup(self):
+        m.STATE.mkdir(parents=True)
+        m.install_manager_content(self.new)
+        m.EXE.with_name('owo.previous').write_bytes(self.old+b'\n# tampered\n')
+        with self.assertRaisesRegex(RuntimeError,'digest or version'):
+            m.manager_rollback([])
+        self.assertEqual(m.EXE.read_bytes(),self.new)
 if __name__=='__main__': unittest.main()
+

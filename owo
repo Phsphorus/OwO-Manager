@@ -546,13 +546,13 @@ PACKAGE_FILE=re.compile(r'.+\.pkg\.tar(?:\.(?:zst|xz|gz|bz2|lz4|lrz|lzo|Z))?\Z')
 PMARK='# pkg-managed portable\n'
 def rootbox(*args, capture=False):
     return call('podman','exec','--user','0',BOX,*args,capture=capture)
-def record_package_origins(data,names,kind,source=None,commit=None):
+def record_package_origins(data,names,kind,source=None,commit=None,prior=None):
     if kind not in ('repository','aur','archive','recipe'): raise RuntimeError('Invalid package origin')
     versions=package_versions()
     origins=data.setdefault('origins',{})
     if not isinstance(origins,dict): raise RuntimeError('Invalid package provenance registry')
     for name in names:
-        if kind=='repository' and name in origins and origins[name].get('version')==versions.get(name): continue
+        if kind=='repository' and prior is not None and prior.get(name)==versions.get(name): continue
         if name not in versions: raise RuntimeError('Cannot record provenance for missing package')
         origins[name]={'kind':kind,'version':versions[name],'source':source,'commit':commit}
     # The recorded version is the last explicit install; later upgrades
@@ -670,6 +670,7 @@ def guarded_pacman(*args):
             print('[WARN] Private transaction hook directory retained: '+d,file=sys.stderr)
 
 def install_archives(data,files):
+    storage_preflight(sum(f.stat().st_size for f in files)*4)
     d=stage()
     try:
         paths=[]
@@ -683,7 +684,7 @@ def install_archives(data,files):
         print('[LOCAL] '+', '.join(names),flush=True)
         ensure_ntsync(names)
         direct_package_preflight(update=True)
-        storage_preflight(sum(f.stat().st_size for f in files)*4)
+        storage_preflight(sum(f.stat().st_size for f in files)*3)
         guarded_pacman('-Su')
         invalidate_export_packages(data,names); save(data)
         guarded_pacman('-U','--',*paths)
@@ -1081,9 +1082,10 @@ def install_in_environment(data,name,targets,refresh=True):
         if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during startup')
         ensure_ntsync(targets)
         if refresh: direct_package_preflight(targets)
+        prior=package_versions()
         guarded_pacman('-Su','--needed','--',*targets)
         present=local_packages()
-        record_package_origins(entry,set(targets)&present,'repository')
+        record_package_origins(entry,set(targets)&present,'repository',prior=prior)
     if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during installation')
     entry['packages']=sorted(set(entry['packages']) | (set(targets)&present))
     save_environments(data)
@@ -2189,9 +2191,10 @@ def experimental_install(primary,targets):
             raise RuntimeError('NTSync provider requires repair; use normal installation path')
         with primary_transaction(primary,'install',targets,plan=plans[name]):
             ensure_ntsync(targets)
+            prior=package_versions()
             guarded_pacman('-Su','--needed','--',*targets)
             present=local_packages()
-            primary['packages']=sorted(set(primary['packages'])|(set(targets)&present)); record_package_origins(primary,set(targets)&present,'repository'); save(primary)
+            primary['packages']=sorted(set(primary['packages'])|(set(targets)&present)); record_package_origins(primary,set(targets)&present,'repository',prior=prior); save(primary)
     else:
         container=ready_environment(envs,name)
         with environment_box(container):
@@ -3573,8 +3576,9 @@ def main():
             with primary_transaction(data,'install',targets,checkpoint):
                 ensure_ntsync(targets)
                 direct_package_preflight(targets)
+                prior=package_versions()
                 guarded_pacman('-Su','--needed','--',*targets)
-                present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); record_package_origins(data,set(targets)&present,'repository'); save(data)
+                present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); record_package_origins(data,set(targets)&present,'repository',prior=prior); save(data)
                 if set(targets)-present: print('[WARN] only exact installed package names are exported; use owo export NAME',file=sys.stderr)
             return
         elif action=='remove':

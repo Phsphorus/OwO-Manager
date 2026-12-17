@@ -16,7 +16,7 @@ class LifecycleTests(unittest.TestCase):
         self.scope={'uuid':'verified','graph_root':'/graph','primary':'arch-apps'}
         self.data={'schema':1,'scope':self.scope,'environments':{'audio':self.entry}}
         p=patch.object(m,'environment_id',return_value=self.ident); p.start(); self.addCleanup(p.stop)
-        for k,v in {'storage_preflight':None,'direct_package_preflight':None,'package_health':None,'guard':None,'environment_scope':self.scope}.items():
+        for k,v in {'storage_preflight':None,'direct_package_preflight':None,'guarded_pacman':None,'package_health':None,'guard':None,'environment_scope':self.scope}.items():
             p=patch.object(m,k,return_value=v); p.start(); self.addCleanup(p.stop)
     def test_named_owner(self):
         self.assertEqual(m.named_package_owner(self.data,{'packages':[]},['htop']),'audio')

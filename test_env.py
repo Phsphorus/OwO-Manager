@@ -20,6 +20,7 @@ class EnvironmentTests(unittest.TestCase):
         p=patch.object(m,'storage_preflight'); p.start(); self.addCleanup(p.stop)
         p=patch.object(m,'direct_package_preflight'); p.start(); self.addCleanup(p.stop)
         p=patch.object(m,'record_package_origins'); p.start(); self.addCleanup(p.stop)
+        p=patch.object(m,'package_versions',return_value={}); p.start(); self.addCleanup(p.stop)
         p=patch.object(m,'guarded_pacman',side_effect=lambda *a:m.box('sudo','pacman',*a)); p.start(); self.addCleanup(p.stop)
     def ready(self):
         self.data['environments']['audio']={'container':self.box,'container_id':self.ident,'state':'ready','packages':['vlc']}
