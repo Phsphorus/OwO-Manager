@@ -179,3 +179,8 @@ The live SteamOS test exposed a removed libalpm list accessor and a minimal Arch
 #### Named launch PATH correction
 
 Live Vim/GVim conflict placement passed installation but exposed a shared-home command recursion: a bare `owo env run NAME gvim` could find the exported host wrapper inside Distrobox. Named `env run` and `env-exec` now resolve bare commands using container system executable directories only, with arguments passed unchanged. Use an explicit path for scripts or programs outside those directories. Existing absolute-path wrappers remain compatible. The primary legacy `owo run` behavior is unchanged.
+
+
+### Nightly reliability protection
+
+Primary repository installs, removals, updates, orphan removal, local/AUR builds and named package mutations write a durable pre-mutation inventory journal. New pending/failed transactions block later mutations of the same container ID until reviewed. `owo transaction verify ID` checks the unlocked database, consistency and package file existence; changed inventories require explicit `--accept`, and missing tracked packages are not silently accepted. `owo transaction recover ID NEW_ENV` restores a recorded checkpoint to a separate environment, never overwriting the primary. Journaling is not file-content rollback. Older failed logs remain historical. Minimum offload reserve is 512 MiB, host journal reserve 32 MiB, plus free inode checks. `owo config checkpoints on` now also requires full checkpoints for primary mutations: stop the selected environment before mutating. Automatic placement and mandatory checkpoints cannot yet be combined. Full snapshots need sufficient space; no fallback when checkpoint creation fails.
