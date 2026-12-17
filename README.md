@@ -202,3 +202,10 @@ Full libalpm plans use the package download and installed sizes. Direct installs
 A manual `owo storage grow GiB --apply` remains available when automatic growth is disabled. If full checkpoints are enabled, that policy takes priority over the default automatic placement and uses the direct stopped-environment path. OwO-managed offloaded Flatpak installs perform the minimum reserve check; Flatpak's full runtime download/install size is not yet predicted. The native host Flatpak target is unchanged.
 
 Interrupted growth resumes by appending only beyond the existing backing-file EOF. If allocation was incomplete despite the file reaching its target length, OwO refuses to overwrite existing extents and requests manual inspection rather than guessing.
+
+
+### AUR discovery and recovery verification
+
+When a normal automatic repository install reports a structured missing target, OwO queries the official AUR RPC v5 metadata endpoint and shows up to eight name matches, ranked with exact names first. It never installs suggestions, runs their recipes, or creates an environment in response to a missing package. `owo search --aur NAME` performs the same read-only lookup without opening the container. Explicit `aur:NAME` installs now verify exact existence and package base before upgrading dependencies; split packages still require manual review. AUR connection failures never trigger automatic placement or installation.
+
+For environments intentionally stripped of manual pages, documentation or translation catalogs, `owo transaction verify ID --allow-missing-docs` explicitly permits missing files only under `/usr/share/man/`, `/usr/share/doc/`, `/usr/share/info/` and locale `.mo` catalogs. It uses pacman's quiet missing-file listing, rejects other errors or paths, records the allowed count in the journal, and still requires database integrity, identical inventory unless `--accept` is separately supplied, and all required tracked packages. Strict verification remains the default. This exception does not establish that missing documentation was intentionally stripped or validate file contents.

@@ -731,6 +731,94 @@ def launch_portable(args):
     path=dest/file
     if dest.is_symlink() or path.is_symlink() or not path.is_file(): raise RuntimeError('Imported program missing or unsafe')
     os.execv(str(path),[str(path),*rest])
+# AUR discovery is metadata-only. Never execute a recipe, install a
+# dependency, or treat an absent repository target as an isolation conflict.
+AUR_RPC='https://aur.archlinux.org/rpc/v5/'
+AUR_LIMIT=2*1024**2
+AUR_SUGGESTIONS=8
+
+def aur_rpc(endpoint,query):
+    if endpoint not in ('search','info'): raise RuntimeError('Invalid AUR lookup')
+    if endpoint=='search':
+        url=AUR_RPC+'search/'+urllib.parse.quote(query,safe='')+'?by=name'
+    else: url=AUR_RPC+'info?'+urllib.parse.urlencode({'arg[]':query})
+    req=urllib.request.Request(url,headers={'User-Agent':'OwO-Manager/'+VERSION,'Accept':'application/json'})
+    with urllib.request.urlopen(req,timeout=8) as response:
+        final=urllib.parse.urlsplit(response.geturl())
+        if final.scheme!='https' or final.hostname!='aur.archlinux.org' or final.port not in (None,443) or final.username or final.password:
+            raise RuntimeError('Unexpected AUR response host')
+        raw=response.read(AUR_LIMIT+1)
+    if len(raw)>AUR_LIMIT: raise RuntimeError('AUR response exceeds size limit')
+    try: data=json.loads(raw)
+    except (ValueError,UnicodeError) as e: raise RuntimeError('Invalid AUR metadata response') from e
+    if not isinstance(data,dict) or data.get('version')!=5 or data.get('type')!=('search' if endpoint=='search' else 'multiinfo') or not isinstance(data.get('results'),list) or type(data.get('resultcount')) is not int or data['resultcount']!=len(data['results']):
+        raise RuntimeError('AUR lookup returned an error or invalid metadata')
+    return data['results']
+
+def aur_safe_text(value,limit=180):
+    if not isinstance(value,str): return ''
+    return ''.join(c if c.isprintable() else ' ' for c in value)[:limit].strip()
+
+def aur_matches(query):
+    if not isinstance(query,str) or not 2<=len(query)<=128 or not valid(query):
+        raise RuntimeError('AUR search requires a package-name term of 2–128 characters')
+    rows=aur_rpc('search',query); results={}
+    for row in rows:
+        if not isinstance(row,dict): continue
+        name=row.get('Name')
+        if not isinstance(name,str) or len(name)>128 or not valid(name) or query.casefold() not in name.casefold(): continue
+        base=row.get('PackageBase')
+        if not isinstance(base,str) or not valid(base) or len(base)>128: continue
+        results[name]={'name':name,'base':base,'version':aur_safe_text(row.get('Version'),80),
+                       'description':aur_safe_text(row.get('Description')),
+                       'orphan':not row.get('Maintainer'),'outdated':row.get('OutOfDate') is not None}
+    def rank(row):
+        name=row['name'].casefold(); term=query.casefold()
+        return (0 if name==term else 1 if name in (term+'-git',term+'-bin') else 2 if name.startswith(term+'-') else 3,
+                row['orphan'],row['outdated'],len(name),name)
+    return sorted(results.values(),key=rank)[:AUR_SUGGESTIONS]
+
+def show_aur_matches(query):
+    print('[AUR] Searching package names for '+query+' (metadata only)...',flush=True)
+    rows=aur_matches(query)
+    if not rows:
+        print('[AUR] No matching package names found.',flush=True); return
+    for row in rows:
+        flags=(' [orphaned]' if row['orphan'] else '')+(' [out-of-date]' if row['outdated'] else '')
+        print('  aur/'+row['name']+' '+row['version']+flags,flush=True)
+        if row['description']: print('    '+row['description'],flush=True)
+        if row['base']==row['name']: print('    Review/install: owo install aur:'+row['name'],flush=True)
+        else: print('    Split package; review AUR package base '+row['base']+' manually.',flush=True)
+    print('[AUR] Community recipes are untrusted; no software was installed. Review the recipe before building.',flush=True)
+
+def suggest_missing_aur(plan,targets):
+    if plan.get('status')!='missing': return
+    missing=plan.get('missing')
+    if not isinstance(missing,list) or not missing or not all(isinstance(x,str) and x in targets and valid(x) for x in missing):
+        return
+    for name in dict.fromkeys(missing[:4]):
+        if not 2<=len(name)<=128: continue
+        try: show_aur_matches(name)
+        except (RuntimeError,OSError,ValueError) as e:
+            print('[AUR] Lookup unavailable: '+aur_safe_text(str(e),200),file=sys.stderr)
+
+def validate_aur_request(args):
+    if not any(x.startswith('aur:') for x in args): return
+    if not all(x.startswith('aur:') for x in args): raise RuntimeError('Install AUR targets separately from repository targets')
+    for arg in args:
+        name=packages([arg[4:]])[0]
+        if len(name)>128: raise RuntimeError('AUR package name too long')
+        # Exact lookup before the primary mutation journal or dependency
+        # upgrades. A nonexistent AUR package cannot strand a transaction.
+        rows=aur_rpc('info',name)
+        hits=[row for row in rows if isinstance(row,dict) and row.get('Name')==name]
+        if len(hits)!=1:
+            print('[AUR] Exact package not found: '+name,file=sys.stderr)
+            suggest_missing_aur({'status':'missing','missing':[name]},[name])
+            raise RuntimeError('AUR target not found; no package mutation started')
+        if hits[0].get('PackageBase')!=name:
+            raise RuntimeError('Split AUR package; review package base manually: '+aur_safe_text(hits[0].get('PackageBase'),128))
+
 def external_install_requested(args):
     return any(x.startswith('aur:') or Path(x).expanduser().is_file() or '/' in x or x.startswith('.') or PACKAGE_FILE.fullmatch(x) or x.lower().endswith('.appimage') for x in args)
 
@@ -1013,7 +1101,7 @@ def read_transaction(tid):
     return record
 
 def transaction_command(args):
-    usage='Usage: owo transaction list | info ID | verify ID [--accept] | recover ID NEW_ENV'
+    usage='Usage: owo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV'
     if len(args)>=2 and args[0] in ('verify','recover'):
         transaction_recovery_command(args); return
     if args==['list']:
@@ -1303,10 +1391,34 @@ def transaction_barrier(scope,ident):
     if rows:
         raise RuntimeError('Unresolved package transaction(s): '+', '.join(r['id'] for r in rows)+'; inspect owo transaction info ID, then owo transaction verify ID or recover from checkpoint')
 
-def package_health(full=False):
+def documentation_missing_rows(raw):
+    rows=[]
+    prefixes=('/usr/share/man/','/usr/share/doc/','/usr/share/info/')
+    for line in raw.splitlines():
+        fields=line.split(None,1)
+        if len(fields)!=2 or not valid(fields[0]): raise RuntimeError('Unrecognized missing-file report; strict verification required')
+        pkg,path=fields
+        if not path.startswith('/') or any(part=='..' for part in Path(path).parts) or not all(c.isprintable() for c in path):
+            raise RuntimeError('Unsafe missing-file path in verification report')
+        if not (path.startswith(prefixes) or re.fullmatch(r'/usr/share/locale/[^/]+/LC_MESSAGES/[^/]+\.mo',path)):
+            raise RuntimeError('Missing non-documentation file: '+pkg+' '+path+'; repair required')
+        rows.append((pkg,path))
+    if not rows: raise RuntimeError('File verification failed without a recognized missing-file report')
+    return rows
+
+def package_health(full=False,allow_missing_docs=False):
     capture('/bin/sh','-ec','test ! -e /var/lib/pacman/db.lck')
     capture('pacman','-Dk')
-    if full: capture('pacman','-Qk')
+    if not full: return 0
+    if not allow_missing_docs:
+        capture('pacman','-Qk'); return 0
+    result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Qkq'],text=True,capture_output=True)
+    if result.returncode==0 and not result.stdout.strip() and not result.stderr.strip(): return 0
+    if result.returncode!=1 or result.stderr.strip():
+        raise RuntimeError('Unexpected package file verification failure; repair or run strict verification')
+    rows=documentation_missing_rows(result.stdout)
+    print('[RECOVERY] Explicit exception for '+str(len(rows))+' missing documentation/locale files; no executable or library exception granted.',flush=True)
+    return len(rows)
 
 def transaction_preflight(scope,ident,extra=0):
     transaction_barrier(scope,ident)
@@ -1374,7 +1486,7 @@ def primary_transaction(data,action,targets=(),checkpoint=None,plan=None):
     except BaseException as error:
         fail_record(record,error); raise
 
-def transaction_verify(record,envs,accept=False):
+def transaction_verify(record,envs,accept=False,allow_missing_docs=False):
     scope=envs['scope']; name=record['environment']
     if record['scope']!=scope or record['state']=='complete' or record.get('resolution'):
         raise RuntimeError('Transaction is outside this storage or already resolved')
@@ -1383,7 +1495,7 @@ def transaction_verify(record,envs,accept=False):
     if any(r['id']!=record['id'] for r in pending_transactions(scope,ident)):
         raise RuntimeError('Multiple unresolved records; inspect manually before accepting any')
     with environment_box(container):
-        box('true'); package_health(full=True); after=package_versions()
+        box('true'); missing_docs=package_health(full=True,allow_missing_docs=allow_missing_docs); after=package_versions()
     before=record.get('before')
     if not isinstance(before,dict): raise RuntimeError('Transaction has no verified before inventory')
     if before!=after and not accept:
@@ -1405,6 +1517,7 @@ def transaction_verify(record,envs,accept=False):
     else:
         data['environments'][name]['packages']=sorted(tracked); save_environments(data); sync_environment_exports(data,name)
     record['after']=after
+    if allow_missing_docs: record['missing_documentation_locale_files']=missing_docs
     record['resolution']='accepted-verified-state' if before!=after else 'unchanged-inventory-verified'
     record['resolved_at']=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
     write_transaction(record)
@@ -1412,14 +1525,14 @@ def transaction_verify(record,envs,accept=False):
 
 def transaction_recovery_command(args):
     action,tid,*rest=args
-    if action=='verify' and rest not in ([],['--accept']): raise RuntimeError('Usage: owo transaction verify ID [--accept]')
+    if action=='verify' and (len(set(rest))!=len(rest) or any(x not in ('--accept','--allow-missing-docs') for x in rest)): raise RuntimeError('Usage: owo transaction verify ID [--accept] [--allow-missing-docs]')
     if action=='recover' and len(rest)!=1: raise RuntimeError('Usage: owo transaction recover ID NEW_ENV')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         scope=environment_scope(); envs=environment_registry(scope); record=read_transaction(tid)
         if record.get('scope')!=scope: raise RuntimeError('Transaction belongs to different storage')
-        if action=='verify': transaction_verify(record,envs,accept=bool(rest))
+        if action=='verify': transaction_verify(record,envs,accept='--accept' in rest,allow_missing_docs='--allow-missing-docs' in rest)
         else:
             sid=record.get('snapshot')
             if not sid: raise RuntimeError('Transaction has no recovery snapshot; no automatic rollback is possible')
@@ -1816,7 +1929,8 @@ def planner_main():
                 pkg=getpkg(db,name.encode())
                 if pkg: selected[name]=pkg; break
             if name not in selected:
-                return answer('missing','Exact repository package not found: '+name)
+                result=answer('missing','Exact repository package not found: '+name)
+                result['missing']=[name]; return result
         # NEEDED | NOLOCK, not NODEPS or NOCONFLICTS.
         check(init(h,(1<<13)|(1<<17))); initialized=True
         check(sysupgrade(h,0))
@@ -1864,6 +1978,8 @@ def parse_dependency_plan(raw):
         raise RuntimeError('Inconsistent dependency plan removal inventory')
     if result['status'] not in ('compatible','removal') and result['add']:
         raise RuntimeError('Unexpected additions in failed dependency plan')
+    if 'missing' in result and (result['status']!='missing' or not isinstance(result['missing'],list) or not result['missing'] or not all(isinstance(x,str) and valid(x) for x in result['missing'])):
+        raise RuntimeError('Invalid missing package inventory')
     if 'required_bytes' in result and (type(result['required_bytes']) is not int or not 0<=result['required_bytes']<=2**63-1):
         raise RuntimeError('Invalid dependency plan storage estimate')
     return result
@@ -1966,7 +2082,11 @@ def experimental_install(primary,targets):
                 bootstrap_planner(envs,n)
             elif probe!=0: raise RuntimeError('Cannot verify planner runtime in '+n)
         plans[n]=dependency_plan(envs,n,t,refresh=True); return plans[n]
-    name=choose_placement(envs,primary,targets,evaluate)
+    try: name=choose_placement(envs,primary,targets,evaluate)
+    except RuntimeError:
+        for plan in plans.values():
+            if plan['status']=='missing': suggest_missing_aur(plan,targets)
+        raise
     if name is None:
         storage_preflight(2*GIB)
         name='auto-'+os.urandom(6).hex()
@@ -1974,6 +2094,7 @@ def experimental_install(primary,targets):
         create_environment(envs,name)
         plan=evaluate(name,targets)
         if plan['status']!='compatible':
+            suggest_missing_aur(plan,targets)
             raise RuntimeError('New environment cannot resolve targets: '+plan['detail']+'; no further environments created')
     print('[OwOffload] Selected environment: '+name,flush=True)
     # Normal interactive pacman transaction, against refreshed metadata. Never
@@ -3161,6 +3282,9 @@ def main():
         environment_exec(args); return
     if action=='plan':
         plan_command(args); return
+    if action=='search' and args[:1]==['--aur']:
+        if len(args)!=2: raise RuntimeError('Usage: owo search --aur PACKAGE')
+        show_aur_matches(args[1]); return
     if action=='place':
         place_command(args); return
     if action=='snapshot':
@@ -3218,7 +3342,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply]\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply]\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -3256,6 +3380,7 @@ def main():
         with progress('Acquire OwO operation lock'): fcntl.flock(lock,fcntl.LOCK_EX)
         with progress('Verify configured storage'): setup_if_needed()
         data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[], 'apps':[]}
+        if action=='install': validate_aur_request(args)
         checkpoint=prepare_primary_checkpoint(action,args,data,auto_isolate,update_all)
         start()
         if action=='search': box('pacman','-Ss','--',*args); return
