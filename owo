@@ -1167,6 +1167,7 @@ def transaction_recovery_command(args):
 
 def prepare_primary_checkpoint(action,args,data,auto_isolate,update_all):
     if not configured_checkpoint() or action not in ('install','remove','update','autoremove','build'): return None
+    if action=='install' and len(args)==1 and args[0].lower().endswith('.appimage'): return None
     if auto_isolate: raise RuntimeError('Disable automatic placement or use --primary with required checkpoints; stop selected environment before mutation')
     scope=environment_scope(); envs=environment_registry(scope)
     if update_all and envs['environments']: raise RuntimeError('Checkpoints enabled: update environments individually')
@@ -2693,7 +2694,7 @@ def nightly_update():
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'place','bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'transaction','place','bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -2794,6 +2795,17 @@ def doctor(args):
             report('Tracked packages',not missing,', '.join(missing) if missing else 'All present')
         except (RuntimeError,OSError,sp.CalledProcessError) as e:
             report('Package database',False,str(e)); return finish()
+        if transaction_dir().exists():
+            try:
+                scope=environment_scope(); envs=environment_registry(scope)
+                unresolved=pending_transactions(scope,environment_id(BOX))
+                for name,entry in sorted(envs['environments'].items()):
+                    if entry['state']!='ready':
+                        report('Environment '+name,False,entry['state']+'; inspect owo env info '+name); continue
+                    unresolved.extend(pending_transactions(scope,environment_id(ready_environment(envs,name))))
+                report('Package transaction recovery',not unresolved,', '.join(r['id'] for r in unresolved) if unresolved else 'No unresolved protected transactions')
+            except (RuntimeError,OSError,ValueError,sp.CalledProcessError) as e:
+                report('Package transaction recovery',False,str(e))
         if present & NTSYNC_TARGETS:
             try:
                 ok,detail=ntsync_access()
@@ -2838,6 +2850,7 @@ def logged_main():
     if action in ('snapshot','bundle'):
         details={'subcommand':sys.argv[2]}
     if action=='place': details={'apply':'--apply' in sys.argv[2:]}
+    if action=='transaction' and len(sys.argv)>2: details={'subcommand':sys.argv[2]}
     if action=='flatpak':
         details={'host':any(x in ('--host','-C:') for x in sys.argv[3:])}
         if len(sys.argv)>2 and sys.argv[2] in ('setup','status','install'): details['subcommand']=sys.argv[2]
@@ -2998,6 +3011,9 @@ def main():
                 if set(targets)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
                 experimental_install(data,targets); return
             if external_install_requested(args):
+                if len(args)==1 and args[0].lower().endswith('.appimage'):
+                    if not install_external(data,args): raise RuntimeError('Unexpected AppImage classification')
+                    sync(data); return
                 with primary_transaction(data,'external-install',checkpoint=checkpoint):
                     if not install_external(data,args): raise RuntimeError('Unexpected external target classification')
                 return

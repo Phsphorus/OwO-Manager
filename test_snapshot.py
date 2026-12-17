@@ -14,6 +14,7 @@ class SnapshotTests(unittest.TestCase):
         for k,v in {'STATE':self.root/'state','STORE':self.root,'MAN':self.root/'exports.json','BOX':'arch-apps'}.items():
             p=patch.object(m,k,v); p.start(); self.addCleanup(p.stop)
         self.envs=m.environment_registry(self.scope); self.data=m.snapshot_registry(self.scope)
+        p=patch.object(m,'storage_preflight'); p.start(); self.addCleanup(p.stop)
         self.sid='a'*16; self.ident='b'*64; self.image='c'*64; self.tag=m.snapshot_tag(self.sid)
         self.versions={'htop':'3.4.0-1'}
         self.entry={'tag':self.tag,'environment':'default','container_id':self.ident,'image_id':self.image,
