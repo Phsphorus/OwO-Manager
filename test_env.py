@@ -80,7 +80,18 @@ class EnvironmentTests(unittest.TestCase):
         self.ready(); m.save_environments(self.data)
         with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m.os,'execvp') as launch:
             m.environment_command(['run','audio','vlc','/some path'])
-        launch.assert_called_once_with('distrobox',['distrobox','enter',self.box,'--','vlc','/some path'])
+        launch.assert_called_once_with('distrobox',m.environment_launch_argv(self.box,['vlc','/some path']))
+    def test_bare_command_uses_container_system_path(self):
+        argv=m.environment_launch_argv(self.box,['gvim','argument with spaces','$(not-executed)'])
+        self.assertEqual(argv[:7],['distrobox','enter',self.box,'--','/bin/sh','-c','PATH='+m.CONTAINER_COMMAND_PATH+'; export PATH; exec "$@"'])
+        self.assertEqual(argv[7:],['owo-container','gvim','argument with spaces','$(not-executed)'])
+        self.assertNotIn('.local/bin',m.CONTAINER_COMMAND_PATH)
+    def test_explicit_path_is_preserved(self):
+        self.assertEqual(m.environment_launch_argv(self.box,['/usr/bin/gvim','file']),['distrobox','enter',self.box,'--','/usr/bin/gvim','file'])
+        self.assertEqual(m.environment_launch_argv(self.box,['./custom-script']),['distrobox','enter',self.box,'--','./custom-script'])
+    def test_invalid_launch_command(self):
+        for args in ([],[''],['--bad']):
+            with self.assertRaises(RuntimeError): m.environment_launch_argv(self.box,args)
     def test_invalid_names(self):
         for name in ('default','../audio','AUDIO','-name','a'*33):
             with self.subTest(name=name),self.assertRaises(RuntimeError): m.create_environment(self.data,name)

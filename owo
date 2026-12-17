@@ -893,6 +893,18 @@ def install_in_environment(data,name,targets,refresh=True):
     if set(targets)-present: print('[WARN] Some requested targets are virtual packages or were not found in the installed inventory',file=sys.stderr)
     print('[OwOffload] Installed into '+name+'.',flush=True)
 
+# Distrobox shares the host home, including OwO's exported wrappers.
+# Bare commands must resolve inside the selected environment rather than
+# accidentally executing a host-side wrapper from ~/.local/bin.
+CONTAINER_COMMAND_PATH='/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin'
+def environment_launch_argv(container,command):
+    if not command or not command[0] or command[0].startswith('-'):
+        raise RuntimeError('Specify an executable command')
+    prefix=['distrobox','enter',container,'--']
+    if '/' in command[0]: return prefix+list(command)
+    # Positional parameters are data, never interpolated shell source.
+    return prefix+['/bin/sh','-c','PATH='+CONTAINER_COMMAND_PATH+'; export PATH; exec "$@"','owo-container',*command]
+
 def environment_command(args):
     usage='Usage: owo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...'
     if not args: raise RuntimeError(usage)
@@ -935,7 +947,7 @@ def environment_command(args):
         elif action=='export': sync_environment_exports(data,rest[0])
         elif action=='run':
             container=ready_environment(data,rest[0])
-            launch=['distrobox','enter',container,'--',*rest[1:]]
+            launch=environment_launch_argv(container,rest[1:])
     # Do not hold the package-operation lock while an application is running.
     if launch: os.execvp(launch[0],launch)
 
@@ -1263,7 +1275,7 @@ def environment_exec(args):
         container=ready_environment(data,name)
         if data['environments'][name]['container_id']!=ident:
             raise RuntimeError('Stale environment launcher; regenerate exports with owo env export '+name)
-    os.execvp('distrobox',['distrobox','enter',container,'--',*command])
+    os.execvp('distrobox',environment_launch_argv(container,command))
 
 # Experimental repository transaction planner. The child process never commits.
 ALPM_PLANNER=r'''

@@ -75,4 +75,12 @@ class RouteTests(unittest.TestCase):
         self.entry['exports']={'bin':{'../file':'a'*64},'desktop':{}}
         with self.assertRaises(RuntimeError): m.validate_environment_exports(self.entry)
 
+    def test_bare_desktop_command_uses_container_path(self):
+        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_registry',return_value=self.data),patch.object(m,'environment_id',return_value=self.ident),patch.object(m.os,'execvp') as invoke:
+            m.environment_exec(['audio',self.ident,'gvim','file with spaces'])
+        argv=invoke.call_args.args[1]
+        self.assertEqual(argv[4:6],['/bin/sh','-c'])
+        self.assertEqual(argv[-2:],['gvim','file with spaces'])
+        self.assertNotIn('.local/bin',argv[6])
+
 if __name__=='__main__': unittest.main()
