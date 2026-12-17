@@ -69,3 +69,7 @@ Scoped conflict validation: `owo place NAME... [--new NAME] [--apply] -- PACKAGE
 ### Daily-driver reliability hardening
 
 Mandatory host-side transaction journals, pre-mutation barriers, explicit verification or staged recovery, primary checkpoints, minimum space/inode reserve, size-aware placement and before/after plan verification are implemented in nightly. Automatic placement is opt-in by configuration; no automatic in-place primary rollback, package-content transaction atomicity, or automatic snapshotting of active applications. Runtime validation remains required.
+
+### Automatic NTFS growth
+
+Default repository placement and NTFS-only grow-on-demand are implemented. Increment selection, physical reserve, mount and backing inode verification, preallocated extension, online loop/ext4 expansion and retryable journal are separate from package transactions. Native partitions are never resized. Real loop/NTFS integration is a release gate.

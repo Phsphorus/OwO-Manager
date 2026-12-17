@@ -631,7 +631,9 @@ def install_archives(data,files):
         if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
         print('[LOCAL] '+', '.join(names),flush=True)
         ensure_ntsync(names)
-        box('sudo','pacman','-Syu')
+        direct_package_preflight(update=True)
+        storage_preflight(sum(f.stat().st_size for f in files)*4)
+        box('sudo','pacman','-Su')
         invalidate_export_packages(data,names); save(data)
         box('sudo','pacman','-U','--',*paths)
         track(data,names)
@@ -639,7 +641,8 @@ def install_archives(data,files):
 def build_recipe(data,source,aur=False):
     # Work inside the container, never in a host-owned build environment.
     ensure_ntsync([source] if aur else [])
-    box('sudo','pacman','-Syu','--needed','base-devel','git')
+    direct_package_preflight(['base-devel','git'])
+    box('sudo','pacman','-Su','--needed','base-devel','git')
     d=stage(); work=d+'/recipe'; out=d+'/out'
     try:
         box('mkdir','-p',out)
@@ -688,6 +691,7 @@ def import_program(data,name,source):
         raise RuntimeError('Not a Linux ELF executable or shebang script')
     appimage=src.suffix.lower()=='.appimage'
     if appimage and head[8:10]!=b'AI': raise RuntimeError('Not an AppImage runtime')
+    storage_preflight(src.stat().st_size)
     PORTABLE.mkdir(parents=True,exist_ok=True); wrapper_path.parent.mkdir(parents=True,exist_ok=True); APPS.mkdir(parents=True,exist_ok=True)
     dest.mkdir(); created=[]
     try:
@@ -755,7 +759,7 @@ INTERVAL=86400
 MAX_ASSET=2*1024*1024
 
 def settings():
-    data={'auto_update':True,'storage_uuid':None,'checkpoints':False,'snapshot_keep':3,'auto_isolate':False}
+    data={'auto_update':True,'storage_uuid':None,'checkpoints':False,'snapshot_keep':3,'auto_isolate':True,'auto_grow':True}
     if CONFIG.exists():
         raw=json.loads(CONFIG.read_text())
         if not isinstance(raw,dict): raise RuntimeError('Invalid OwO configuration')
@@ -763,6 +767,7 @@ def settings():
     if type(data['auto_update']) is not bool: raise RuntimeError('Invalid auto_update configuration')
     if type(data['checkpoints']) is not bool: raise RuntimeError('Invalid checkpoints configuration')
     if type(data['auto_isolate']) is not bool: raise RuntimeError('Invalid auto_isolate configuration')
+    if type(data['auto_grow']) is not bool: raise RuntimeError('Invalid auto_grow configuration')
     if type(data['snapshot_keep']) is not int or not 1<=data['snapshot_keep']<=1000: raise RuntimeError('Invalid snapshot retention setting')
     return data
 
@@ -883,6 +888,19 @@ def create_environment(data,name,image='docker.io/library/archlinux:latest',snap
     entry['state']='ready'; save_environments(data)
     print('[OwOffload] Environment ready: '+name,flush=True)
 
+def direct_package_preflight(targets=(),update=False):
+    # pacman print is non-committing. Use compressed package sizes as a
+    # conservative estimate when the full libalpm plan is not used.
+    # Do not parse human output or infer a conflict from this command.
+    storage_preflight()
+    box('sudo','pacman','-Sy')
+    result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Sup','--needed','--print-format','%s',*(['--',*targets] if targets else [])],text=True,capture_output=True)
+    if result.returncode!=0:
+        raise RuntimeError('Cannot estimate repository transaction; no package mutation started: '+(result.stderr or '').strip()[-500:])
+    rows=result.stdout.splitlines()
+    if any(not x.isdigit() for x in rows): raise RuntimeError('Unexpected package size estimate; no package mutation started')
+    storage_preflight(sum(int(x) for x in rows)*4)
+
 def install_in_environment(data,name,targets,refresh=True):
     if name=='default': raise RuntimeError('Use owo install PACKAGE for the primary environment')
     targets=packages(targets)
@@ -892,7 +910,8 @@ def install_in_environment(data,name,targets,refresh=True):
         box('true')
         if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during startup')
         ensure_ntsync(targets)
-        box('sudo','pacman','-Syu' if refresh else '-Su','--needed','--',*targets)
+        if refresh: direct_package_preflight(targets)
+        box('sudo','pacman','-Su','--needed','--',*targets)
         present=local_packages()
     if environment_id(container)!=entry['container_id']: raise RuntimeError('Environment changed during installation')
     entry['packages']=sorted(set(entry['packages']) | (set(targets)&present))
@@ -1016,12 +1035,241 @@ def transaction_command(args):
 MIN_FREE_BYTES=512*1024**2
 MIN_STATE_BYTES=32*1024**2
 
+# Grow only an existing, verified ext4-on-NTFS loop image. No resize of
+# physical partitions, native filesystems, other loop devices, or host root.
+GIB=1024**3
+GROW_STEPS=(8,16,32,64,128,256,512)
+GROW_SOURCE_RESERVE=2*GIB
+GROW_SCHEMA=1
+
+def growth_increment(shortfall):
+    if type(shortfall) is not int or shortfall<=0: raise RuntimeError('Invalid image growth shortfall')
+    # Allow space for ext4 metadata and rounding, not just the payload.
+    needed=shortfall+max(256*1024**2,(shortfall+19)//20)
+    for step in GROW_STEPS:
+        if step*GIB>=needed: return step*GIB
+    raise RuntimeError('Required image growth exceeds the 512 GiB single-operation limit')
+
+def growth_mount(path,exact=False):
+    rows=json.loads(call('findmnt','--json','--list','--output','TARGET,SOURCE,UUID,FSTYPE,OPTIONS,FSROOT,MAJ:MIN','--mountpoint' if exact else '--target',path,capture=True))['filesystems']
+    rows=[r for r in rows if r.get('fstype')!='autofs']
+    if len(rows)!=1: raise RuntimeError('Cannot identify a unique live filesystem for image growth')
+    return rows[0]
+
+def ntfs_mount(row):
+    if row.get('fstype') in ('ntfs','ntfs3'): return True
+    # fuseblk is not specific to NTFS. Require the underlying block type.
+    if row.get('fstype')!='fuseblk': return False
+    source=row.get('source','')
+    if not isinstance(source,str) or not source.startswith('/dev/') or '[' in source: return False
+    try:
+        return call('lsblk','--noheadings','--nodeps','--output','FSTYPE',source,capture=True).strip()=='ntfs'
+    except (OSError,sp.CalledProcessError): return False
+
+def growth_identity():
+    guard()
+    root=STORAGE_ROOT.resolve(strict=True)
+    graph=STORE.resolve(strict=True)
+    row=growth_mount(root,exact=True)
+    if row.get('fstype')!='ext4' or row.get('uuid')!=UUID or row.get('fsroot')!='/' or 'rw' not in row.get('options','').split(','):
+        return None
+    device=row.get('source','')
+    if not isinstance(device,str) or not re.fullmatch(r'/dev/loop[0-9]+',device): return None
+    graph_row=growth_mount(graph)
+    mm=row.get('maj:min','')
+    if not re.fullmatch(r'[0-9]+:[0-9]+',mm) or graph_row.get('maj:min')!=mm or graph_row.get('uuid')!=UUID:
+        raise RuntimeError('Offload graph is not on the verified loop filesystem')
+    if (not ISOLATED and graph_row.get('fsroot')!='/Containers/storage') or (ISOLATED and graph_row.get('fsroot')!='/'):
+        raise RuntimeError('Unexpected offload graph mount root')
+    if os.stat(root).st_dev!=os.stat(graph).st_dev: raise RuntimeError('Offload graph device differs from image')
+    sysloop=Path('/sys/dev/block')/mm/'loop'
+    if (sysloop/'offset').read_text().strip()!='0' or (sysloop/'sizelimit').read_text().strip()!='0':
+        raise RuntimeError('Refusing growth of offset or size-limited loop')
+    raw=(sysloop/'backing_file').read_text().rstrip('\n')
+    image=Path(raw)
+    if not image.is_absolute() or image.name!='Software.img' or image.is_symlink():
+        raise RuntimeError('Loop backing file is not an eligible Software.img')
+    image=image.resolve(strict=True)
+    cfg=settings()
+    if ISOLATED:
+        if not cfg.get('image_backed') or image!=(Path(cfg['offload_path'])/'OwO/Software.img').resolve(strict=True):
+            raise RuntimeError('Loop backing file differs from configured OwO image')
+    source=growth_mount(image)
+    if not ntfs_mount(source): return None
+    if not source.get('uuid') or 'rw' not in source.get('options','').split(',') or source.get('target')=='/':
+        raise RuntimeError('NTFS backing filesystem is not verified writable data storage')
+    if ISOLATED and source['uuid']!=cfg.get('source_uuid'): raise RuntimeError('NTFS backing UUID changed')
+    st=image.stat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or not os.access(image,os.W_OK):
+        raise RuntimeError('Backing image must be a writable regular file with one link')
+    if st.st_size<=0 or st.st_size%4096: raise RuntimeError('Unexpected backing image alignment')
+    return {'root':str(root),'graph':str(graph),'image':str(image),'uuid':UUID,'source_uuid':source['uuid'],'inode':st.st_ino,
+            'size':st.st_size,'allocated':st.st_blocks*512,'source_free':shutil.disk_usage(image.parent).free,'isolated':ISOLATED}
+
+def growth_record_path():
+    return STATE/'storage-growth.json'
+
+def load_growth_record():
+    path=growth_record_path()
+    if not os.path.lexists(path): return None
+    if path.is_symlink() or not path.is_file() or path.stat().st_size>65536: raise RuntimeError('Unsafe image growth journal')
+    try: record=json.loads(path.read_text())
+    except (OSError,ValueError) as e: raise RuntimeError('Invalid image growth journal') from e
+    if not isinstance(record,dict) or record.get('schema')!=GROW_SCHEMA or record.get('state') not in ('pending','complete'):
+        raise RuntimeError('Invalid image growth journal schema')
+    for key in ('root','graph','image','uuid','source_uuid'):
+        if not isinstance(record.get(key),str) or not record[key]: raise RuntimeError('Invalid image growth identity')
+    for key in ('inode','old_size','old_allocated','target_size','old_total','required'):
+        if type(record.get(key)) is not int or record[key]<0: raise RuntimeError('Invalid image growth journal size')
+    if record['target_size']-record['old_size'] not in [n*GIB for n in GROW_STEPS] or record['old_size']<=0 or type(record.get('isolated')) is not bool:
+        raise RuntimeError('Invalid image growth increment')
+    return record
+
+def save_growth_record(record):
+    atomic_bytes(growth_record_path(),(json.dumps(record,indent=2)+'\n').encode())
+
+def remaining_growth_allocation(record,identity):
+    if not record['old_size']<=identity['size']<=record['target_size']:
+        raise RuntimeError('Backing image size changed outside the recorded resize')
+    growth=record['target_size']-record['old_size']
+    newly_allocated=max(0,identity['allocated']-record['old_allocated'])
+    return max(record['target_size']-identity['size'],growth-newly_allocated,0)
+
+def verify_growth_identity(record,identity):
+    if identity is None or any(record[k]!=identity[k] for k in ('root','graph','image','uuid','source_uuid','inode','isolated')):
+        raise RuntimeError('Pending image growth does not match the mounted backing file; no resize attempted')
+
+def growth_plan(required,available,identity):
+    if identity is None: raise RuntimeError('Insufficient OwOffload space; automatic image growth requires verified NTFS backing')
+    increment=growth_increment(required-available)
+    if identity['source_free']<increment+GROW_SOURCE_RESERVE:
+        raise RuntimeError('Insufficient free space on the physical NTFS drive: need '+str(increment+GROW_SOURCE_RESERVE)+' bytes including 2 GiB drive reserve; have '+str(identity['source_free']))
+    return dict({k:identity[k] for k in ('root','graph','image','uuid','source_uuid','inode','isolated')},
+        schema=GROW_SCHEMA,state='pending',old_size=identity['size'],old_allocated=identity['allocated'],
+        target_size=identity['size']+increment,old_total=shutil.disk_usage(STORE).total,required=required)
+
+# The only elevated operation is a verified grow of the already mounted
+# loop filesystem. Backing-file writes use a descriptor opened as the
+# invoking user; no privileged arbitrary file creation/truncation.
+ROOT_GROW=r'''
+import errno,json,os,re,stat,subprocess as sp,sys
+from pathlib import Path
+r=json.loads(sys.argv[1]); uid=int(os.environ['SUDO_UID']); gid=int(os.environ['SUDO_GID'])
+GIB=1024**3
+def fail(message): raise SystemExit(message)
+def cmd(*args): return sp.check_output(args,text=True,env={'PATH':'/usr/bin:/usr/sbin','LC_ALL':'C'}).strip()
+def mount(path,exact=False):
+    rows=json.loads(cmd('/usr/bin/findmnt','--json','--list','--output','TARGET,SOURCE,UUID,FSTYPE,OPTIONS,FSROOT,MAJ:MIN','--mountpoint' if exact else '--target',str(path)))['filesystems']
+    rows=[x for x in rows if x.get('fstype')!='autofs']
+    if len(rows)!=1: fail('Ambiguous mount identity')
+    return rows[0]
+def verify():
+    root=Path(r['root']); graph=Path(r['graph']); image=Path(r['image'])
+    if any(p.resolve(strict=True)!=p for p in (root,graph,image)) or image.name!='Software.img': fail('Unsafe resize path')
+    row=mount(root,True); gr=mount(graph); sr=mount(image)
+    device=row.get('source','')
+    if not re.fullmatch(r'/dev/loop[0-9]+',device) or row.get('fstype')!='ext4' or row.get('fsroot')!='/' or row.get('uuid')!=r['uuid'] or 'rw' not in row.get('options','').split(','): fail('Not the verified writable ext4 loop mount')
+    if gr.get('uuid')!=r['uuid'] or gr.get('maj:min')!=row.get('maj:min') or gr.get('fsroot')!=('/' if r['isolated'] else '/Containers/storage') or 'rw' not in gr.get('options','').split(','): fail('Graph mount identity changed')
+    if sr.get('uuid')!=r['source_uuid'] or 'rw' not in sr.get('options','').split(',') or sr.get('target')=='/': fail('Backing filesystem changed')
+    if sr.get('fstype') not in ('ntfs','ntfs3'):
+        if sr.get('fstype')!='fuseblk' or not re.fullmatch(r'/dev/[A-Za-z0-9_./-]+',sr.get('source','')) or cmd('/usr/bin/blkid','-s','TYPE','-o','value',sr['source'])!='ntfs': fail('Backing filesystem is not NTFS')
+    if not stat.S_ISBLK(os.stat(device).st_mode) or os.stat(device).st_rdev!=os.stat(root).st_dev or os.stat(graph).st_dev!=os.stat(root).st_dev: fail('Loop device identity mismatch')
+    rows=json.loads(cmd('/usr/bin/losetup','--list','--json','--output','NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN,OFFSET,SIZELIMIT,RO',device))['loopdevices']
+    if len(rows)!=1: fail('Ambiguous loop device')
+    loop=rows[0]; st=image.stat()
+    mm=str(os.major(st.st_dev))+':'+str(os.minor(st.st_dev))
+    if loop.get('name')!=device or Path(loop['back-file']).resolve(strict=True)!=image or int(loop['back-ino'])!=st.st_ino or st.st_ino!=r['inode'] or str(loop['back-maj:min'])!=mm or int(loop['offset'])!=0 or int(loop['sizelimit'])!=0 or loop['ro'] not in (False,0,'0'): fail('Backing file or loop parameters changed')
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1: fail('Backing file is not a unique regular file')
+    return image,device,st
+old=r['old_size']; target=r['target_size']
+if type(old) is not int or type(target) is not int or old<=0 or target-old not in [n*GIB for n in (8,16,32,64,128,256,512)] or old%4096: fail('Invalid grow-only request')
+image,device,st=verify()
+if not old<=st.st_size<=target: fail('Backing size changed outside journal')
+remaining=max(target-st.st_size,target-old-max(0,st.st_blocks*512-r['old_allocated']),0)
+fs=os.statvfs(image.parent)
+if remaining and fs.f_bavail*fs.f_frsize<remaining+2*GIB: fail('Insufficient physical NTFS free space; no further allocation performed')
+# Open the verified file with the caller's permissions.
+os.setegid(gid); os.seteuid(uid)
+try: fd=os.open(image,os.O_RDWR|os.O_NOFOLLOW)
+finally: os.seteuid(0); os.setegid(0)
+try:
+    cur=os.fstat(fd)
+    if (cur.st_dev,cur.st_ino,cur.st_size)!=(st.st_dev,st.st_ino,st.st_size): fail('Backing file changed before allocation')
+    # Allocate without rewriting existing bytes. On NTFS implementations
+    # lacking fallocate, append only new bytes; never zero the live filesystem.
+    try: os.posix_fallocate(fd,old,target-old)
+    except OSError as e:
+        if e.errno not in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL): raise
+        pos=os.fstat(fd).st_size; block=b'\0'*(4*1024**2)
+        while pos<target:
+            n=os.pwrite(fd,block[:min(len(block),target-pos)],pos)
+            if n<=0: fail('Short backing-file write')
+            pos+=n
+    os.fsync(fd); cur=os.fstat(fd)
+    if cur.st_size!=target or cur.st_blocks*512-r['old_allocated']<target-old:
+        fail('Backing extension is not fully allocated; image growth remains pending')
+    image2,device2,st2=verify()
+    if device2!=device or (st2.st_dev,st2.st_ino,st2.st_size)!=(cur.st_dev,cur.st_ino,target): fail('Mount or backing identity changed during allocation')
+    sp.run(['/usr/bin/losetup','--set-capacity',device],check=True)
+    if int(cmd('/usr/bin/blockdev','--getsize64',device))!=target: fail('Loop capacity does not match allocated image')
+    # resize2fs grows a mounted ext4 filesystem online, with no shrink,
+    # format, unmount, or fsck of a live filesystem.
+    if verify()[1]!=device: fail('Loop changed before filesystem growth')
+    sp.run(['/usr/bin/resize2fs',device],check=True,env={'PATH':'/usr/bin:/usr/sbin','LC_ALL':'C'})
+    if verify()[1]!=device: fail('Loop changed after filesystem growth')
+    fs=os.statvfs(r['root'])
+    if fs.f_blocks*fs.f_frsize<=r['old_total']: fail('Filesystem capacity did not increase')
+finally: os.close(fd)
+'''
+
+def execute_growth(record):
+    identity=growth_identity()
+    verify_growth_identity(record,identity)
+    remaining=remaining_growth_allocation(record,identity)
+    if remaining and identity['source_free']<remaining+GROW_SOURCE_RESERVE:
+        raise RuntimeError('Insufficient physical NTFS space to resume recorded image growth')
+    for program in ('sudo','losetup','resize2fs','blockdev','python3'):
+        if not shutil.which(program): raise RuntimeError('Missing image growth prerequisite: '+program)
+    print('[STORAGE] Grow Software.img by '+str((record['target_size']-record['old_size'])//GIB)+' GiB; administrator authorization may be required.',flush=True)
+    print('[STORAGE] Backing file: '+record['image'],flush=True)
+    with progress('Allocate image extension and grow mounted ext4'):
+        call('sudo','/usr/bin/python3','-I','-c',ROOT_GROW,json.dumps(record))
+    guard()
+    identity=growth_identity()
+    verify_growth_identity(record,identity)
+    if identity['size']!=record['target_size'] or shutil.disk_usage(STORE).total<=record['old_total']:
+        raise RuntimeError('Image growth not verified; journal retained for safe resume')
+    record['state']='complete'; save_growth_record(record)
+    print('[STORAGE] Image growth verified; available '+str(shutil.disk_usage(STORE).free//1024**2)+' MiB.',flush=True)
+
+def ensure_offload_capacity(required,preview=False):
+    guard()
+    record=load_growth_record()
+    if record and record['state']=='pending':
+        identity=growth_identity(); verify_growth_identity(record,identity)
+        if preview:
+            print(json.dumps(dict(record,remaining_allocation=remaining_growth_allocation(record,identity)),indent=2)); return
+        execute_growth(record)
+    available=shutil.disk_usage(STORE).free
+    if available>=required:
+        if preview: print('[STORAGE] No expansion needed; '+str(available)+' bytes available.')
+        return
+    if not settings()['auto_grow'] and not preview:
+        raise RuntimeError('Insufficient OwOffload space; automatic image growth disabled')
+    identity=growth_identity()
+    record=growth_plan(required,available,identity)
+    if preview:
+        print(json.dumps(record,indent=2)); return
+    save_growth_record(record)
+    execute_growth(record)
+    if shutil.disk_usage(STORE).free<required:
+        raise RuntimeError('Expanded image still lacks the requested headroom; no package transaction started')
+
 def storage_preflight(extra=0):
     guard()
     if type(extra) is not int or extra<0: raise RuntimeError('Invalid storage estimate')
-    available=shutil.disk_usage(STORE).free; required=MIN_FREE_BYTES+extra
-    if available<required:
-        raise RuntimeError('Insufficient OwOffload space: need '+str(required)+' bytes including reserve, have '+str(available)+'; no package transaction started')
+    required=MIN_FREE_BYTES+extra
+    ensure_offload_capacity(required)
     fs=os.statvfs(STORE)
     if fs.f_files and fs.f_favail<1024: raise RuntimeError('OwOffload filesystem is low on free inodes')
     if shutil.disk_usage(STATE).free<MIN_STATE_BYTES: raise RuntimeError('Insufficient host space for transaction journal')
@@ -1222,7 +1470,8 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
                     box('sudo','pacman','-R','--',*targets)
                 else:
                     ensure_ntsync()
-                    box('sudo','pacman','-Syu')
+                    direct_package_preflight(update=True)
+                    box('sudo','pacman','-Su')
                 present=local_packages()
             if environment_id(container)!=ident: raise RuntimeError('Environment changed during package transaction')
             if action=='remove':
@@ -1672,11 +1921,12 @@ def bootstrap_planner(envs,name):
     # Already in the named container context. Python is an internal runtime,
     # not a user-tracked application; do not export its host commands.
     ident=environment_id(BOX); scope=envs['scope']
-    transaction_preflight(scope,ident)
+    transaction_preflight(scope,ident,256*1024**2)
     package_health(); before=package_versions()
-    record=start_record(scope,name,ident,'planner-bootstrap',['python'],before,envs['environments'][name]['packages'],None)
+    record=start_record(scope,name,ident,'planner-bootstrap',['python'],before,snapshot_tracked(envs,name),None)
     try:
-        box('sudo','pacman','-Syu','--needed','--','python')
+        direct_package_preflight(['python'])
+        box('sudo','pacman','-Su','--needed','--','python')
         package_health(); after=package_versions(); record['after']=after
         if 'python' not in after or not set(before)<=after.keys() or environment_id(BOX)!=ident:
             raise RuntimeError('Planner bootstrap inventory verification failed')
@@ -1693,18 +1943,23 @@ def experimental_install(primary,targets):
         raise RuntimeError('NTSync targets are not supported by experimental placement; use the normal install path')
     plans={}
     def evaluate(n,t):
+        container=ready_environment(envs,n)
+        with environment_box(container):
+            box('true')
+            probe=sp.run(['podman','exec',container,'test','-x','/usr/bin/python']).returncode
+            if probe==1:
+                if local_packages() & NTSYNC_TARGETS and not ntsync_provided():
+                    raise RuntimeError('Repair NTSync before preparing the planner runtime')
+                print('[PLAN] '+n+' requires Python for libalpm planning; the following prerequisite upgrade is interactive.',flush=True)
+                bootstrap_planner(envs,n)
+            elif probe!=0: raise RuntimeError('Cannot verify planner runtime in '+n)
         plans[n]=dependency_plan(envs,n,t,refresh=True); return plans[n]
     name=choose_placement(envs,primary,targets,evaluate)
     if name is None:
-        if shutil.disk_usage(STORE).free<2*1024**3:
-            raise RuntimeError('Insufficient OwOffload headroom for a new environment')
+        storage_preflight(2*GIB)
         name='auto-'+os.urandom(6).hex()
         print('[OwOffload] Confirmed incompatible placements; creating one independent environment '+name,flush=True)
         create_environment(envs,name)
-        container=ready_environment(envs,name)
-        with environment_box(container):
-            if sp.run(['podman','exec',container,'test','-x','/usr/bin/python']).returncode!=0:
-                bootstrap_planner(envs,name)
         plan=evaluate(name,targets)
         if plan['status']!='compatible':
             raise RuntimeError('New environment cannot resolve targets: '+plan['detail']+'; no further environments created')
@@ -1775,7 +2030,7 @@ def scoped_placement(data,names,new,apply,targets):
         if not apply:
             print('[PREVIEW] Would create '+new+' and evaluate compatibility; no software installed.')
             return
-        if shutil.disk_usage(STORE).free<2*1024**3: raise RuntimeError('Insufficient offload headroom for a new environment')
+        storage_preflight(2*GIB)
         create_environment(data,new)
         container=ready_environment(data,new)
         with environment_box(container):
@@ -1887,7 +2142,7 @@ def create_snapshot(envs,data,name):
     raw=call('podman','container','inspect','--size','--format','{{.SizeRw}}',ident,capture=True).strip()
     if not raw.isdigit(): raise RuntimeError('Cannot estimate snapshot storage requirement')
     required=max(256*1024**2,2*int(raw)+128*1024**2)
-    if shutil.disk_usage(STORE).free<required+MIN_FREE_BYTES: raise RuntimeError('Insufficient free OwOffload space for snapshot and safety reserve; free space or expand storage first')
+    storage_preflight(required)
     tracked=snapshot_tracked(envs,name)
     sid=os.urandom(8).hex(); tag=snapshot_tag(sid)
     if sid in data['snapshots'] or sp.run(['podman','image','exists',tag]).returncode!=1:
@@ -2116,12 +2371,18 @@ def storage_accounting(scope,envs,snaps):
     print('Logical image sizes share layers; deleting one snapshot may reclaim less than its listed size.')
 
 def storage_command(args):
-    if args: raise RuntimeError('Usage: owo storage')
+    usage='Usage: owo storage | grow GiB [--apply]'
+    if args and (len(args) not in (2,3) or args[0]!='grow' or not re.fullmatch(r'[0-9]{1,4}',args[1]) or not 1<=int(args[1])<=4096 or (len(args)==3 and args[2]!='--apply')):
+        raise RuntimeError(usage)
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         scope=environment_scope()
+        if args:
+            ensure_offload_capacity(int(args[1])*GIB,preview=len(args)==2); return
         storage_accounting(scope,environment_registry(scope),snapshot_registry(scope))
+        record=load_growth_record()
+        if record and record['state']=='pending': print('[WARN] Image growth pending; use owo storage grow 1 --apply to resume the recorded operation.')
 
 # Portable environments: versioned, software-only bundles. Integrity is not
 # authenticity; explicitly trust executable image content before importing.
@@ -2341,8 +2602,7 @@ def bundle_import(envs,path,name,trusted=False):
         raise RuntimeError('Choose an unused named environment; default cannot be replaced')
     with open_bundle(path) as (tf,members,data):
         if data['architecture']!=bundle_arch(): raise RuntimeError('Bundle architecture does not match this host')
-        if shutil.disk_usage(STORE).free<3*data['image_bytes']+512*1024**2:
-            raise RuntimeError('Insufficient OwOffload headroom for staged import')
+        storage_preflight(3*data['image_bytes'])
         # Reject tag collisions rather than allowing podman load to retag
         # an existing snapshot or unrelated image. Identical existing image
         # with the same tag may be reused after archive verification.
@@ -2579,7 +2839,7 @@ def configure(args):
         data=settings()
         if not args:
             print(json.dumps(data,indent=2)); return
-        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | auto-isolate on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID')
+        if len(args)!=2: raise RuntimeError('Usage: owo config auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID')
         key,value=args
         if key=='auto-update' and value in ('on','off'):
             data['auto_update']=value=='on'
@@ -2587,6 +2847,8 @@ def configure(args):
             data['checkpoints']=value=='on'
         elif key=='auto-isolate' and value in ('on','off'):
             data['auto_isolate']=value=='on'
+        elif key=='auto-grow' and value in ('on','off'):
+            data['auto_grow']=value=='on'
         elif key=='snapshot-keep' and re.fullmatch(r'[0-9]{1,4}',value) and 1<=int(value)<=1000:
             data['snapshot_keep']=int(value)
         elif key=='storage-uuid' and data.get('storage_mode')!='isolated' and re.fullmatch(r'[0-9a-fA-F-]{36}',value):
@@ -2936,7 +3198,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly]\nowo doctor [--repair] | logs [N]\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply]\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -3025,7 +3287,8 @@ def main():
                 environment_mutation(envs,owner,'install',targets,checkpoint=configured_checkpoint()); return
             with primary_transaction(data,'install',targets,checkpoint):
                 ensure_ntsync(targets)
-                box('sudo','pacman','-Syu','--needed','--',*targets)
+                direct_package_preflight(targets)
+                box('sudo','pacman','-Su','--needed','--',*targets)
                 present=local_packages(); data['packages']=sorted(set(data['packages']) | (set(targets)&present)); save(data)
                 if set(targets)-present: print('[WARN] only exact installed package names are exported; use owo export NAME',file=sys.stderr)
             return
@@ -3051,7 +3314,8 @@ def main():
                     raise RuntimeError('Checkpoints enabled: stop and update named environments individually')
             with primary_transaction(data,'update',checkpoint=checkpoint):
                 ensure_ntsync()
-                box('sudo','pacman','-Syu')
+                direct_package_preflight(update=True)
+                box('sudo','pacman','-Su')
             if update_all and envs: update_named_environments(envs)
             return
         elif action=='export':
