@@ -47,6 +47,11 @@ class AurTests(unittest.TestCase):
             lookup.assert_not_called()
     def test_docs_only_exception(self):
         self.assertEqual(len(m.documentation_missing_rows('ncurses /usr/share/man/man3/curses.3.gz\npopt /usr/share/locale/fr/LC_MESSAGES/popt.mo\nnpth /usr/share/doc/npth/README\nnettle /usr/share/info/nettle.info.gz\n')),4)
+    def test_gtk_html_documentation_directory(self):
+        rows=m.documentation_missing_rows('libidn2 /usr/share/gtk-doc/html/libidn2/\nlibidn2 /usr/share/gtk-doc/html/libidn2/index.html\n')
+        self.assertEqual(len(rows),2)
+        for path in ('/usr/share/gtk-doc/plugins/foo.so','/usr/share/gtk-doc/html/../plugins/foo.so','/usr/share/gtk-doc/html-other/foo'):
+            with self.assertRaises(RuntimeError): m.documentation_missing_rows('libidn2 '+path+'\n')
     def test_missing_binary_or_library_is_fatal(self):
         for path in ('/usr/bin/foo','/usr/lib/libfoo.so','/etc/foo','/usr/share/locale/foo/LC_MESSAGES/foo.so','/usr/share/doc/../foo'):
             with self.assertRaises(RuntimeError): m.documentation_missing_rows('foo '+path+'\n')

@@ -1393,7 +1393,7 @@ def transaction_barrier(scope,ident):
 
 def documentation_missing_rows(raw):
     rows=[]
-    prefixes=('/usr/share/man/','/usr/share/doc/','/usr/share/info/')
+    prefixes=('/usr/share/man/','/usr/share/doc/','/usr/share/info/','/usr/share/gtk-doc/html/')
     for line in raw.splitlines():
         fields=line.split(None,1)
         if len(fields)!=2 or not valid(fields[0]): raise RuntimeError('Unrecognized missing-file report; strict verification required')
