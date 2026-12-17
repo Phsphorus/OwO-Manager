@@ -17,6 +17,8 @@ class FlatpakTests(unittest.TestCase):
         p=patch.object(m,'flatpak_paths',return_value=(self.user,self.system)); p.start(); self.addCleanup(p.stop)
     def info(self,path):
         return {'uuid':'host' if path in (self.system,Path('/var')) else 'offload','target':'/var' if path in (self.system,Path('/var')) else str(self.root),'options':'rw,relatime'}
+        for k in ('activate_storage','storage_preflight'):
+            p=patch.object(m,k); p.start(); self.addCleanup(p.stop)
     def test_verified_destinations(self):
         with patch.object(m,'mount_info',side_effect=self.info):
             self.assertEqual(m.flatpak_destination(self.data),'--user')

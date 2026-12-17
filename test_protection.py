@@ -29,10 +29,10 @@ class ProtectionTests(unittest.TestCase):
         m.transaction_barrier(self.scope,self.ident)
         self.assertEqual(m.read_transaction('b'*16)['state'],'failed')
     def test_space_floor(self):
-        with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=m.MIN_FREE_BYTES-1)):
+        with patch.object(m,'guard'),patch.object(m,'growth_identity',return_value=None),patch.object(m,'settings',return_value={'auto_grow':True}),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=m.MIN_FREE_BYTES-1)):
             with self.assertRaisesRegex(RuntimeError,'Insufficient'): m.storage_preflight()
     def test_estimate_is_in_addition_to_reserve(self):
-        with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=m.MIN_FREE_BYTES)):
+        with patch.object(m,'guard'),patch.object(m,'growth_identity',return_value=None),patch.object(m,'settings',return_value={'auto_grow':True}),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=m.MIN_FREE_BYTES)):
             with self.assertRaisesRegex(RuntimeError,'Insufficient'): m.storage_preflight(1)
     def test_plan_inventory_must_match(self):
         plan={'status':'compatible','add':{'vim':'1'},'remove':{}}

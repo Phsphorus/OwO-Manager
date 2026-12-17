@@ -894,7 +894,7 @@ def direct_package_preflight(targets=(),update=False):
     # Do not parse human output or infer a conflict from this command.
     storage_preflight()
     box('sudo','pacman','-Sy')
-    result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Sup','--needed','--print-format','%s',*(['--',*targets] if targets else [])],text=True,capture_output=True)
+    result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Sup','--quiet','--needed','--print-format','%s',*(['--',*targets] if targets else [])],text=True,capture_output=True)
     if result.returncode!=0:
         raise RuntimeError('Cannot estimate repository transaction; no package mutation started: '+(result.stderr or '').strip()[-500:])
     rows=result.stdout.splitlines()
@@ -1068,8 +1068,11 @@ def ntfs_mount(row):
 
 def growth_identity():
     guard()
+    if ISOLATED and not settings().get('image_backed'): return None
     root=STORAGE_ROOT.resolve(strict=True)
     graph=STORE.resolve(strict=True)
+    # Native directories are not exact image mountpoints.
+    if growth_mount(root).get('fstype')!='ext4': return None
     row=growth_mount(root,exact=True)
     if row.get('fstype')!='ext4' or row.get('uuid')!=UUID or row.get('fsroot')!='/' or 'rw' not in row.get('options','').split(','):
         return None
@@ -1077,7 +1080,7 @@ def growth_identity():
     if not isinstance(device,str) or not re.fullmatch(r'/dev/loop[0-9]+',device): return None
     graph_row=growth_mount(graph)
     mm=row.get('maj:min','')
-    if not re.fullmatch(r'[0-9]+:[0-9]+',mm) or graph_row.get('maj:min')!=mm or graph_row.get('uuid')!=UUID:
+    if not re.fullmatch(r'[0-9]+:[0-9]+',mm) or graph_row.get('maj:min')!=mm or graph_row.get('uuid')!=UUID or 'rw' not in graph_row.get('options','').split(','):
         raise RuntimeError('Offload graph is not on the verified loop filesystem')
     if (not ISOLATED and graph_row.get('fsroot')!='/Containers/storage') or (ISOLATED and graph_row.get('fsroot')!='/'):
         raise RuntimeError('Unexpected offload graph mount root')
@@ -1197,14 +1200,19 @@ try:
     if (cur.st_dev,cur.st_ino,cur.st_size)!=(st.st_dev,st.st_ino,st.st_size): fail('Backing file changed before allocation')
     # Allocate without rewriting existing bytes. On NTFS implementations
     # lacking fallocate, append only new bytes; never zero the live filesystem.
-    try: os.posix_fallocate(fd,old,target-old)
-    except OSError as e:
-        if e.errno not in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL): raise
-        pos=os.fstat(fd).st_size; block=b'\0'*(4*1024**2)
-        while pos<target:
-            n=os.pwrite(fd,block[:min(len(block),target-pos)],pos)
-            if n<=0: fail('Short backing-file write')
-            pos+=n
+    if remaining:
+        # An already enlarged live filesystem must never be zero-filled or
+        # reallocated by a retry. Only resume allocation before loop growth.
+        if int(cmd('/usr/bin/blockdev','--getsize64',device))>old:
+            fail('Loop capacity already increased but allocation is incomplete; inspect manually')
+        try: os.posix_fallocate(fd,old,target-old)
+        except OSError as e:
+            if e.errno not in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL): raise
+            pos=os.fstat(fd).st_size; block=b'\0'*(4*1024**2)
+            while pos<target:
+                n=os.pwrite(fd,block[:min(len(block),target-pos)],pos)
+                if n<=0: fail('Short backing-file write')
+                pos+=n
     os.fsync(fd); cur=os.fstat(fd)
     if cur.st_size!=target or cur.st_blocks*512-r['old_allocated']<target-old:
         fail('Backing extension is not fully allocated; image growth remains pending')
@@ -1242,7 +1250,8 @@ def execute_growth(record):
     record['state']='complete'; save_growth_record(record)
     print('[STORAGE] Image growth verified; available '+str(shutil.disk_usage(STORE).free//1024**2)+' MiB.',flush=True)
 
-def ensure_offload_capacity(required,preview=False):
+def ensure_offload_capacity(required,preview=False,manual=False):
+    if type(required) is not int or required<=0: raise RuntimeError('Invalid required capacity')
     guard()
     record=load_growth_record()
     if record and record['state']=='pending':
@@ -1254,7 +1263,7 @@ def ensure_offload_capacity(required,preview=False):
     if available>=required:
         if preview: print('[STORAGE] No expansion needed; '+str(available)+' bytes available.')
         return
-    if not settings()['auto_grow'] and not preview:
+    if not settings()['auto_grow'] and not preview and not manual:
         raise RuntimeError('Insufficient OwOffload space; automatic image growth disabled')
     identity=growth_identity()
     record=growth_plan(required,available,identity)
@@ -1268,11 +1277,11 @@ def ensure_offload_capacity(required,preview=False):
 def storage_preflight(extra=0):
     guard()
     if type(extra) is not int or extra<0: raise RuntimeError('Invalid storage estimate')
+    if shutil.disk_usage(STATE).free<MIN_STATE_BYTES: raise RuntimeError('Insufficient host space for transaction journal')
     required=MIN_FREE_BYTES+extra
     ensure_offload_capacity(required)
     fs=os.statvfs(STORE)
     if fs.f_files and fs.f_favail<1024: raise RuntimeError('OwOffload filesystem is low on free inodes')
-    if shutil.disk_usage(STATE).free<MIN_STATE_BYTES: raise RuntimeError('Insufficient host space for transaction journal')
 
 def pending_transactions(scope,ident):
     directory=transaction_dir()
@@ -2379,7 +2388,7 @@ def storage_command(args):
         fcntl.flock(lock,fcntl.LOCK_EX)
         scope=environment_scope()
         if args:
-            ensure_offload_capacity(int(args[1])*GIB,preview=len(args)==2); return
+            ensure_offload_capacity(int(args[1])*GIB,preview=len(args)==2,manual=len(args)==3); return
         storage_accounting(scope,environment_registry(scope),snapshot_registry(scope))
         record=load_growth_record()
         if record and record['state']=='pending': print('[WARN] Image growth pending; use owo storage grow 1 --apply to resume the recorded operation.')
@@ -2830,6 +2839,8 @@ def flatpak_command(args):
         raise RuntimeError('Specify one or more Flatpak application IDs')
     scope=flatpak_destination(data,host)
     print('[FLATPAK] Target: '+('Host' if host else 'OwOffload'),flush=True)
+    if not host:
+        activate_storage(data); storage_preflight()
     call('flatpak','install',scope,'flathub',*targets)
 
 def configure(args):
@@ -3057,6 +3068,12 @@ def doctor(args):
             report('Tracked packages',not missing,', '.join(missing) if missing else 'All present')
         except (RuntimeError,OSError,sp.CalledProcessError) as e:
             report('Package database',False,str(e)); return finish()
+        try:
+            resize=load_growth_record()
+            if resize and resize['state']=='pending':
+                report('Image growth',False,'Interrupted expansion; owo storage grow 1 --apply resumes the recorded target')
+        except (RuntimeError,OSError,ValueError) as e:
+            report('Image growth',False,str(e))
         if transaction_dir().exists():
             try:
                 scope=environment_scope(); envs=environment_registry(scope)
@@ -3220,7 +3237,7 @@ def main():
         args=[x for x in args if x not in ('--auto-isolate','--primary')]
         packages(args)
         if external_install_requested(args): raise RuntimeError('Placement flags require repository package names')
-    auto_isolate=explicit_auto or (action=='install' and not host and not explicit_primary and settings()['auto_isolate'] and args and all(valid(x) for x in args) and not external_install_requested(args) and not (set(args)&NTSYNC_TARGETS))
+    auto_isolate=explicit_auto or (action=='install' and not host and not explicit_primary and settings()['auto_isolate'] and not configured_checkpoint() and args and all(valid(x) for x in args) and not external_install_requested(args) and not (set(args)&NTSYNC_TARGETS))
     if host:
         if action=='search': call('pacman','-Ss','--',*args); return
         if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')

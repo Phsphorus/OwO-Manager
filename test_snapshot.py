@@ -35,7 +35,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse((m.STATE/'snapshots.json').exists())
         self.assertEqual(invoke.call_count,1)
     def test_low_space_refused(self):
-        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'call',side_effect=self.fake_call),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=1)),patch.object(m.sp,'run') as run:
+        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'call',side_effect=self.fake_call),patch.object(m,'storage_preflight',side_effect=RuntimeError('Insufficient free')),patch.object(m.sp,'run') as run:
             with self.assertRaisesRegex(RuntimeError,'Insufficient free'): m.create_snapshot(self.envs,self.data,'default')
         run.assert_not_called()
     def test_image_inventory_no_host_mounts(self):

@@ -18,6 +18,7 @@ class EnvironmentTests(unittest.TestCase):
             p=patch.object(m,k,v); p.start(); self.addCleanup(p.stop)
         self.data=m.environment_registry(self.scope)
         p=patch.object(m,'storage_preflight'); p.start(); self.addCleanup(p.stop)
+        p=patch.object(m,'direct_package_preflight'); p.start(); self.addCleanup(p.stop)
     def ready(self):
         self.data['environments']['audio']={'container':self.box,'container_id':self.ident,'state':'ready','packages':['vlc']}
     def test_empty_registry_does_not_create_or_adopt_containers(self):
@@ -67,7 +68,7 @@ class EnvironmentTests(unittest.TestCase):
         def box(*args): observed.append((m.BOX,args))
         with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'box',side_effect=box),patch.object(m,'ensure_ntsync') as ntsync,patch.object(m,'local_packages',return_value={'vlc','htop'}):
             m.install_in_environment(self.data,'audio',['htop'])
-        self.assertEqual(observed,[(self.box,('true',)),(self.box,('sudo','pacman','-Syu','--needed','--','htop'))])
+        self.assertEqual(observed,[(self.box,('true',)),(self.box,('sudo','pacman','-Su','--needed','--','htop'))])
         ntsync.assert_called_once_with(['htop'])
         self.assertEqual(m.BOX,'arch-apps')
         self.assertEqual(self.data['environments']['audio']['packages'],['htop','vlc'])
