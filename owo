@@ -3535,6 +3535,85 @@ def inspect_system_update():
     return report
 
 
+def update_inspection_projection(report):
+    """Validate diagnostic coverage and select stable fields for comparison.
+
+    A matching projection is not authorization and does not attest trust,
+    loaded config, mount state, or update path coverage.
+    """
+    def fingerprint(item):
+        if (not isinstance(item,dict) or item.get('status')!='observed' or
+                not re.fullmatch(r'[0-9a-f]{64}',str(item.get('sha256',''))) or
+                type(item.get('uid')) is not int or type(item.get('gid')) is not int or
+                type(item.get('size')) is not int or item['size']<0 or
+                not isinstance(item.get('mode'),str)):
+            raise ValueError('handler fingerprint unavailable')
+        return {k:item[k] for k in ('sha256','uid','gid','size','mode')}
+    if not isinstance(report,dict): raise ValueError('invalid inspection')
+    version=report.get('rauc_version')
+    if not isinstance(version,dict) or version.get('status')!='observed' or not isinstance(version.get('version'),str) or not version['version']:
+        raise ValueError('RAUC version unavailable')
+    svc=report.get('rauc_service')
+    if not isinstance(svc,dict) or svc.get('status')!='observed' or svc.get('exec_start_status')!='observed':
+        raise ValueError('RAUC service unavailable')
+    props=svc.get('properties')
+    paths=svc.get('exec_start_paths')
+    metadata=svc.get('exec_start_metadata')
+    if (not isinstance(props,dict) or props.get('LoadState')!='loaded' or
+            not isinstance(props.get('FragmentPath'),str) or not props['FragmentPath'].startswith('/') or
+            not isinstance(props.get('DropInPaths'),str) or not isinstance(paths,list) or not paths or
+            not all(isinstance(p,str) and p.startswith('/') for p in paths) or len(set(paths))!=len(paths) or
+            not isinstance(metadata,dict) or set(metadata)!=set(paths)):
+        raise ValueError('RAUC service metadata incomplete')
+    wrappers={p:fingerprint(metadata[p]) for p in paths}
+    candidates=report.get('candidate_configs')
+    if not isinstance(candidates,list) or not candidates: raise ValueError('RAUC configuration unavailable')
+    seen=set(); configs=[]; preinstall=False
+    for entry in candidates:
+        if not isinstance(entry,dict) or entry.get('status')!='parsed': raise ValueError('RAUC configuration unreadable')
+        path=entry.get('path'); digest=entry.get('config_sha256'); handlers=entry.get('handlers'); meta=entry.get('handler_metadata')
+        if (not isinstance(path,str) or not path.startswith('/') or path in seen or
+                not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}',digest) or
+                not isinstance(handlers,dict) or not isinstance(meta,dict) or set(handlers)!=set(meta) or
+                not all(isinstance(k,str) and isinstance(v,str) and v.startswith('/') for k,v in handlers.items())):
+            raise ValueError('RAUC configuration metadata incomplete')
+        seen.add(path); preinstall|='pre-install' in handlers
+        configs.append({'path':path,'sha256':digest,'handlers':handlers,
+                        'handler_metadata':{k:fingerprint(meta[k]) for k in handlers}})
+    if not preinstall: raise ValueError('pre-install handler unavailable')
+    return {'version':version['version'],'unit':{'fragment':props['FragmentPath'],
+            'dropins':props['DropInPaths'],'exec_paths':paths,'executables':wrappers},'configs':configs}
+
+
+def compare_update_inspections(baseline,current):
+    try:
+        old=update_inspection_projection(baseline)
+        new=update_inspection_projection(current)
+    except (ValueError,TypeError,KeyError) as e:
+        raise RuntimeError('Comparison denied: inspection incomplete or invalid: '+str(e)) from e
+    if old!=new: raise RuntimeError('Comparison denied: RAUC configuration or handler identity changed')
+    return {'comparison':'match','update_safety':'unknown',
+            'warning':'Diagnostic comparison only; does not authorize or block system updates.'}
+
+
+def load_update_inspection(path):
+    def unique_pairs(pairs):
+        result={}
+        for k,v in pairs:
+            if k in result: raise ValueError('duplicate JSON key')
+            result[k]=v
+        return result
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode): raise ValueError('not regular')
+            data=f.read(1024*1024+1)
+        if len(data)>1024*1024: raise ValueError('file too large')
+        return json.loads(data,object_pairs_hook=unique_pairs)
+    except (OSError,ValueError,UnicodeError) as e:
+        raise RuntimeError('Comparison denied: cannot read baseline: '+str(e)) from e
+
+
 def account_preflight(target):
     # This is an inventory, not permission to rename an account.
     import pwd, grp
@@ -3580,8 +3659,12 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
-        if sys.argv[2:]!=['inspect']: raise RuntimeError('Usage: owo system-update inspect')
-        print(json.dumps(inspect_system_update(),indent=2)); return
+        if sys.argv[2:]==['inspect']:
+            print(json.dumps(inspect_system_update(),indent=2)); return
+        if len(sys.argv)==4 and sys.argv[2]=='compare':
+            baseline=load_update_inspection(sys.argv[3])
+            print(json.dumps(compare_update_inspections(baseline,inspect_system_update()),indent=2)); return
+        raise RuntimeError('Usage: owo system-update inspect | compare BASELINE.json')
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
@@ -3662,7 +3745,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo doctor [--repair] | logs [N] | system-update inspect\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo doctor [--repair] | logs [N] | system-update inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
