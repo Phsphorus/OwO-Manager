@@ -28,6 +28,7 @@ class Journal:
         self.directory = Path(directory)
         self.path = self.directory / 'gate.json'
         self.lock_path = self.directory / 'gate.lock'
+        self._write_failed = False
 
     @contextmanager
     def locked(self):
@@ -55,9 +56,9 @@ class Journal:
                 raise ValueError('journal too large')
             data = json.loads(raw)
             if (not isinstance(data, dict) or set(data) != {'version','phase','transaction','error'}
-                    or data['version'] != 1 or isinstance(data['version'], bool)
+                    or type(data['version']) is not int or data['version'] != 1
                     or data['phase'] not in PHASES or not isinstance(data['transaction'], str)
-                    or not data['transaction'] or len(data['transaction']) > 128
+                    or not data['transaction'].strip() or len(data['transaction']) > 128
                     or not isinstance(data['error'], str) or len(data['error']) > 1024
                     or (data['phase'] == 'blocked' and not data['error'])
                     or (data['phase'] != 'blocked' and data['error'])):
@@ -69,10 +70,12 @@ class Journal:
     def _write(self, state):
         data = (json.dumps(state, sort_keys=True) + '\n').encode()
         name = None
+        fd = None
         try:
             fd, name = tempfile.mkstemp(prefix='.gate-', dir=self.directory)
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, 'wb') as f:
+                fd = None
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
@@ -84,8 +87,11 @@ class Journal:
             finally:
                 os.close(dfd)
         except OSError as exc:
+            self._write_failed = True
             raise JournalError(MESSAGE + ' Cannot persist journal: ' + str(exc)) from exc
         finally:
+            if fd is not None:
+                os.close(fd)
             if name is not None:
                 try:
                     os.unlink(name)
@@ -97,9 +103,11 @@ class Journal:
             return self._load()
 
     def begin(self, transaction):
+        self._check_write_health()
         if not isinstance(transaction, str) or not transaction.strip() or len(transaction) > 128:
             raise JournalError(MESSAGE + ' Invalid transaction ID')
         with self.locked():
+            self._check_write_health()
             try:
                 os.lstat(self.path)
             except FileNotFoundError:
@@ -109,7 +117,9 @@ class Journal:
             self._write({'version': 1, 'phase': 'preparing', 'transaction': transaction, 'error': ''})
 
     def advance(self, expected, target, checks=None):
+        self._check_write_health()
         with self.locked():
+            self._check_write_health()
             state = self._load()
             if state['phase'] != expected or TRANSITIONS.get(expected) != target:
                 raise JournalError(MESSAGE + ' Invalid state transition')
@@ -123,21 +133,29 @@ class Journal:
             return state
 
     def block(self, reason):
+        self._check_write_health()
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 1024:
             raise JournalError(MESSAGE + ' Invalid error description')
         with self.locked():
+            self._check_write_health()
             state = self._load()
-            if state['phase'] == 'complete':
-                raise JournalError(MESSAGE + ' Completed transaction cannot be changed')
+            if state['phase'] in ('blocked', 'complete'):
+                raise JournalError(MESSAGE + ' Terminal transaction cannot be changed')
             state.update(phase='blocked', error=reason)
             self._write(state)
             return state
 
     def recover_interrupted(self):
         """Fail closed on restart; a future implementation must verify boot identity."""
+        self._check_write_health()
         with self.locked():
+            self._check_write_health()
             state = self._load()
             if state['phase'] not in ('blocked', 'complete'):
                 state.update(phase='blocked', error='Interrupted transaction requires diagnosis')
                 self._write(state)
             return state
+
+    def _check_write_health(self):
+        if self._write_failed:
+            raise JournalError(MESSAGE + ' A previous journal write failed; restart and diagnose')
