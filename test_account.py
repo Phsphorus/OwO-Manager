@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ class AccountPreflightTests(unittest.TestCase):
     def test_inventory_reports_account_and_has_no_mutation(self):
         output = io.StringIO()
         with patch.object(owo.sp, 'run', side_effect=AssertionError('unexpected subprocess')), \
+             patch.object(owo, 'inspect_account_sessions', return_value={'status':'unavailable','visible_matches':None,'session_ids':[]}), \
              patch.object(owo, 'atomic_bytes', side_effect=AssertionError('unexpected write')), \
              contextlib.redirect_stdout(output):
             owo.account_preflight('Neamii')
@@ -31,6 +33,33 @@ class AccountPreflightTests(unittest.TestCase):
         self.assertEqual(report['current']['uid'], owo.os.getuid())
         self.assertIn('no rename', report['limitations'][0])
         self.assertIn('visible_account_processes', report)
+        self.assertIn('visible_login_sessions', report)
+
+    def test_session_inventory_reports_matching_uid_only(self):
+        data=json.dumps([{'uid':1000,'session':'2','user':'private'}, {'uid':1001,'session':'3'}])
+        with patch.object(owo.shutil,'which',return_value='/usr/bin/loginctl'), \
+             patch.object(owo.sp,'run',return_value=SimpleNamespace(returncode=0,stdout=data)) as run:
+            result=owo.inspect_account_sessions(1000)
+        self.assertEqual(result,{'status':'observed','visible_matches':1,'session_ids':['2']})
+        self.assertNotIn('private',str(result))
+        self.assertEqual(run.call_args.args[0],['/usr/bin/loginctl','--no-pager','--no-legend','--json=short','list-sessions'])
+
+    def test_session_query_failure_is_unknown_not_zero(self):
+        responses=[SimpleNamespace(returncode=1,stdout=''),
+                   SimpleNamespace(returncode=0,stdout='not json'),
+                   SimpleNamespace(returncode=0,stdout='[{"uid":"1000","session":"2"}]'),
+                   SimpleNamespace(returncode=0,stdout='[{"uid":1000}]')]
+        with patch.object(owo.shutil,'which',return_value='/usr/bin/loginctl'):
+            for response in responses:
+                with patch.object(owo.sp,'run',return_value=response):
+                    self.assertIsNone(owo.inspect_account_sessions(1000)['visible_matches'])
+            with patch.object(owo.sp,'run',side_effect=owo.sp.TimeoutExpired('loginctl',5)):
+                self.assertEqual(owo.inspect_account_sessions(1000)['status'],'unavailable')
+
+    def test_session_inventory_empty_is_only_an_observation(self):
+        with patch.object(owo.shutil,'which',return_value='/usr/bin/loginctl'), \
+             patch.object(owo.sp,'run',return_value=SimpleNamespace(returncode=0,stdout='[]')):
+            self.assertEqual(owo.inspect_account_sessions(1000)['visible_matches'],0)
 
     def test_process_inventory_checks_all_four_uids_and_hides_command_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
