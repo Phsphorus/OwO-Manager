@@ -76,6 +76,24 @@ class UpdateInspectTests(unittest.TestCase):
             with patch.object(owo.sp, 'run', side_effect=owo.sp.TimeoutExpired('systemctl', 5)):
                 self.assertEqual(owo.inspect_rauc_service()['status'], 'unavailable')
 
+    def test_handler_metadata_changes_when_content_changes(self):
+        self.config('etc/rauc/system.conf', '[handlers]\npre-install=/usr/lib/rauc/pre\n')
+        handler=self.config('usr/lib/rauc/pre', '#!/bin/sh\nexit 0\n')
+        first=owo.inspect_rauc_configs(self.root)['candidate_configs'][0]['handler_metadata']['pre-install']
+        handler.write_text('#!/bin/sh\nexit 1\n')
+        second=owo.inspect_rauc_configs(self.root)['candidate_configs'][0]['handler_metadata']['pre-install']
+        self.assertEqual(first['status'], 'observed')
+        self.assertNotEqual(first['sha256'],second['sha256'])
+        self.assertEqual(owo.inspect_rauc_configs(self.root)['update_safety'], 'unknown')
+
+    def test_handler_metadata_rejects_traversal_symlink_and_missing(self):
+        self.assertEqual(owo.inspect_rauc_handler(self.root, '/../../etc/passwd')['status'], 'unsupported_path')
+        self.assertEqual(owo.inspect_rauc_handler(self.root, '/bad\x00name')['status'], 'unsupported_path')
+        self.assertEqual(owo.inspect_rauc_handler(self.root, '/absent')['status'], 'missing')
+        link=self.root/'link'
+        link.symlink_to('/etc/passwd')
+        self.assertEqual(owo.inspect_rauc_handler(self.root, '/link')['status'], 'unreadable_or_symlink')
+
 
 if __name__ == '__main__':
     unittest.main()
