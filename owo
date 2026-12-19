@@ -3647,6 +3647,29 @@ def load_update_inspection(path):
         raise RuntimeError('Comparison denied: cannot read baseline: '+str(e)) from e
 
 
+def inspect_account_sessions(uid):
+    """Inventory logind sessions by UID; never terminate or modify them."""
+    if type(uid) is not int or uid<0: raise ValueError('Invalid UID')
+    program=shutil.which('loginctl')
+    if not program: return {'status':'unavailable','visible_matches':None,'session_ids':[]}
+    try:
+        result=sp.run([program,'--no-pager','--no-legend','--json=short','list-sessions'],
+                      capture_output=True,text=True,timeout=5,check=False)
+        if result.returncode!=0 or len(result.stdout)>1024*1024: raise ValueError('unavailable')
+        rows=json.loads(result.stdout)
+        if not isinstance(rows,list): raise ValueError('invalid session list')
+        matches=[]
+        for row in rows:
+            if (not isinstance(row,dict) or type(row.get('uid')) is not int or row['uid']<0 or
+                    not isinstance(row.get('session'),str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',row['session'])):
+                raise ValueError('invalid session record')
+            if row['uid']==uid: matches.append(row['session'])
+        if len(matches)!=len(set(matches)): raise ValueError('duplicate session')
+        return {'status':'observed','visible_matches':len(matches),'session_ids':sorted(matches)[:20]}
+    except (OSError,sp.TimeoutExpired,UnicodeError,ValueError,TypeError):
+        return {'status':'unavailable','visible_matches':None,'session_ids':[]}
+
+
 def scan_account_processes(uid,proc=Path('/proc')):
     """Observe visible process UIDs without reading commands or modifying state.
 
@@ -3708,9 +3731,10 @@ def account_preflight(target):
             'target':target,'target_exists':existing is not None,'primary_group':grp.getgrgid(current.pw_gid).gr_name,
             'subuid':mappings('/etc/subuid'),'subgid':mappings('/etc/subgid'),'sddm_autologin_entries':autologin,
             'visible_account_processes':scan_account_processes(current.pw_uid),
+            'visible_login_sessions':inspect_account_sessions(current.pw_uid),
             'limitations':['Inventory only: no rename, update hooks, or compatibility guarantee.',
                            'SDDM entries are not necessarily the effective configuration.',
-                           'Process visibility and timing are limited; an empty result does not prove quiescence.',
+                           'Process and session visibility and timing are limited; empty results do not prove quiescence.',
                            'Application paths, running sessions, update persistence and recovery require further checks.']}
     print(json.dumps(report,indent=2))
 
