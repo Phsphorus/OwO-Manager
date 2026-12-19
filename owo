@@ -5,7 +5,7 @@ from pathlib import Path
 import io, stat, tarfile, threading
 from contextlib import contextmanager
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
-VERSION = '3.0.0'
+VERSION = '3.1.0'
 REPO='Phsphorus/OwO-Manager'
 CONFIG=H/'.config/owo/config.json'
 EXE=H/'.local/bin/owo'
@@ -3413,7 +3413,7 @@ def logged_main():
 
 def main():
     global UUID
-    if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as deck on the host, not with sudo or inside Distrobox.')
+    if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     UUID=settings()['storage_uuid']
