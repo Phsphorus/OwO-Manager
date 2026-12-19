@@ -40,3 +40,20 @@ D-Bus observation alone is advisory; an update might start before an observer ac
 ## Current implementation
 
 The account preflight command is a read-only inventory and does not authorize a migration. It does not yet inspect effective SDDM precedence, all sessions, storage safety, account lifecycle or update hooks.
+
+## RAUC host pre-install handler: candidate discovered
+
+RAUC documents a system-side `[handlers] pre-install=` program. It is invoked once the bundle is mounted and the target group is selected, before installation; a failing or non-zero handler aborts installation. This is a promising synchronous denial point for transactions that actually use the configured RAUC service. It is not a guarantee that every privileged update method, other system configuration, or future SteamOS release goes through it.
+
+A historical SteamOS 3.5.5 report shows SteamOS already configured `/usr/lib/rauc/pre-install.sh` and `post-install.sh`. That is evidence for that reported build only; the effective SteamOS 3.9.8 configuration and invocation path remain unverified. A candidate must preserve Valve's existing pre-install behavior, arguments, environment, exit status and ordering. It must fail closed on a missing or changed original handler and must not introduce recursion. OwO must never silently overwrite the original.
+
+RAUC selects the first available system configuration from its configuration search path, and the service must be restarted to pick up changes. A copied `/etc/rauc/system.conf` can mask later system changes. SteamOS image changes and A/B slot transitions make safe preservation and reconciliation nontrivial. Do not install, modify, copy or restart any RAUC configuration in production based on this finding.
+
+A pre-install check cannot safely rename an actively logged-in account merely because RAUC called it. Preparation must happen earlier in a separate quiescent maintenance session. The handler may only permit a preprepared, validated transaction bound to the specific update and system state; stale, missing, unreadable or unrecognized state must deny. Authoritative transaction identity, concurrent requests, replay prevention, power failure and recovery behavior are still open design work.
+
+Validation gates: disposable SteamOS build matching the target; verify active config and service; normal Steam UI, CLI and direct RAUC invocations; fail/abort and original handler failure; preservation of post-install/bootloader/slots; updates, reboot, rollback and handler persistence. Also identify privileged bypasses and state their coverage explicitly. Until then no interception or update safety guarantee is implemented.
+
+References:
+- https://rauc.readthedocs.io/en/latest/using.html
+- https://rauc.readthedocs.io/en/stable/reference.html
+- https://github.com/ValveSoftware/SteamOS/issues/1206
