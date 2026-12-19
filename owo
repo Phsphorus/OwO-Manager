@@ -3647,6 +3647,44 @@ def load_update_inspection(path):
         raise RuntimeError('Comparison denied: cannot read baseline: '+str(e)) from e
 
 
+def inspect_legacy_mount_inventory(home,source=Path('/proc/self/mountinfo')):
+    """Read mount table entries only; do not stat targets or trigger automounts."""
+    if (not isinstance(home,str) or not home.startswith('/') or '\x00' in home or
+            '..' in Path(home).parts):
+        return {'status':'unavailable'}
+    base=Path(home)
+    targets={str(base/'.local/share/containers/storage'):'container_graph',
+             str(base/'.local/share/flatpak'):'user_flatpak',
+             '/var/mnt/Linux':'legacy_offload'}
+    def unescape(value):
+        replacements={'040':' ','011':'\t','012':'\n','134':'\\'}
+        if re.search(r'\\(?!040|011|012|134)',value): raise ValueError('invalid escape')
+        def replace(match):
+            code=match.group(1)
+            if code not in replacements: raise ValueError('unsupported mount escape')
+            return replacements[code]
+        return re.sub(r'\\([0-7]{3})',replace,value)
+    try:
+        with source.open('rb') as f: raw=f.read(4*1024*1024+1)
+        if not raw.strip() or len(raw)>4*1024*1024: raise ValueError('mount table empty or too large')
+        result={name:[] for name in targets.values()}
+        for line in raw.decode('utf-8').splitlines():
+            before,separator,after=line.partition(' - ')
+            left=before.split(); right=after.split()
+            if (not separator or len(left)<6 or len(right)<3 or
+                    not re.fullmatch(r'[0-9]+:[0-9]+',left[2])):
+                raise ValueError('invalid mount record')
+            mountpoint=unescape(left[4])
+            if mountpoint in targets:
+                result[targets[mountpoint]].append({'mountpoint':mountpoint,'filesystem':right[0],
+                    'device':left[2],'filesystem_root':unescape(left[3]),'mount_options':left[5]})
+        return {'status':'observed','targets':result,
+                'limitations':['Current process mount namespace only; absent entries do not prove storage is missing.',
+                               'Legacy paths only; isolated layouts, UUIDs, and backing devices are not verified.']}
+    except (OSError,UnicodeError,ValueError):
+        return {'status':'unavailable'}
+
+
 def inspect_account_sessions(uid):
     """Inventory logind sessions by UID; never terminate or modify them."""
     if type(uid) is not int or uid<0: raise ValueError('Invalid UID')
@@ -3782,6 +3820,9 @@ def assess_account_readiness(report):
                     reasons.append(label+' allocation evidence is invalid.')
                 elif count>0:
                     reasons.append(label+' has '+desc+'.')
+    mount_report=report.get('legacy_mount_inventory')
+    if not isinstance(mount_report,dict) or mount_report.get('status')!='observed':
+        reasons.append('Legacy storage mount inventory is unavailable; storage identity is unverified.')
     reasons.append('Offline migration and update recovery are not implemented or verified.')
     return {'decision':'blocked','reasons':reasons}
 
@@ -3823,6 +3864,7 @@ def account_preflight(target):
             'subgid_analysis':inspect_subid_allocations('/etc/subgid',current.pw_name,target,current.pw_uid),
             'visible_account_processes':scan_account_processes(current.pw_uid),
             'visible_login_sessions':inspect_account_sessions(current.pw_uid),
+            'legacy_mount_inventory':inspect_legacy_mount_inventory(current.pw_dir),
             'limitations':['Inventory only: no rename, update hooks, or compatibility guarantee.',
                            'SDDM entries are not necessarily the effective configuration.',
                            'Process and session visibility and timing are limited; empty results do not prove quiescence.',
