@@ -3697,6 +3697,41 @@ def scan_account_processes(uid,proc=Path('/proc')):
             'sample_pids':matched[:20]}
 
 
+def assess_account_readiness(report):
+    """Conservative diagnostic only: never authorize a migration."""
+    reasons=[]
+    if not isinstance(report,dict):
+        return {'decision':'blocked','reasons':['Account inventory is unavailable.',
+                'Offline migration and update recovery are not implemented or verified.']}
+    target=report.get('target_exists')
+    if target is True: reasons.append('Target account already exists.')
+    elif target is not False: reasons.append('Target account availability is unknown.')
+    for key,label in (('visible_account_processes','account processes'),('visible_login_sessions','login sessions')):
+        evidence=report.get(key)
+        if not isinstance(evidence,dict):
+            reasons.append('Visibility of '+label+' is unknown.'); continue
+        count=evidence.get('visible_matches')
+        status=evidence.get('status')
+        if type(count) is int and count>0:
+            reasons.append('Visible '+label+' exist.')
+        if status!='observed' or type(count) is not int or count<0:
+            reasons.append('Visibility of '+label+' is incomplete or unknown.')
+    for key,label in (('subuid','subordinate UID'),('subgid','subordinate GID')):
+        ranges=report.get(key)
+        current=report.get('current')
+        owners=({current.get('name'),str(current.get('uid'))} if isinstance(current,dict)
+                and isinstance(current.get('name'),str) and type(current.get('uid')) is int else set())
+        valid=(isinstance(ranges,list) and bool(ranges) and bool(owners) and
+               all(isinstance(item,dict) and isinstance(item.get('owner'),str) and item['owner'] in owners and
+                   type(item.get('start')) is int and 0<=item['start']<2**32 and
+                   type(item.get('count')) is int and item['count']>0 and item['start']+item['count']<=2**32
+                   for item in ranges))
+        if not valid:
+            reasons.append(label+' ranges are missing or unverified; inspect container requirements.')
+    reasons.append('Offline migration and update recovery are not implemented or verified.')
+    return {'decision':'blocked','reasons':reasons}
+
+
 def account_preflight(target):
     # This is an inventory, not permission to rename an account.
     import pwd, grp
@@ -3736,6 +3771,7 @@ def account_preflight(target):
                            'SDDM entries are not necessarily the effective configuration.',
                            'Process and session visibility and timing are limited; empty results do not prove quiescence.',
                            'Application paths, running sessions, update persistence and recovery require further checks.']}
+    report['migration_readiness']=assess_account_readiness(report)
     print(json.dumps(report,indent=2))
 
 
