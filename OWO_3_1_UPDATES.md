@@ -1,0 +1,42 @@
+# OwO 3.1: SteamOS update coordination
+
+Status: research and design. No update interception, account renaming, or recovery service is implemented by this document.
+
+## Objective
+
+Allow a managed account customization to survive supported SteamOS updates without losing access to the user's account, OwOffload, or container data. Preserve UID, GID, home, and subordinate ID ranges initially. Do not rename an account with live processes or sessions.
+
+## Evidence and limits
+
+The upstream atomupd-daemon provides the system D-Bus service com.steampowered.Atomupd1. Its StartUpdate handler authorizes a request and starts steamos-atomupd-client as a subprocess. The daemon is a long-lived D-Bus service: a systemd ExecStartPre hook would execute when the daemon starts, not before every update request. UpdateStatus signals report progress; they are observations, not a synchronous preparation gate. The upstream source is not proof of the exact behavior or unit names of every installed SteamOS build.
+
+The SteamOS RAUC update stages an image to an alternate slot; a full workflow must track staging, first boot, rollback to the previous slot, and update failure. Existing evidence does not establish a supported universal host pre-update hook. Do not assume RAUC bundle hooks are host-controlled or safe to replace.
+
+Sources:
+- https://github.com/evlaV/atomupd-daemon/blob/main/atomupd-daemon/au-atomupd1-impl.c
+- https://github.com/evlaV/atomupd-daemon/blob/main/atomupd-daemon/atomupd.service.in
+- https://github.com/evlaV/atomupd-daemon/blob/main/atomupd-daemon/com.steampowered.Atomupd1.xml
+- https://www.collabora.com/news-and-blog/news-and-events/steamos-3-6-how-the-steam-deck-atomic-updates-are-improving.html
+
+## Candidate approaches to verify
+
+1. Investigate an officially supported host pre-apply mechanism on the exact SteamOS release. It must gate every supported UI and CLI update path. Discover behavior before implementing.
+2. If no such hook exists, explore an explicit OwO-controlled maintenance workflow. A user-initiated update through OwO can serialize preparation, quiescence and the supported SteamOS update API. It cannot promise interception of Steam UI, direct root commands, or other callers without an independently verified enforcement mechanism.
+3. Independently investigate a root-owned early-boot reconciliation service before graphical login. Verify ordering, persistent storage, system update preservation, slot rollback, and failure recovery on disposable VMs. A boot hook alone cannot guarantee pre-update preparation.
+
+D-Bus observation alone is advisory; an update might start before an observer acts. Do not use polkit rules as transaction hooks, or assume they intercept root/direct RAUC paths. Do not modify Valve's updater, block updates, change polkit, or install hooks until the design and recovery have been validated.
+
+## Requirements before an account migration can be enabled
+
+- Record original and desired name, UID/GID, home, primary group and subordinate mappings; validate uniqueness and account policy, including uppercase support.
+- Identify system and user processes, lingering services and containers, and require a verified quiescent maintenance session. Never silently kill applications.
+- Preserve existing offload mount identities and Podman mappings; avoid storage migration. Check SDDM overrides, polkit, devkit and helper behavior without replacing unrelated settings.
+- Journal each transition durably using root-owned state independent of the account and use an exclusive lock. Avoid saving passwords, tokens or shadow contents in logs.
+- Check recovery access before mutation; implement explicit idempotent rollback and interrupted-state handling. Never assume two files can be changed atomically as a group.
+- Model no-update, failed staging, interrupted staging, reboot, first boot, rollback to the previous slot, incompatible new OS, and missing storage. Resume safely or stop with a recoverable actionable state.
+- Validate package updates and system startup with test doubles first, then disposable SteamOS VMs and failure injection. Record exact build and update entry points covered. Only then offer a test on a real workstation.
+- Surface supported and unsupported update paths. Do not claim automatic interception or compatibility without end-to-end evidence.
+
+## Current implementation
+
+The account preflight command is a read-only inventory and does not authorize a migration. It does not yet inspect effective SDDM precedence, all sessions, storage safety, account lifecycle or update hooks.
