@@ -3697,6 +3697,50 @@ def scan_account_processes(uid,proc=Path('/proc')):
             'sample_pids':matched[:20]}
 
 
+def analyze_subid_allocations(text,original,target,uid):
+    """Inspect file-based sub-ID allocations; never modify account databases."""
+    if (not isinstance(text,str) or not isinstance(original,str) or not original or
+            not isinstance(target,str) or not target or type(uid) is not int or uid<0):
+        return {'status':'unavailable'}
+    rows=[]; own_names={original,str(uid)}; target_count=0
+    for line in text.splitlines():
+        line=line.strip()
+        if not line or line.startswith('#'): continue
+        fields=line.split(':')
+        if (len(fields)!=3 or not fields[0] or not re.fullmatch(r'[0-9]+',fields[1]) or
+                not re.fullmatch(r'[0-9]+',fields[2]) or len(fields[1])>10 or len(fields[2])>10):
+            return {'status':'invalid'}
+        start=int(fields[1]); count=int(fields[2])
+        if start>=2**32 or count<=0 or start+count>2**32: return {'status':'invalid'}
+        owner=fields[0]
+        if owner==target and owner not in own_names: target_count+=1
+        rows.append((start,start+count,owner in own_names))
+        if len(rows)>4096: return {'status':'too_many_entries'}
+    rows.sort()
+    max_any=-1; max_own=-1; overlaps=0; owned=0
+    for start,end,is_own in rows:
+        if is_own:
+            owned+=1
+            if start<max_any: overlaps+=1
+            max_own=max(max_own,end)
+        elif start<max_own: overlaps+=1
+        max_any=max(max_any,end)
+    return {'status':'observed','owned_ranges':owned,'overlap_indicators':overlaps,
+            'target_named_entries':target_count,
+            'limitations':['File-only snapshot; NSS delegation, concurrent changes and other names resolving to the same UID are not verified.']}
+
+
+def inspect_subid_allocations(path,original,target,uid):
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode): return {'status':'unavailable'}
+            data=f.read(2*1024*1024+1)
+        if len(data)>2*1024*1024: return {'status':'too_large'}
+        return analyze_subid_allocations(data.decode('utf-8'),original,target,uid)
+    except (OSError,UnicodeError): return {'status':'unavailable'}
+
+
 def assess_account_readiness(report):
     """Conservative diagnostic only: never authorize a migration."""
     reasons=[]
@@ -3728,6 +3772,16 @@ def assess_account_readiness(report):
                    for item in ranges))
         if not valid:
             reasons.append(label+' ranges are missing or unverified; inspect container requirements.')
+        analysis=report.get(key+'_analysis')
+        if not isinstance(analysis,dict) or analysis.get('status')!='observed':
+            reasons.append(label+' allocation conflicts could not be checked.')
+        else:
+            for field,desc in (('overlap_indicators','overlapping allocations'),('target_named_entries','existing target-name allocations')):
+                count=analysis.get(field)
+                if type(count) is not int or count<0:
+                    reasons.append(label+' allocation evidence is invalid.')
+                elif count>0:
+                    reasons.append(label+' has '+desc+'.')
     reasons.append('Offline migration and update recovery are not implemented or verified.')
     return {'decision':'blocked','reasons':reasons}
 
@@ -3765,6 +3819,8 @@ def account_preflight(target):
     report={'current':{'name':current.pw_name,'uid':current.pw_uid,'gid':current.pw_gid,'home':current.pw_dir},
             'target':target,'target_exists':existing is not None,'primary_group':grp.getgrgid(current.pw_gid).gr_name,
             'subuid':mappings('/etc/subuid'),'subgid':mappings('/etc/subgid'),'sddm_autologin_entries':autologin,
+            'subuid_analysis':inspect_subid_allocations('/etc/subuid',current.pw_name,target,current.pw_uid),
+            'subgid_analysis':inspect_subid_allocations('/etc/subgid',current.pw_name,target,current.pw_uid),
             'visible_account_processes':scan_account_processes(current.pw_uid),
             'visible_login_sessions':inspect_account_sessions(current.pw_uid),
             'limitations':['Inventory only: no rename, update hooks, or compatibility guarantee.',
