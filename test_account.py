@@ -55,7 +55,9 @@ class AccountPreflightTests(unittest.TestCase):
                 'visible_account_processes':{'status':'observed','visible_matches':0},
                 'visible_login_sessions':{'status':'observed','visible_matches':0},
                 'subuid':[{'owner':'deck','start':100000,'count':65536}],
-                'subgid':[{'owner':'1000','start':100000,'count':65536}]}
+                'subgid':[{'owner':'1000','start':100000,'count':65536}],
+                'subuid_analysis':{'status':'observed','overlap_indicators':0,'target_named_entries':0},
+                'subgid_analysis':{'status':'observed','overlap_indicators':0,'target_named_entries':0}}
         result=owo.assess_account_readiness(report)
         self.assertEqual(result['decision'],'blocked')
         self.assertEqual(result['reasons'],['Offline migration and update recovery are not implemented or verified.'])
@@ -64,6 +66,36 @@ class AccountPreflightTests(unittest.TestCase):
         for value in (None,{},'invalid',{'target_exists':False,'subuid':[{'owner':[]}]}):
             with self.subTest(value=value):
                 self.assertEqual(owo.assess_account_readiness(value)['decision'],'blocked')
+
+    def test_subid_analysis_detects_overlap_and_target_entries(self):
+        text='deck:100000:65536\nother:150000:1000\nNeamii:400000:500\n'
+        result=owo.analyze_subid_allocations(text,'deck','Neamii',1000)
+        self.assertEqual(result['status'],'observed')
+        self.assertEqual(result['owned_ranges'],1)
+        self.assertEqual(result['overlap_indicators'],1)
+        self.assertEqual(result['target_named_entries'],1)
+
+    def test_subid_numeric_owner_and_touching_ranges(self):
+        result=owo.analyze_subid_allocations('1000:100000:65536\nother:165536:10\n','deck','Neamii',1000)
+        self.assertEqual(result['owned_ranges'],1)
+        self.assertEqual(result['overlap_indicators'],0)
+
+    def test_subid_bad_or_excessive_values_are_never_clear(self):
+        for text in ('deck:1:0','deck:4294967295:2','deck:1:x','deck:'+('9'*5000)+':1'):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(owo.analyze_subid_allocations(text,'deck','Neamii',1000)['status'],'invalid')
+
+    def test_subid_conflict_is_readiness_blocker(self):
+        report={'target_exists':False,'current':{'name':'deck','uid':1000},
+                'visible_account_processes':{'status':'observed','visible_matches':0},
+                'visible_login_sessions':{'status':'observed','visible_matches':0},
+                'subuid':[{'owner':'deck','start':100000,'count':65536}],
+                'subgid':[{'owner':'deck','start':100000,'count':65536}],
+                'subuid_analysis':{'status':'observed','overlap_indicators':1,'target_named_entries':0},
+                'subgid_analysis':{'status':'observed','overlap_indicators':0,'target_named_entries':1}}
+        result=owo.assess_account_readiness(report)
+        self.assertTrue(any('overlapping allocations' in r for r in result['reasons']))
+        self.assertTrue(any('target-name allocations' in r for r in result['reasons']))
 
     def test_session_inventory_reports_matching_uid_only(self):
         data=json.dumps([{'uid':1000,'session':'2','user':'private'}, {'uid':1001,'session':'3'}])
