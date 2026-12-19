@@ -94,6 +94,25 @@ class UpdateInspectTests(unittest.TestCase):
         link.symlink_to('/etc/passwd')
         self.assertEqual(owo.inspect_rauc_handler(self.root, '/link')['status'], 'unreadable_or_symlink')
 
+    def test_rauc_version_query_does_not_start_service(self):
+        with patch.object(owo.shutil, 'which', return_value='/usr/bin/rauc'), \
+             patch.object(owo.sp, 'run', return_value=SimpleNamespace(returncode=0,stdout='rauc 1.12\n')) as run:
+            result=owo.inspect_rauc_version()
+        self.assertEqual(result['version'],'rauc 1.12')
+        self.assertEqual(run.call_args.args[0],['/usr/bin/rauc','--version'])
+        self.assertEqual(run.call_args.kwargs['timeout'],5)
+
+    def test_rauc_version_missing_timeout_or_unexpected_output_is_unknown(self):
+        with patch.object(owo.shutil, 'which', return_value=None):
+            self.assertEqual(owo.inspect_rauc_version()['status'],'unavailable')
+        with patch.object(owo.shutil, 'which', return_value='/usr/bin/rauc'):
+            for response in (SimpleNamespace(returncode=1,stdout='rauc 1.12'),
+                             SimpleNamespace(returncode=0,stdout='untrusted\nextra lines')):
+                with patch.object(owo.sp, 'run', return_value=response):
+                    self.assertEqual(owo.inspect_rauc_version()['status'],'unavailable')
+            with patch.object(owo.sp, 'run', side_effect=owo.sp.TimeoutExpired('rauc',5)):
+                self.assertEqual(owo.inspect_rauc_version()['status'],'unavailable')
+
 
 if __name__ == '__main__':
     unittest.main()
