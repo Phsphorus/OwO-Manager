@@ -34,7 +34,38 @@ class AccountPreflightTests(unittest.TestCase):
         self.assertIn('no rename', report['limitations'][0])
         self.assertIn('visible_account_processes', report)
         self.assertIn('visible_login_sessions', report)
+        self.assertIn('legacy_mount_inventory', report)
         self.assertEqual(report['migration_readiness']['decision'],'blocked')
+
+    def test_mount_inventory_observes_stacked_mounts_without_triggering_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/'mountinfo'
+            source.write_text('10 1 0:42 / /home/deck/.local/share/containers/storage rw - autofs systemd rw\n'
+                              '11 1 7:0 /Containers /home/deck/.local/share/containers/storage rw - ext4 /dev/loop0 rw\n'
+                              '12 1 7:0 /Flatpak /home/deck/.local/share/flatpak rw - ext4 /dev/loop0 rw\n')
+            with patch.object(owo.sp,'run',side_effect=AssertionError('unexpected command')):
+                report=owo.inspect_legacy_mount_inventory('/home/deck',source)
+        self.assertEqual(report['status'],'observed')
+        self.assertEqual([x['filesystem'] for x in report['targets']['container_graph']],['autofs','ext4'])
+        self.assertEqual(report['targets']['user_flatpak'][0]['filesystem_root'],'/Flatpak')
+        self.assertEqual(report['targets']['legacy_offload'],[])
+        self.assertNotIn('/dev/loop0',str(report))
+
+    def test_mount_inventory_decodes_escaped_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/'mountinfo'
+            source.write_text(r'10 1 0:42 / /home/test\040user/.local/share/flatpak rw - ext4 /dev/x rw'+'\n')
+            report=owo.inspect_legacy_mount_inventory('/home/test user',source)
+        self.assertEqual(report['targets']['user_flatpak'][0]['mountpoint'],'/home/test user/.local/share/flatpak')
+
+    def test_mount_inventory_rejects_bad_or_missing_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/'mountinfo'
+            self.assertEqual(owo.inspect_legacy_mount_inventory('/home/deck',source)['status'],'unavailable')
+            source.write_text('not a mount record\n')
+            self.assertEqual(owo.inspect_legacy_mount_inventory('/home/deck',source)['status'],'unavailable')
+            source.write_text(r'10 1 0:42 / /bad\777path rw - ext4 x rw'+'\n')
+            self.assertEqual(owo.inspect_legacy_mount_inventory('/home/deck',source)['status'],'unavailable')
 
     def test_readiness_identifies_current_blockers(self):
         report={'target_exists':True,'current':{'name':'deck','uid':1000},
@@ -49,6 +80,7 @@ class AccountPreflightTests(unittest.TestCase):
         self.assertTrue(any('Visible login sessions exist' in x for x in result['reasons']))
         self.assertTrue(any('subordinate UID' in x for x in result['reasons']))
         self.assertTrue(any('subordinate GID' in x for x in result['reasons']))
+        self.assertTrue(any('storage mount inventory is unavailable' in x for x in result['reasons']))
 
     def test_even_complete_empty_observations_do_not_authorize_migration(self):
         report={'target_exists':False,'current':{'name':'deck','uid':1000},
@@ -56,6 +88,7 @@ class AccountPreflightTests(unittest.TestCase):
                 'visible_login_sessions':{'status':'observed','visible_matches':0},
                 'subuid':[{'owner':'deck','start':100000,'count':65536}],
                 'subgid':[{'owner':'1000','start':100000,'count':65536}],
+                'legacy_mount_inventory':{'status':'observed'},
                 'subuid_analysis':{'status':'observed','overlap_indicators':0,'target_named_entries':0},
                 'subgid_analysis':{'status':'observed','overlap_indicators':0,'target_named_entries':0}}
         result=owo.assess_account_readiness(report)
