@@ -10,6 +10,8 @@ from dataclasses import dataclass
 class Outcome:
     allowed: bool
     reason: str
+    stock_called: bool = False
+    stock_cleanup_verification_required: bool = False
 
 
 def evaluate(gate, stock):
@@ -23,7 +25,7 @@ def evaluate(gate, stock):
     try:
         code = stock()
     except Exception:
-        return Outcome(False, 'Original pre-install handler failed; update denied')
+        return Outcome(False, 'Original pre-install handler failed; update denied; verify cleanup',True,True)
     if type(code) is not int or code != 0:
-        return Outcome(False, 'Original pre-install handler returned failure; update denied')
-    return Outcome(True, 'Model checks passed; not authorization for a real update')
+        return Outcome(False, 'Original pre-install handler returned failure; update denied; verify cleanup',True,True)
+    return Outcome(True, 'Model checks passed; not authorization for a real update',True,True)
