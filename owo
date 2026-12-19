@@ -3524,6 +3524,17 @@ def inspect_rauc_configs(root=Path('/')):
 
 
 
+def inspect_system_update():
+    report=inspect_rauc_configs()
+    report['rauc_service']=inspect_rauc_service()
+    if report['rauc_service'].get('status')=='observed':
+        report['rauc_service']['exec_start_metadata']={
+            path:inspect_rauc_handler(Path('/'),path)
+            for path in report['rauc_service']['exec_start_paths']}
+    report['rauc_version']=inspect_rauc_version()
+    return report
+
+
 def account_preflight(target):
     # This is an inventory, not permission to rename an account.
     import pwd, grp
@@ -3570,10 +3581,7 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
         if sys.argv[2:]!=['inspect']: raise RuntimeError('Usage: owo system-update inspect')
-        report=inspect_rauc_configs()
-        report['rauc_service']=inspect_rauc_service()
-        report['rauc_version']=inspect_rauc_version()
-        print(json.dumps(report,indent=2)); return
+        print(json.dumps(inspect_system_update(),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
