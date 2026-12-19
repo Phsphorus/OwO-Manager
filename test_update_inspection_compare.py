@@ -59,6 +59,23 @@ class InspectionComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Comparison denied'): owo.compare_update_inspections(a,b)
             with self.assertRaisesRegex(RuntimeError,'Comparison denied'): owo.compare_update_inspections(b,b)
 
+    def test_reports_which_inspection_is_incomplete(self):
+        a=snapshot(); b=copy.deepcopy(a); b['rauc_version']['status']='unavailable'
+        with self.assertRaisesRegex(RuntimeError,'current inspection incomplete or invalid: RAUC version unavailable'):
+            owo.compare_update_inspections(a,b)
+        with self.assertRaisesRegex(RuntimeError,'baseline incomplete or invalid: RAUC version unavailable'):
+            owo.compare_update_inspections(b,a)
+
+    def test_reports_all_changed_categories(self):
+        a=snapshot(); b=copy.deepcopy(a)
+        b['rauc_version']['version']='rauc 1.16'
+        b['candidate_configs'][0]['config_sha256']='c'*64
+        b['rauc_service']['unit_file_metadata']['/usr/lib/systemd/system/rauc.service']['sha256']='d'*64
+        with self.assertRaises(RuntimeError) as caught: owo.compare_update_inspections(a,b)
+        message=str(caught.exception)
+        for category in ('RAUC version','systemd unit file identity','RAUC configuration or handler identity'):
+            self.assertIn(category,message)
+
     def test_inactive_to_active_does_not_create_false_change(self):
         a=snapshot(); b=copy.deepcopy(a)
         b['rauc_service']['properties']['ActiveState']='active'
