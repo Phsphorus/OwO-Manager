@@ -132,3 +132,12 @@ class Journal:
             state.update(phase='blocked', error=reason)
             self._write(state)
             return state
+
+    def recover_interrupted(self):
+        """Fail closed on restart; a future implementation must verify boot identity."""
+        with self.locked():
+            state = self._load()
+            if state['phase'] not in ('blocked', 'complete'):
+                state.update(phase='blocked', error='Interrupted transaction requires diagnosis')
+                self._write(state)
+            return state
