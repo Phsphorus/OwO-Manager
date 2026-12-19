@@ -3411,6 +3411,28 @@ def logged_main():
     operation_event(action,'complete',seconds=round(time.monotonic()-started,3)); return result
 
 
+def inspect_rauc_service():
+    """Query systemd metadata only; never start a service or call an updater."""
+    program=shutil.which('systemctl')
+    if not program: return {'status':'unavailable'}
+    fields=('LoadState','ActiveState','SubState','FragmentPath','DropInPaths')
+    try:
+        result=sp.run([program,'show','rauc.service','--no-pager',
+                       '--property='+','.join(fields)],capture_output=True,text=True,timeout=5,check=False)
+    except (OSError,sp.TimeoutExpired,UnicodeError):
+        return {'status':'unavailable'}
+    if result.returncode!=0 or len(result.stdout)>32768:
+        return {'status':'unavailable'}
+    values={}
+    for line in result.stdout.splitlines():
+        key,sep,value=line.partition('=')
+        if not sep or key not in fields or key in values:
+            return {'status':'unavailable'}
+        values[key]=value
+    if set(values)!=set(fields): return {'status':'unavailable'}
+    return {'status':'observed','unit':'rauc.service','properties':values}
+
+
 def inspect_rauc_configs(root=Path('/')):
     """Read candidate RAUC config files without starting the daemon or updater."""
     import configparser
@@ -3495,7 +3517,9 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
         if sys.argv[2:]!=['inspect']: raise RuntimeError('Usage: owo system-update inspect')
-        print(json.dumps(inspect_rauc_configs(),indent=2)); return
+        report=inspect_rauc_configs()
+        report['rauc_service']=inspect_rauc_service()
+        print(json.dumps(report,indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
