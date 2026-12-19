@@ -3411,6 +3411,20 @@ def logged_main():
     operation_event(action,'complete',seconds=round(time.monotonic()-started,3)); return result
 
 
+def inspect_rauc_version():
+    """Read the local RAUC executable version; do not contact its service."""
+    program=shutil.which('rauc')
+    if not program: return {'status':'unavailable'}
+    try:
+        result=sp.run([program,'--version'],capture_output=True,text=True,timeout=5,check=False)
+    except (OSError,sp.TimeoutExpired,UnicodeError):
+        return {'status':'unavailable'}
+    value=result.stdout.strip()
+    if result.returncode!=0 or len(value)>128 or not re.fullmatch(r'rauc\s+[A-Za-z0-9.+_~-]+',value):
+        return {'status':'unavailable'}
+    return {'status':'observed','version':value}
+
+
 def inspect_rauc_service():
     """Query systemd metadata only; never start a service or call an updater."""
     program=shutil.which('systemctl')
@@ -3553,6 +3567,7 @@ def main():
         if sys.argv[2:]!=['inspect']: raise RuntimeError('Usage: owo system-update inspect')
         report=inspect_rauc_configs()
         report['rauc_service']=inspect_rauc_service()
+        report['rauc_version']=inspect_rauc_version()
         print(json.dumps(report,indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
