@@ -34,6 +34,36 @@ class AccountPreflightTests(unittest.TestCase):
         self.assertIn('no rename', report['limitations'][0])
         self.assertIn('visible_account_processes', report)
         self.assertIn('visible_login_sessions', report)
+        self.assertEqual(report['migration_readiness']['decision'],'blocked')
+
+    def test_readiness_identifies_current_blockers(self):
+        report={'target_exists':True,'current':{'name':'deck','uid':1000},
+                'visible_account_processes':{'status':'incomplete','visible_matches':2},
+                'visible_login_sessions':{'status':'observed','visible_matches':1},
+                'subuid':None,'subgid':[]}
+        result=owo.assess_account_readiness(report)
+        self.assertEqual(result['decision'],'blocked')
+        self.assertTrue(any('Target account already exists' in x for x in result['reasons']))
+        self.assertTrue(any('Visible account processes exist' in x for x in result['reasons']))
+        self.assertTrue(any('Visibility of account processes is incomplete' in x for x in result['reasons']))
+        self.assertTrue(any('Visible login sessions exist' in x for x in result['reasons']))
+        self.assertTrue(any('subordinate UID' in x for x in result['reasons']))
+        self.assertTrue(any('subordinate GID' in x for x in result['reasons']))
+
+    def test_even_complete_empty_observations_do_not_authorize_migration(self):
+        report={'target_exists':False,'current':{'name':'deck','uid':1000},
+                'visible_account_processes':{'status':'observed','visible_matches':0},
+                'visible_login_sessions':{'status':'observed','visible_matches':0},
+                'subuid':[{'owner':'deck','start':100000,'count':65536}],
+                'subgid':[{'owner':'1000','start':100000,'count':65536}]}
+        result=owo.assess_account_readiness(report)
+        self.assertEqual(result['decision'],'blocked')
+        self.assertEqual(result['reasons'],['Offline migration and update recovery are not implemented or verified.'])
+
+    def test_invalid_evidence_remains_blocked(self):
+        for value in (None,{},'invalid',{'target_exists':False,'subuid':[{'owner':[]}]}):
+            with self.subTest(value=value):
+                self.assertEqual(owo.assess_account_readiness(value)['decision'],'blocked')
 
     def test_session_inventory_reports_matching_uid_only(self):
         data=json.dumps([{'uid':1000,'session':'2','user':'private'}, {'uid':1001,'session':'3'}])
