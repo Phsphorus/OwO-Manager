@@ -3558,13 +3558,13 @@ def update_inspection_projection(report):
     A matching projection is not authorization and does not attest trust,
     loaded config, mount state, or update path coverage.
     """
-    def fingerprint(item):
+    def fingerprint(item,kind):
         if (not isinstance(item,dict) or item.get('status')!='observed' or
                 not re.fullmatch(r'[0-9a-f]{64}',str(item.get('sha256',''))) or
                 type(item.get('uid')) is not int or type(item.get('gid')) is not int or
                 type(item.get('size')) is not int or item['size']<0 or
                 not isinstance(item.get('mode'),str)):
-            raise ValueError('handler fingerprint unavailable')
+            raise ValueError(kind+' fingerprint unavailable')
         return {k:item[k] for k in ('sha256','uid','gid','size','mode')}
     if not isinstance(report,dict): raise ValueError('invalid inspection')
     version=report.get('rauc_version')
@@ -3582,13 +3582,13 @@ def update_inspection_projection(report):
             not all(isinstance(p,str) and p.startswith('/') for p in paths) or len(set(paths))!=len(paths) or
             not isinstance(metadata,dict) or set(metadata)!=set(paths)):
         raise ValueError('RAUC service metadata incomplete')
-    wrappers={p:fingerprint(metadata[p]) for p in paths}
+    wrappers={p:fingerprint(metadata[p],'RAUC service executable') for p in paths}
     unit_metadata=svc.get('unit_file_metadata')
     unit_paths=rauc_unit_paths(props['FragmentPath'],props['DropInPaths'])
     if (svc.get('unit_file_status')!='observed' or not isinstance(unit_metadata,dict) or
             set(unit_metadata)!=set(unit_paths)):
         raise ValueError('systemd unit files unavailable')
-    unit_files={p:fingerprint(unit_metadata[p]) for p in unit_paths}
+    unit_files={p:fingerprint(unit_metadata[p],'systemd unit file') for p in unit_paths}
     candidates=report.get('candidate_configs')
     if not isinstance(candidates,list) or not candidates: raise ValueError('RAUC configuration unavailable')
     seen=set(); configs=[]; preinstall=False
@@ -3602,7 +3602,7 @@ def update_inspection_projection(report):
             raise ValueError('RAUC configuration metadata incomplete')
         seen.add(path); preinstall|='pre-install' in handlers
         configs.append({'path':path,'sha256':digest,'handlers':handlers,
-                        'handler_metadata':{k:fingerprint(meta[k]) for k in handlers}})
+                        'handler_metadata':{k:fingerprint(meta[k],'RAUC handler') for k in handlers}})
     if not preinstall: raise ValueError('pre-install handler unavailable')
     return {'version':version['version'],'unit':{'fragment':props['FragmentPath'],
             'dropins':props['DropInPaths'],'unit_files':unit_files,
@@ -3610,12 +3610,20 @@ def update_inspection_projection(report):
 
 
 def compare_update_inspections(baseline,current):
-    try:
-        old=update_inspection_projection(baseline)
-        new=update_inspection_projection(current)
-    except (ValueError,TypeError,KeyError) as e:
-        raise RuntimeError('Comparison denied: inspection incomplete or invalid: '+str(e)) from e
-    if old!=new: raise RuntimeError('Comparison denied: RAUC configuration or handler identity changed')
+    projections=[]
+    for label,inspection in (('baseline',baseline),('current inspection',current)):
+        try:
+            projections.append(update_inspection_projection(inspection))
+        except (ValueError,TypeError,KeyError) as e:
+            raise RuntimeError('Comparison denied: '+label+' incomplete or invalid: '+str(e)) from e
+    old,new=projections
+    changes=[]
+    if old['version']!=new['version']: changes.append('RAUC version')
+    if (old['unit']['fragment'],old['unit']['dropins'])!=(new['unit']['fragment'],new['unit']['dropins']): changes.append('systemd unit paths')
+    if old['unit']['unit_files']!=new['unit']['unit_files']: changes.append('systemd unit file identity')
+    if (old['unit']['exec_paths'],old['unit']['executables'])!=(new['unit']['exec_paths'],new['unit']['executables']): changes.append('RAUC service executable identity')
+    if old['configs']!=new['configs']: changes.append('RAUC configuration or handler identity')
+    if changes: raise RuntimeError('Comparison denied: changed '+', '.join(changes))
     return {'comparison':'match','update_safety':'unknown',
             'warning':'Diagnostic comparison only; does not authorize or block system updates.'}
 
