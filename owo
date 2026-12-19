@@ -3519,6 +3519,7 @@ def inspect_rauc_configs(root=Path('/')):
             'update_safety':'unknown',
             'limitations':['This is a read-only inventory, not an update authorization or a live-service inspection.',
                            'The running RAUC service may use an explicit or previously loaded configuration.',
+                           'SteamOS RAUC wrappers may select a custom config from their environment; this is not verified.',
                            'Handler metadata is diagnostic; parent symlinks, identity and trust are not verified.',
                            'Handler compatibility, configuration persistence and bypass paths are not verified.']}
 
