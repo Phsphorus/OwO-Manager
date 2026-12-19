@@ -2,6 +2,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import os
 from pathlib import Path
 from update_gate_journal import JournalError, REQUIRED
 from update_gate_session import GateSession
@@ -45,6 +46,27 @@ class SessionTests(unittest.TestCase):
         with GateSession(self.directory) as session:
             session.begin('x')
         with self.assertRaises(JournalError): session.advance('preparing', 'prepared', {})
+
+    def test_double_entry_does_not_leak_original_lease(self):
+        session = GateSession(self.directory)
+        with session:
+            with self.assertRaises(JournalError): session.__enter__()
+        with GateSession(self.directory): pass
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'fork required')
+    def test_forked_child_cannot_use_parent_session(self):
+        with GateSession(self.directory) as session:
+            session.begin('x')
+            child=os.fork()
+            if child==0:
+                try:
+                    session.advance('preparing','prepared',{k: True for k in REQUIRED})
+                except JournalError:
+                    os._exit(0)
+                os._exit(1)
+            _, status=os.waitpid(child,0)
+            self.assertEqual(os.waitstatus_to_exitcode(status),0)
+            self.assertEqual(session.status()['phase'],'preparing')
 
 
 if __name__ == '__main__':
