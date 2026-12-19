@@ -8,7 +8,10 @@ class RaucHandlerModelTests(unittest.TestCase):
         for result in (False, None, 1, 'yes'):
             with self.subTest(result=result):
                 stock = Mock(return_value=0)
-                self.assertFalse(evaluate(lambda: result, stock).allowed)
+                outcome=evaluate(lambda: result, stock)
+                self.assertFalse(outcome.allowed)
+                self.assertFalse(outcome.stock_called)
+                self.assertFalse(outcome.stock_cleanup_verification_required)
                 stock.assert_not_called()
 
     def test_gate_exception_denies(self):
@@ -20,15 +23,22 @@ class RaucHandlerModelTests(unittest.TestCase):
     def test_stock_failure_denies_and_runs_once(self):
         for value in (1, -1, None, False):
             stock = Mock(return_value=value)
-            self.assertFalse(evaluate(lambda: True, stock).allowed)
+            outcome=evaluate(lambda: True, stock)
+            self.assertFalse(outcome.allowed)
+            self.assertTrue(outcome.stock_called)
+            self.assertTrue(outcome.stock_cleanup_verification_required)
             stock.assert_called_once_with()
         stock = Mock(side_effect=OSError('missing'))
-        self.assertFalse(evaluate(lambda: True, stock).allowed)
+        outcome=evaluate(lambda: True, stock)
+        self.assertFalse(outcome.allowed)
+        self.assertTrue(outcome.stock_cleanup_verification_required)
         stock.assert_called_once_with()
 
     def test_both_pass_runs_stock_once(self):
         stock = Mock(return_value=0)
-        self.assertTrue(evaluate(lambda: True, stock).allowed)
+        outcome=evaluate(lambda: True, stock)
+        self.assertTrue(outcome.allowed)
+        self.assertTrue(outcome.stock_cleanup_verification_required)
         stock.assert_called_once_with()
 
 
