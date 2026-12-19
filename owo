@@ -3433,6 +3433,34 @@ def inspect_rauc_service():
     return {'status':'observed','unit':'rauc.service','properties':values}
 
 
+def inspect_rauc_handler(root, value):
+    """Collect diagnostic metadata, never execute a configured handler."""
+    from pathlib import PurePosixPath
+    path=PurePosixPath(value)
+    if not value or '\x00' in value or not path.is_absolute() or '..' in path.parts or any(c.isspace() for c in value):
+        return {'status':'unsupported_path'}
+    target=root / str(path).lstrip('/')
+    try:
+        fd=os.open(target,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            before=os.fstat(f.fileno())
+            if not stat.S_ISREG(before.st_mode): return {'status':'not_regular'}
+            if before.st_size>16*1024*1024: return {'status':'oversized'}
+            data=f.read(16*1024*1024+1)
+            after=os.fstat(f.fileno())
+        if (len(data)>16*1024*1024 or before.st_size!=len(data) or
+                (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=
+                (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)):
+            return {'status':'changed_during_read'}
+        return {'status':'observed','uid':before.st_uid,'gid':before.st_gid,
+                'mode':oct(stat.S_IMODE(before.st_mode)), 'size':before.st_size,
+                'sha256':hashlib.sha256(data).hexdigest()}
+    except FileNotFoundError:
+        return {'status':'missing'}
+    except OSError:
+        return {'status':'unreadable_or_symlink'}
+
+
 def inspect_rauc_configs(root=Path('/')):
     """Read candidate RAUC config files without starting the daemon or updater."""
     import configparser
@@ -3458,15 +3486,21 @@ def inspect_rauc_configs(root=Path('/')):
             parser=configparser.ConfigParser(interpolation=None,strict=True)
             parser.read_string(data.decode('utf-8'))
             handlers={}
+            handler_metadata={}
             for key in ('pre-install','post-install','bootloader-custom-backend'):
-                if parser.has_option('handlers',key): handlers[key]=parser.get('handlers',key,raw=True)
-            candidates.append({'path':display,'status':'parsed','handlers':handlers})
+                if parser.has_option('handlers',key):
+                    handlers[key]=parser.get('handlers',key,raw=True)
+                    handler_metadata[key]=inspect_rauc_handler(root,handlers[key])
+            candidates.append({'path':display,'status':'parsed','handlers':handlers,
+                               'config_sha256':hashlib.sha256(data).hexdigest(),
+                               'handler_metadata':handler_metadata})
         except (OSError,UnicodeError,ValueError,configparser.Error):
             candidates.append({'path':display,'status':'unreadable_or_invalid'})
     return {'candidate_configs':candidates,'enforcement_installed_by_inspection':False,
             'update_safety':'unknown',
             'limitations':['This is a read-only inventory, not an update authorization or a live-service inspection.',
                            'The running RAUC service may use an explicit or previously loaded configuration.',
+                           'Handler metadata is diagnostic; parent symlinks, identity and trust are not verified.',
                            'Handler compatibility, configuration persistence and bypass paths are not verified.']}
 
 
