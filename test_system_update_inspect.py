@@ -57,11 +57,14 @@ class UpdateInspectTests(unittest.TestCase):
 
     def test_service_query_is_read_only_and_reports_only_expected_properties(self):
         stdout = ('LoadState=loaded\nActiveState=inactive\nSubState=dead\n'
-                  'FragmentPath=/usr/lib/systemd/system/rauc.service\nDropInPaths=\n')
+                  'FragmentPath=/usr/lib/systemd/system/rauc.service\nDropInPaths=\n'
+                  'ExecStart={ path=/usr/lib/rauc/rauc-override.sh ; argv[]=/usr/lib/rauc/rauc-override.sh --password=secret ; ignore_errors=no }\n')
         with patch.object(owo.shutil, 'which', return_value='/usr/bin/systemctl'), \
              patch.object(owo.sp, 'run', return_value=SimpleNamespace(returncode=0, stdout=stdout)) as run:
             result = owo.inspect_rauc_service()
         self.assertEqual(result['properties']['ActiveState'], 'inactive')
+        self.assertEqual(result['exec_start_paths'], ['/usr/lib/rauc/rauc-override.sh'])
+        self.assertNotIn('secret',str(result))
         self.assertEqual(run.call_args.args[0][1:3], ['show','rauc.service'])
         self.assertEqual(run.call_args.kwargs['timeout'], 5)
 
@@ -101,6 +104,13 @@ class UpdateInspectTests(unittest.TestCase):
         self.assertEqual(result['version'],'rauc 1.12')
         self.assertEqual(run.call_args.args[0],['/usr/bin/rauc','--version'])
         self.assertEqual(run.call_args.kwargs['timeout'],5)
+
+    def test_empty_execstart_is_unknown(self):
+        stdout=('LoadState=loaded\nActiveState=inactive\nSubState=dead\n'
+                'FragmentPath=/usr/lib/systemd/system/rauc.service\nDropInPaths=\nExecStart=\n')
+        with patch.object(owo.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             patch.object(owo.sp, 'run', return_value=SimpleNamespace(returncode=0,stdout=stdout)):
+            self.assertEqual(owo.inspect_rauc_service()['exec_start_status'], 'unknown')
 
     def test_rauc_version_missing_timeout_or_unexpected_output_is_unknown(self):
         with patch.object(owo.shutil, 'which', return_value=None):
