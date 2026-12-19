@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -53,6 +54,27 @@ class UpdateInspectTests(unittest.TestCase):
         p.symlink_to('/etc/passwd')
         result = owo.inspect_rauc_configs(self.root)
         self.assertEqual(result['candidate_configs'][0]['status'], 'not_regular_or_symlink')
+
+    def test_service_query_is_read_only_and_reports_only_expected_properties(self):
+        stdout = ('LoadState=loaded\nActiveState=inactive\nSubState=dead\n'
+                  'FragmentPath=/usr/lib/systemd/system/rauc.service\nDropInPaths=\n')
+        with patch.object(owo.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             patch.object(owo.sp, 'run', return_value=SimpleNamespace(returncode=0, stdout=stdout)) as run:
+            result = owo.inspect_rauc_service()
+        self.assertEqual(result['properties']['ActiveState'], 'inactive')
+        self.assertEqual(run.call_args.args[0][1:3], ['show','rauc.service'])
+        self.assertEqual(run.call_args.kwargs['timeout'], 5)
+
+    def test_service_failure_timeout_and_invalid_data_are_unknown(self):
+        responses = [SimpleNamespace(returncode=1,stdout=''),
+                     SimpleNamespace(returncode=0,stdout='LoadState=loaded\n'),
+                     SimpleNamespace(returncode=0,stdout='x' * 32769)]
+        with patch.object(owo.shutil, 'which', return_value='/usr/bin/systemctl'):
+            for response in responses:
+                with patch.object(owo.sp, 'run', return_value=response):
+                    self.assertEqual(owo.inspect_rauc_service()['status'], 'unavailable')
+            with patch.object(owo.sp, 'run', side_effect=owo.sp.TimeoutExpired('systemctl', 5)):
+                self.assertEqual(owo.inspect_rauc_service()['status'], 'unavailable')
 
 
 if __name__ == '__main__':
