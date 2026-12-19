@@ -15,11 +15,14 @@ loader.exec_module(owo)
 def snapshot():
     fp={'status':'observed','sha256':'a'*64,'uid':0,'gid':0,'size':13,'mode':'0o755'}
     wrapper='/usr/lib/rauc/rauc-override.sh'
+    unit='/usr/lib/systemd/system/rauc.service'
+    dropin='/usr/lib/systemd/system/rauc.service.d/override.conf'
     return {'rauc_version':{'status':'observed','version':'rauc 1.15.2'},
             'rauc_service':{'status':'observed','exec_start_status':'observed',
                 'exec_start_paths':[wrapper],'exec_start_metadata':{wrapper:fp},
+                'unit_file_status':'observed','unit_file_metadata':{unit:copy.deepcopy(fp),dropin:copy.deepcopy(fp)},
                 'properties':{'LoadState':'loaded','ActiveState':'inactive','SubState':'dead',
-                              'FragmentPath':'/usr/lib/systemd/system/rauc.service','DropInPaths':'/usr/lib/systemd/system/rauc.service.d/override.conf'}},
+                              'FragmentPath':unit,'DropInPaths':dropin}},
             'candidate_configs':[{'path':'/etc/rauc/system.conf','status':'parsed','config_sha256':'b'*64,
                 'handlers':{'pre-install':'/usr/lib/rauc/pre-install.sh'},'handler_metadata':{'pre-install':copy.deepcopy(fp)}}]}
 
@@ -36,6 +39,7 @@ class InspectionComparisonTests(unittest.TestCase):
         a=snapshot()
         changes=[lambda x:x['candidate_configs'][0].__setitem__('config_sha256','c'*64),
                  lambda x:x['candidate_configs'][0]['handler_metadata']['pre-install'].__setitem__('sha256','d'*64),
+                 lambda x:x['rauc_service']['unit_file_metadata']['/usr/lib/systemd/system/rauc.service.d/override.conf'].__setitem__('sha256','e'*64),
                  lambda x:x['rauc_service']['properties'].__setitem__('DropInPaths','/etc/systemd/system/new.conf'),
                  lambda x:x['rauc_version'].__setitem__('version','rauc 1.16')]
         for change in changes:
@@ -48,6 +52,7 @@ class InspectionComparisonTests(unittest.TestCase):
                    lambda x:x['candidate_configs'][0]['handler_metadata']['pre-install'].__setitem__('status','missing'),
                    lambda x:x['rauc_service'].__setitem__('exec_start_paths',[]),
                    lambda x:x['rauc_service'].__setitem__('status','unavailable'),
+                   lambda x:x['rauc_service']['unit_file_metadata'].clear(),
                    lambda x:x['rauc_version'].__setitem__('status','unavailable')]
         for mutate in mutations:
             b=copy.deepcopy(a); mutate(b)
