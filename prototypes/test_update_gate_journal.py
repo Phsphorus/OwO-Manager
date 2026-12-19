@@ -3,6 +3,8 @@ import os
 import tempfile
 import threading
 import unittest
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 from update_gate_journal import Journal, JournalError, REQUIRED
@@ -63,6 +65,14 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(JournalError): self.j.advance('preparing','applying')
         self.j.path.write_text(json.dumps({'version': True, 'phase': 'prepared', 'transaction': 'x', 'error': ''}))
         with self.assertRaises(JournalError): self.j.status()
+
+    def test_process_abrupt_exit_restart_is_blocked(self):
+        source = 'from update_gate_journal import Journal; import os,sys; Journal(sys.argv[1]).begin("crash"); os._exit(17)'
+        child = subprocess.run([sys.executable, '-c', source, self.tmp.name],
+                               cwd=Path(__file__).parent, check=False)
+        self.assertEqual(child.returncode, 17)
+        self.assertEqual(Journal(self.tmp.name).recover_interrupted()['phase'], 'blocked')
+        with self.assertRaises(JournalError): self.j.advance('preparing', 'prepared', self.ok)
 
 
 if __name__ == '__main__':
