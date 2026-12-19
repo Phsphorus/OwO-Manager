@@ -57,3 +57,11 @@ References:
 - https://rauc.readthedocs.io/en/latest/using.html
 - https://rauc.readthedocs.io/en/stable/reference.html
 - https://github.com/ValveSoftware/SteamOS/issues/1206
+
+## SteamOS 3.9.8 observed scripts
+
+A user's read-only inventory of SteamOS build 20261208.2 reported RAUC 1.15.2-1.1 and steamos-customizations-jupiter 3.9.20261021.1-1. Its systemd override starts `/usr/lib/rauc/rauc-override.sh`. The wrapper determines the boot slot and can pass an explicit RAUC configuration when `STEAMOS_CUSTOM_RAUC_CONF` is set; its environment may also set a custom store path. Consequently, a comparison of default candidate files is not evidence of the actual configuration used by a future update.
+
+The supplied stock pre-install script removes update-reboot markers and stops active systemd timers, recording them under `/run/rauc/active-timers`. The supplied post-install script attempts to start the recorded timers, updates the inactive slot's boot and var state, and performs the var synchronization. A failure or interruption after the stock pre-install handler begins can therefore leave side effects even if the update fails. Do not assume that post-install will always run, and do not automatically restart timers without a separately verified recovery design.
+
+The post-install script reformats and syncs the inactive slot's var partition. A future persistent OwO journal needs verified placement and lifecycle across slot sync, boot, rollback and disk failure; merely choosing a path under /var does not establish persistence. Stock behavior, its error handling and existing environment must remain intact. Do not install a wrapper or modify RAUC configuration based on this observation alone.
