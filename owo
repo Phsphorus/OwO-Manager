@@ -3411,11 +3411,53 @@ def logged_main():
     operation_event(action,'complete',seconds=round(time.monotonic()-started,3)); return result
 
 
+def account_preflight(target):
+    # This is an inventory, not permission to rename an account.
+    import pwd, grp
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}',target):
+        raise RuntimeError('Invalid account name; use 1-32 letters, digits, underscores or hyphens, starting with a letter or underscore')
+    current=pwd.getpwuid(os.getuid())
+    try: existing=pwd.getpwnam(target)
+    except KeyError: existing=None
+    def mappings(path):
+        try:
+            rows=Path(path).read_text().splitlines()
+        except OSError:
+            return None
+        found=[]
+        for row in rows:
+            fields=row.split(':')
+            if len(fields)==3 and fields[0] in (current.pw_name,str(current.pw_uid)) and fields[1].isdigit() and fields[2].isdigit():
+                found.append({'owner':fields[0],'start':int(fields[1]),'count':int(fields[2])})
+        return found
+    autologin=[]
+    for directory in ('/usr/lib/sddm/sddm.conf.d','/etc/sddm.conf.d'):
+        for path in sorted(Path(directory).glob('*.conf')):
+            try:
+                section=''
+                for line in path.read_text().splitlines():
+                    line=line.strip()
+                    if line.startswith('[') and line.endswith(']'): section=line[1:-1].strip().lower()
+                    elif section=='autologin' and re.match(r'^User\s*=',line,re.I):
+                        autologin.append({'file':str(path),'user':line.split('=',1)[1].strip()})
+            except OSError: autologin.append({'file':str(path),'error':'unreadable'})
+    report={'current':{'name':current.pw_name,'uid':current.pw_uid,'gid':current.pw_gid,'home':current.pw_dir},
+            'target':target,'target_exists':existing is not None,'primary_group':grp.getgrgid(current.pw_gid).gr_name,
+            'subuid':mappings('/etc/subuid'),'subgid':mappings('/etc/subgid'),'sddm_autologin_entries':autologin,
+            'limitations':['Inventory only: no rename, update hooks, or compatibility guarantee.',
+                           'SDDM entries are not necessarily the effective configuration.',
+                           'Application paths, running sessions, update persistence and recovery require further checks.']}
+    print(json.dumps(report,indent=2))
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
+    if len(sys.argv)>1 and sys.argv[1]=='account':
+        if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
+        account_preflight(sys.argv[3]); return
     UUID=settings()['storage_uuid']
     action,*args=sys.argv[1:] or (['setup'] if not UUID and sys.stdin.isatty() else ['help'])
     action={'uninstall':'remove','-S':'install','-R':'remove','-Ss':'search','-Syu':'update','-h':'help','--help':'help'}.get(action,action)
