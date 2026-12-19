@@ -14,8 +14,11 @@ class GateSession:
     def __init__(self, directory):
         self.journal = Journal(directory)
         self.fd = None
+        self.owner_pid = None
 
     def __enter__(self):
+        if self.fd is not None:
+            raise JournalError(MESSAGE + ' Coordinator session is already open')
         try:
             self.fd = os.open(self.journal.directory / 'session.lock',
                               os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
@@ -31,6 +34,7 @@ class GateSession:
                 pass
             else:
                 self.journal.recover_interrupted()
+            self.owner_pid = os.getpid()
             return self
         except BaseException:
             self.close()
@@ -40,13 +44,14 @@ class GateSession:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+            self.owner_pid = None
 
     def __exit__(self, exc_type, exc, traceback):
         self.close()
 
     def _require_open(self):
-        if self.fd is None:
-            raise JournalError(MESSAGE + ' Coordinator session is closed')
+        if self.fd is None or self.owner_pid != os.getpid():
+            raise JournalError(MESSAGE + ' Coordinator session is closed or belongs to another process')
 
     def begin(self, transaction):
         self._require_open()
