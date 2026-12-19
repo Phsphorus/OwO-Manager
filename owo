@@ -3429,7 +3429,7 @@ def inspect_rauc_service():
     """Query systemd metadata only; never start a service or call an updater."""
     program=shutil.which('systemctl')
     if not program: return {'status':'unavailable'}
-    fields=('LoadState','ActiveState','SubState','FragmentPath','DropInPaths')
+    fields=('LoadState','ActiveState','SubState','FragmentPath','DropInPaths','ExecStart')
     try:
         result=sp.run([program,'show','rauc.service','--no-pager',
                        '--property='+','.join(fields)],capture_output=True,text=True,timeout=5,check=False)
@@ -3444,7 +3444,12 @@ def inspect_rauc_service():
             return {'status':'unavailable'}
         values[key]=value
     if set(values)!=set(fields): return {'status':'unavailable'}
-    return {'status':'observed','unit':'rauc.service','properties':values}
+    # ExecStart may contain credentials in its arguments. Report only paths,
+    # never the raw command or argument values. Parsing is diagnostic only.
+    command=values.pop('ExecStart')
+    paths=re.findall(r'(?:^|\}\s*)\{\s*path=(/[^\s;{}]+)\s*;',command)
+    return {'status':'observed','unit':'rauc.service','properties':values,
+            'exec_start_paths':paths,'exec_start_status':'observed' if paths else 'unknown'}
 
 
 def inspect_rauc_handler(root, value):
