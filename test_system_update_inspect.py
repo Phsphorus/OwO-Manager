@@ -31,6 +31,7 @@ class UpdateInspectTests(unittest.TestCase):
         self.assertEqual(result['candidate_configs'], [])
         self.assertEqual(result['update_safety'], 'unknown')
         self.assertFalse(result['enforcement_installed_by_inspection'])
+        self.assertTrue(any('custom config' in limitation for limitation in result['limitations']))
 
     def test_reports_candidate_files_in_search_order_without_unrelated_values(self):
         self.config('usr/lib/rauc/system.conf', '[handlers]\npre-install=/usr/lib/stock\n')
