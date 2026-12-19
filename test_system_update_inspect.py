@@ -123,6 +123,17 @@ class UpdateInspectTests(unittest.TestCase):
             with patch.object(owo.sp, 'run', side_effect=owo.sp.TimeoutExpired('rauc',5)):
                 self.assertEqual(owo.inspect_rauc_version()['status'],'unavailable')
 
+    def test_service_wrapper_metadata_is_observed_without_execution(self):
+        service={'status':'observed','exec_start_paths':['/usr/lib/rauc/rauc-override.sh']}
+        with patch.object(owo, 'inspect_rauc_configs', return_value={'update_safety':'unknown'}), \
+             patch.object(owo, 'inspect_rauc_service', return_value=service), \
+             patch.object(owo, 'inspect_rauc_version', return_value={'status':'unavailable'}), \
+             patch.object(owo, 'inspect_rauc_handler', return_value={'status':'observed','sha256':'abc'}) as inspect:
+            result=owo.inspect_system_update()
+        inspect.assert_called_once_with(Path('/'),'/usr/lib/rauc/rauc-override.sh')
+        self.assertEqual(result['rauc_service']['exec_start_metadata']['/usr/lib/rauc/rauc-override.sh']['sha256'],'abc')
+        self.assertEqual(result['update_safety'],'unknown')
+
 
 if __name__ == '__main__':
     unittest.main()
