@@ -64,6 +64,9 @@ The updater accepts only a higher stable `vMAJOR.MINOR.PATCH` GitHub Release fro
 
 `owo self-update nightly` explicitly downloads `owo` from the current `main` commit, even when `auto-update` is off. It pins the commit before fetching the file, verifies its Git blob hash, validates the repository identifier, Python syntax and version, refuses lower versions, and supports changed source with an unchanged version number. It uses the same atomic replacement and `owo.previous` backup as stable updates. `owo self-update` (or `owo self-update stable`) still selects published stable releases. Nightly updates never change the auto-update setting and are never automatically selected; use `owo config auto-update off` to prevent stable updates replacing your development copy. Both channels trust GitHub and HTTPS, not independent cryptographic signatures. Nightly source may be less tested than a release.
 
+The nightly build includes `owo system-update self-test`. It runs a simulated update coordinator against temporary on-disk journals, covering successful staging, a rejected safety check, a failing fake handler, and interruption recovery. It reports the simulated event histories and removes the temporary files. This is a development test only: it does not intercept or block real SteamOS updates, install a RAUC hook, rename an account, or verify that an update or account migration is safe. `owo system-update inspect` and `owo account preflight NEW_NAME` provide read-only inventories.
+
+
 Users upgrading from 2.3 or 2.4 need to install the new manager once from a reviewed checkout with `bash install.sh --dev` before the nightly command is available. This preserves the existing configuration and explicitly disables automatic stable updates.
 
 ### Diagnostics and local logs

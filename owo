@@ -3878,18 +3878,407 @@ def account_preflight(target):
     print(json.dumps(report,indent=2))
 
 
+
+# Isolated update simulation, adapted from the reviewed prototypes.
+# It is not installed as a RAUC handler and cannot authorize a real update.
+import secrets
+class SimulationJournalError(RuntimeError): pass
+SimulationMESSAGE = 'Simulation denied: a simulated safety check failed.'
+SimulationREQUIRED = frozenset({'account', 'storage', 'recovery', 'update_path', 'quiescence'})
+SimulationTRANSITIONS = {'preparing':'prepared','prepared':'applying','applying':'awaiting_boot',
+                         'awaiting_boot':'verifying','verifying':'complete'}
+
+class SimulationStateError(RuntimeError):
+    pass
+
+
+def Simulationopen_trusted_directory(root_fd,components,expected_uid):
+    """Open existing directories beneath a caller-supplied trusted root fd.
+
+    This does not verify mount identity or protect against privileged actors.
+    No directory is created. The caller must close the returned fd.
+    """
+    if (type(expected_uid) is not int or expected_uid<0 or
+            not isinstance(components,(list,tuple)) or not 1<=len(components)<=64):
+        raise SimulationStateError('Invalid state path')
+    for part in components:
+        if (not isinstance(part,str) or not part or part in ('.','..') or
+                '/' in part or '\x00' in part or len(os.fsencode(part))>255):
+            raise SimulationStateError('Invalid state path component')
+    def validate(fd,final=False):
+        info=os.fstat(fd); mode=stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=expected_uid or info.st_nlink==0 or
+                mode & 0o7022 or (final and mode!=0o700)):
+            raise SimulationStateError('Unsafe state path ownership or permissions')
+        return info
+    current=None
+    try:
+        current=os.dup(root_fd)
+        validate(current)
+        for index,part in enumerate(components):
+            named=os.stat(part,dir_fd=current,follow_symlinks=False)
+            fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=current)
+            try:
+                opened=validate(fd,final=index==len(components)-1)
+                if (named.st_dev,named.st_ino)!=(opened.st_dev,opened.st_ino):
+                    raise SimulationStateError('State path changed while opening')
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(current); current=fd
+        result=current; current=None
+        return result
+    except OSError as exc:
+        raise SimulationStateError('State path is unavailable or unsafe') from exc
+    finally:
+        if current is not None: os.close(current)
+
+
+class SimulationSecureState:
+    def __init__(self, directory_fd, expected_uid):
+        if type(expected_uid) is not int or expected_uid<0:
+            raise SimulationStateError('Invalid expected owner')
+        self.directory_fd=os.dup(directory_fd)
+        self.expected_uid=expected_uid
+        self.lock_fd=None
+        self.owner_pid=None
+        self.poisoned=False
+        try:
+            self._check_directory()
+        except BaseException:
+            os.close(self.directory_fd)
+            self.directory_fd=None
+            raise
+
+    def _check_directory(self):
+        if self.directory_fd is None: raise SimulationStateError('State directory is closed')
+        info=os.fstat(self.directory_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=self.expected_uid or
+                stat.S_IMODE(info.st_mode)!=0o700 or info.st_nlink==0):
+            raise SimulationStateError('State directory ownership or permissions are unsafe')
+
+    def _check_file(self, fd):
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=self.expected_uid or
+                stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1):
+            raise SimulationStateError('State file ownership or permissions are unsafe')
+        return info
+
+    def _check_lock_identity(self, fd):
+        locked=self._check_file(fd)
+        try:
+            named=os.stat('session.lock',dir_fd=self.directory_fd,follow_symlinks=False)
+        except OSError as exc:
+            raise SimulationStateError('State lock path is unavailable') from exc
+        if (not stat.S_ISREG(named.st_mode) or named.st_uid!=self.expected_uid or
+                stat.S_IMODE(named.st_mode)!=0o600 or named.st_nlink!=1 or
+                (named.st_dev,named.st_ino)!=(locked.st_dev,locked.st_ino)):
+            raise SimulationStateError('State lock path has changed')
+
+    def lock(self):
+        self._check_directory()
+        if self.lock_fd is not None: raise SimulationStateError('State already locked')
+        flags=os.O_RDWR|os.O_CREAT|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK
+        fd=None
+        try:
+            fd=os.open('session.lock',flags,0o600,dir_fd=self.directory_fd)
+            self._check_file(fd)
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self._check_lock_identity(fd)
+            self.lock_fd=fd
+            self.owner_pid=os.getpid()
+            fd=None
+        except OSError as exc:
+            raise SimulationStateError('State lock unavailable') from exc
+        finally:
+            if fd is not None: os.close(fd)
+
+    def _ready(self):
+        self._check_directory()
+        if self.poisoned: raise SimulationStateError('A prior state write failed; recovery required')
+        if self.lock_fd is None or self.owner_pid!=os.getpid():
+            raise SimulationStateError('State lock not held by this process')
+        self._check_lock_identity(self.lock_fd)
+
+    def read(self):
+        self._ready()
+        try:
+            fd=os.open('gate.json',os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK,
+                       dir_fd=self.directory_fd)
+            with os.fdopen(fd,'rb') as f:
+                before=self._check_file(f.fileno())
+                data=f.read(65537)
+                after=self._check_file(f.fileno())
+            if (len(data)>65536 or len(data)!=before.st_size or
+                (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=
+                (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)):
+                raise SimulationStateError('State changed during read or is too large')
+            return data
+        except OSError as exc:
+            raise SimulationStateError('State is unavailable') from exc
+
+    def write(self,data):
+        self._ready()
+        if not isinstance(data,bytes) or len(data)>65536:
+            raise SimulationStateError('Invalid state data')
+        temp=None
+        fd=None
+        try:
+            try:
+                old=os.open('gate.json',os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK,
+                            dir_fd=self.directory_fd)
+            except FileNotFoundError:
+                pass
+            else:
+                try: self._check_file(old)
+                finally: os.close(old)
+            temp='.gate-'+secrets.token_hex(16)
+            fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC|os.O_NOFOLLOW,
+                       0o600,dir_fd=self.directory_fd)
+            os.fchmod(fd,0o600)
+            self._check_file(fd)
+            remaining=memoryview(data)
+            while remaining:
+                count=os.write(fd,remaining)
+                if count<=0: raise OSError('short state write')
+                remaining=remaining[count:]
+            os.fsync(fd)
+            os.close(fd); fd=None
+            os.replace(temp,'gate.json',src_dir_fd=self.directory_fd,dst_dir_fd=self.directory_fd)
+            temp=None
+            os.fsync(self.directory_fd)
+        except (OSError,SimulationStateError) as exc:
+            self.poisoned=True
+            raise SimulationStateError('State write failed; recovery required') from exc
+        finally:
+            if fd is not None: os.close(fd)
+            if temp is not None:
+                try: os.unlink(temp,dir_fd=self.directory_fd)
+                except OSError: pass
+
+    def close(self):
+        if self.lock_fd is not None:
+            os.close(self.lock_fd); self.lock_fd=None; self.owner_pid=None
+        if self.directory_fd is not None:
+            os.close(self.directory_fd); self.directory_fd=None
+
+
+SimulationEVENT_PHASE={'initialized':'idle','started':'preparing','prepared':'prepared',
+             'applying':'applying','staged':'awaiting_boot','verifying':'verifying',
+             'completed':'complete','blocked':'blocked'}
+SimulationPHASE_EVENT={v:k for k,v in SimulationEVENT_PHASE.items()}
+SimulationERROR_CODES={'checks_failed','operation_failed','handler_failed','handler_exception','staging_unknown','interrupted'}
+
+
+def Simulationinitialize_for_test(directory_fd,expected_uid):
+    """Create a test fixture only. It is not trusted production provisioning."""
+    try: state=SimulationSecureState(directory_fd,expected_uid)
+    except (OSError,SimulationStateError) as exc: raise SimulationJournalError(SimulationMESSAGE+' Unsafe fixture directory') from exc
+    try:
+        state.lock()
+        try: os.stat('gate.json',dir_fd=state.directory_fd,follow_symlinks=False)
+        except FileNotFoundError: pass
+        else: raise SimulationJournalError(SimulationMESSAGE+' Existing state cannot be replaced')
+        initial={'version':2,'phase':'idle','transaction':'','error_code':'',
+                 'events':[{'seq':1,'event':'initialized'}]}
+        state.write((json.dumps(initial,sort_keys=True)+'\n').encode())
+    except (OSError,SimulationStateError) as exc:
+        raise SimulationJournalError(SimulationMESSAGE+' Fixture initialization failed') from exc
+    finally: state.close()
+
+
+class SimulationAuditJournal:
+    def __init__(self,directory_fd,expected_uid):
+        try: self.state=SimulationSecureState(directory_fd,expected_uid)
+        except (OSError,SimulationStateError) as exc: raise SimulationJournalError(SimulationMESSAGE+' Unsafe state directory') from exc
+
+    def __enter__(self):
+        try:
+            self.state.lock()
+            value=self.status()
+            if value['phase'] not in ('idle','blocked','complete'):
+                self._append(value,'blocked','interrupted')
+            return self
+        except SimulationStateError as exc:
+            self.state.close()
+            raise SimulationJournalError(SimulationMESSAGE+' State lock unavailable') from exc
+        except BaseException:
+            self.state.close()
+            raise
+
+    def __exit__(self,exc_type,exc,tb): self.state.close()
+
+    def status(self):
+        def unique(pairs):
+            result={}
+            for key,value in pairs:
+                if key in result: raise ValueError('duplicate key')
+                result[key]=value
+            return result
+        try:
+            value=json.loads(self.state.read(),object_pairs_hook=unique)
+            if (not isinstance(value,dict) or set(value)!={'version','phase','transaction','error_code','events'} or
+                    type(value['version']) is not int or value['version']!=2 or
+                    not isinstance(value['phase'],str) or value['phase'] not in SimulationPHASE_EVENT or
+                    not isinstance(value['transaction'],str) or not isinstance(value['error_code'],str)):
+                raise ValueError('invalid state schema')
+            events=value['events']
+            if not isinstance(events,list) or not 1<=len(events)<=32: raise ValueError('invalid history length')
+            previous=None
+            for index,entry in enumerate(events):
+                if (not isinstance(entry,dict) or set(entry)!={'seq','event'} or
+                        type(entry['seq']) is not int or entry['seq']!=index+1 or
+                        not isinstance(entry['event'],str) or entry['event'] not in SimulationEVENT_PHASE):
+                    raise ValueError('invalid history entry')
+                phase=SimulationEVENT_PHASE[entry['event']]
+                if index==0:
+                    if phase!='idle': raise ValueError('missing initialization')
+                elif phase=='preparing':
+                    if previous!='idle': raise ValueError('invalid transition')
+                elif phase=='blocked':
+                    if previous in ('idle','blocked','complete'): raise ValueError('invalid transition')
+                elif SimulationTRANSITIONS.get(previous)!=phase:
+                    raise ValueError('invalid transition')
+                previous=phase
+            if previous!=value['phase']: raise ValueError('state and history differ')
+            if value['phase']=='idle':
+                if value['transaction']!='' or value['error_code']!='': raise ValueError('invalid idle state')
+            else:
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',value['transaction']):
+                    raise ValueError('invalid transaction')
+                if value['phase']=='blocked':
+                    if value['error_code'] not in SimulationERROR_CODES: raise ValueError('invalid error code')
+                elif value['error_code']!='': raise ValueError('unexpected error code')
+            return value
+        except (SimulationStateError,ValueError,TypeError,KeyError,UnicodeError) as exc:
+            raise SimulationJournalError(SimulationMESSAGE+' State or event history is missing or invalid') from exc
+
+    def _append(self,value,phase,error_code=''):
+        if len(value['events'])>=32: raise SimulationJournalError(SimulationMESSAGE+' Event capacity reached')
+        value['phase']=phase; value['error_code']=error_code
+        value['events'].append({'seq':len(value['events'])+1,'event':SimulationPHASE_EVENT[phase]})
+        try: self.state.write((json.dumps(value,sort_keys=True)+'\n').encode())
+        except (OSError,SimulationStateError,ValueError) as exc: raise SimulationJournalError(SimulationMESSAGE+' Cannot persist state and event') from exc
+        return value
+
+    def begin(self,transaction):
+        if not isinstance(transaction,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',transaction):
+            raise SimulationJournalError(SimulationMESSAGE+' Invalid transaction')
+        value=self.status()
+        if value['phase']!='idle': raise SimulationJournalError(SimulationMESSAGE+' Existing state requires inspection')
+        value['transaction']=transaction
+        self._append(value,'preparing')
+
+    def advance(self,expected,target,checks=None):
+        value=self.status()
+        if value['phase']!=expected or SimulationTRANSITIONS.get(expected)!=target:
+            raise SimulationJournalError(SimulationMESSAGE+' Invalid state transition')
+        if target in ('prepared','complete') and (not isinstance(checks,dict) or
+                any(checks.get(k) is not True for k in SimulationREQUIRED)):
+            self._append(value,'blocked','checks_failed')
+            raise SimulationJournalError(SimulationMESSAGE+' Required checks failed or are missing')
+        return self._append(value,target)
+
+    def block(self,reason):
+        if not isinstance(reason,str) or not reason.strip() or len(reason)>1024:
+            raise SimulationJournalError(SimulationMESSAGE+' Invalid error description')
+        value=self.status()
+        if value['phase'] in ('idle','blocked','complete'):
+            raise SimulationJournalError(SimulationMESSAGE+' Terminal state cannot be changed')
+        # Classify known test paths, never persist arbitrary exception strings.
+        code='operation_failed'
+        if reason=='Simulated stock handler failed; cleanup verification required': code='handler_failed'
+        elif reason.startswith('Simulated stock handler raised '): code='handler_exception'
+        elif reason=='Simulated update failed or its result is unknown; cleanup verification required': code='staging_unknown'
+        return self._append(value,'blocked',code)
+
+
+class SimulationCoordinator:
+    def __init__(self, session):
+        self.session = session
+
+    def prepare_and_start(self, transaction, checks, fake_stock_handler):
+        self.session.begin(transaction)
+        # Failure to persist or validate must stop before the side effect.
+        self.session.advance('preparing', 'prepared', checks)
+        self.session.advance('prepared', 'applying')
+        try:
+            result = fake_stock_handler()
+        except Exception as error:
+            # Do not put exception text or callback arguments in persistent logs.
+            self.session.block('Simulated stock handler raised ' + type(error).__name__ + '; cleanup verification required')
+            raise SimulationJournalError(SimulationMESSAGE + ' Stock handler failed; verify cleanup.') from error
+        if type(result) is not int or result != 0:
+            self.session.block('Simulated stock handler failed; cleanup verification required')
+            raise SimulationJournalError(SimulationMESSAGE + ' Stock handler failed; verify cleanup.')
+        # A successful pre-install does NOT mean the update succeeded.
+        return self.session.status()
+
+    def observe_staging(self, succeeded):
+        if succeeded is not True:
+            self.session.block('Simulated update failed or its result is unknown; cleanup verification required')
+            raise SimulationJournalError(SimulationMESSAGE + ' Update failed or result unknown; verify cleanup.')
+        return self.session.advance('applying', 'awaiting_boot')
+
+
+def system_update_self_test():
+    """Exercise the coordinator and persistent journal using fake operations only."""
+    outcomes=[]
+    with tempfile.TemporaryDirectory(prefix='owo-update-self-test-') as root:
+        for scenario in ('success','checks_failed','handler_failed','interrupted'):
+            directory=Path(root)/scenario
+            directory.mkdir(mode=0o700)
+            fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:
+                simulation_checks={name:True for name in SimulationREQUIRED}
+                calls=[]
+                initialize=Simulationinitialize_for_test
+                initialize(fd,os.getuid())
+                with SimulationAuditJournal(fd,os.getuid()) as journal:
+                    coordinator=SimulationCoordinator(journal)
+                    if scenario=='checks_failed': simulation_checks['storage']=False
+                    def fake_handler():
+                        calls.append('fake')
+                        return 1 if scenario=='handler_failed' else 0
+                    try:
+                        coordinator.prepare_and_start('self-test-'+scenario,simulation_checks,fake_handler)
+                        if scenario=='success': coordinator.observe_staging(True)
+                    except SimulationJournalError:
+                        if scenario not in ('checks_failed','handler_failed'): raise
+                    state=journal.status()
+                if scenario=='interrupted':
+                    with SimulationAuditJournal(fd,os.getuid()) as journal:
+                        state=journal.status()
+                expected={'success':('awaiting_boot','',1),
+                          'checks_failed':('blocked','checks_failed',0),
+                          'handler_failed':('blocked','handler_failed',1),
+                          'interrupted':('blocked','interrupted',1)}[scenario]
+                observed=(state['phase'],state['error_code'],len(calls))
+                if observed!=expected:
+                    raise RuntimeError('Update self-test failed: '+scenario+' observed '+repr(observed))
+                outcomes.append({'scenario':scenario,'phase':state['phase'],
+                                 'error_code':state['error_code'],'events':[e['event'] for e in state['events']],
+                                 'fake_handler_calls':len(calls)})
+            finally:
+                os.close(fd)
+    print(json.dumps({'result':'passed','simulation_only':True,
+                      'real_update_blocking_enabled':False,
+                      'account_changes_enabled':False,'scenarios':outcomes},indent=2))
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
+        if sys.argv[2:]==['self-test']:
+            system_update_self_test(); return
         if sys.argv[2:]==['inspect']:
             print(json.dumps(inspect_system_update(),indent=2)); return
         if len(sys.argv)==4 and sys.argv[2]=='compare':
             baseline=load_update_inspection(sys.argv[3])
             print(json.dumps(compare_update_inspections(baseline,inspect_system_update()),indent=2)); return
-        raise RuntimeError('Usage: owo system-update inspect | compare BASELINE.json')
+        raise RuntimeError('Usage: owo system-update self-test | inspect | compare BASELINE.json')
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
@@ -3970,7 +4359,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo doctor [--repair] | logs [N] | system-update inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo doctor [--repair] | logs [N] | system-update self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
