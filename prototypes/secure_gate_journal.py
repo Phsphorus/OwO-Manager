@@ -9,6 +9,21 @@ from secure_update_state import SecureState,StateError
 from update_gate_journal import JournalError,MESSAGE,PHASES,REQUIRED,TRANSITIONS
 
 
+def initialize_for_test(directory_fd,expected_uid):
+    """Create test fixture state only; cannot establish production trust."""
+    try: state=SecureState(directory_fd,expected_uid)
+    except (StateError,OSError) as exc: raise JournalError(MESSAGE+' Unsafe test directory') from exc
+    try:
+        state.lock()
+        try: os.stat('gate.json',dir_fd=state.directory_fd,follow_symlinks=False)
+        except FileNotFoundError: pass
+        else: raise JournalError(MESSAGE+' Existing state must not be replaced')
+        state.write(b'{"version":1,"phase":"idle","transaction":"","error":""}\n')
+    except (StateError,OSError) as exc:
+        raise JournalError(MESSAGE+' Cannot initialize test state') from exc
+    finally: state.close()
+
+
 class SecureJournal:
     def __init__(self,directory_fd,expected_uid):
         try: self.state=SecureState(directory_fd,expected_uid)
@@ -17,11 +32,11 @@ class SecureJournal:
     def __enter__(self):
         try:
             self.state.lock()
-            if self._exists():
-                current=self.status()
-                if current['phase'] not in ('blocked','complete'):
-                    current.update(phase='blocked',error='Interrupted transaction requires diagnosis')
-                    self._write(current)
+            if not self._exists(): raise JournalError(MESSAGE+' State missing; diagnosis required')
+            current=self.status()
+            if current['phase'] not in ('idle','blocked','complete'):
+                current.update(phase='blocked',error='Interrupted transaction requires diagnosis')
+                self._write(current)
             return self
         except StateError as exc:
             self.state.close()
@@ -56,8 +71,10 @@ class SecureJournal:
             value=json.loads(self.state.read(),object_pairs_hook=unique)
             if (not isinstance(value,dict) or set(value)!={'version','phase','transaction','error'} or
                 type(value['version']) is not int or value['version']!=1 or
-                not isinstance(value['phase'],str) or value['phase'] not in PHASES or
-                not isinstance(value['transaction'],str) or not value['transaction'].strip() or len(value['transaction'])>128 or
+                not isinstance(value['phase'],str) or value['phase'] not in PHASES|{'idle'} or
+                not isinstance(value['transaction'],str) or len(value['transaction'])>128 or
+                (value['phase']=='idle' and value['transaction']!='') or
+                (value['phase']!='idle' and not value['transaction'].strip()) or
                 not isinstance(value['error'],str) or len(value['error'])>1024 or
                 (value['phase']=='blocked' and not value['error']) or
                 (value['phase']!='blocked' and value['error'])):
@@ -69,7 +86,7 @@ class SecureJournal:
     def begin(self,transaction):
         if not isinstance(transaction,str) or not transaction.strip() or len(transaction)>128:
             raise JournalError(MESSAGE+' Invalid transaction')
-        if self._exists(): raise JournalError(MESSAGE+' Existing state requires inspection')
+        if self.status()['phase']!='idle': raise JournalError(MESSAGE+' Existing state requires inspection')
         self._write({'version':1,'phase':'preparing','transaction':transaction,'error':''})
 
     def advance(self,expected,target,checks=None):
@@ -89,7 +106,7 @@ class SecureJournal:
         if not isinstance(reason,str) or not reason.strip() or len(reason)>1024:
             raise JournalError(MESSAGE+' Invalid error description')
         state=self.status()
-        if state['phase'] in ('blocked','complete'):
+        if state['phase'] in ('idle','blocked','complete'):
             raise JournalError(MESSAGE+' Terminal state cannot be changed')
         state.update(phase='blocked',error=reason)
         self._write(state)

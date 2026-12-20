@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
-from secure_gate_journal import SecureJournal
+from secure_gate_journal import SecureJournal,initialize_for_test
 from update_coordinator_model import Coordinator
 from update_gate_journal import JournalError,REQUIRED
 
@@ -16,6 +16,7 @@ class SecureJournalTests(unittest.TestCase):
         self.root=Path(self.tmp.name)
         self.fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY); self.addCleanup(os.close,self.fd)
         self.checks={k:True for k in REQUIRED}
+        initialize_for_test(self.fd,os.getuid())
 
     def journal(self): return SecureJournal(self.fd,os.getuid())
 
@@ -61,6 +62,25 @@ class SecureJournalTests(unittest.TestCase):
         with self.journal():
             with self.assertRaises(JournalError):
                 with self.journal(): pass
+
+    def test_missing_state_is_never_implicitly_reinitialized(self):
+        (self.root/'gate.json').unlink()
+        with self.assertRaisesRegex(JournalError,'State missing'):
+            with self.journal(): pass
+        self.assertFalse((self.root/'gate.json').exists())
+
+    def test_test_initializer_refuses_overwrite(self):
+        before=(self.root/'gate.json').read_bytes()
+        with self.assertRaises(JournalError): initialize_for_test(self.fd,os.getuid())
+        self.assertEqual((self.root/'gate.json').read_bytes(),before)
+
+    def test_deleted_inflight_state_cannot_start_another_transaction(self):
+        with self.journal() as journal:
+            journal.begin('tx')
+            (self.root/'gate.json').unlink()
+            with self.assertRaises(JournalError): journal.begin('other')
+        with self.assertRaises(JournalError):
+            with self.journal(): pass
 
 
 if __name__=='__main__': unittest.main()
