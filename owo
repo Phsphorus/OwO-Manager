@@ -471,7 +471,7 @@ def status():
         print('Automatic manager updates:',settings()['auto_update'])
         call('df','-h',STORAGE_ROOT)
         call('podman','ps','-a')
-        print('Native host helper:', 'available' if Path(HOST).is_file() else 'not installed (optional)')
+        print('Native host helper:', 'visible; execution requires sudo' if Path(HOST).is_file() else 'not verified; may be root-only')
         if settings().get('flatpak_configured'): flatpak_command(['status'])
         return
     bad=[]
@@ -3376,9 +3376,14 @@ def doctor(args):
         report('Registered desktop launchers',not missing_apps,', '.join(missing_apps) if missing_apps else 'Present')
         if not ISOLATED:
             p=H/'.local/bin/pkg'; report('Legacy command',p.is_symlink() and p.resolve()==EXE.resolve(),'pkg compatibility symlink')
-        if not ISOLATED and Path(HOST).is_file():
-            result=sp.run(['systemctl','is-active','pkg-host-restore.timer'],capture_output=True,text=True)
-            report('Native host restore timer',result.returncode==0,result.stdout.strip() or 'inactive; inspect with systemctl status pkg-host-restore.timer')
+        if not ISOLATED and shutil.which('systemctl'):
+            try:
+                unit=sp.run(['systemctl','show','pkg-host-restore.timer','--property=LoadState','--value'],capture_output=True,text=True,timeout=5)
+                if unit.returncode==0 and unit.stdout.strip()=='loaded':
+                    result=sp.run(['systemctl','is-active','pkg-host-restore.timer'],capture_output=True,text=True,timeout=5)
+                    report('Native host restore timer',result.returncode==0,result.stdout.strip() or 'inactive; inspect with systemctl status pkg-host-restore.timer')
+            except (OSError,sp.TimeoutExpired):
+                report('Native host restore timer',False,'Unable to inspect systemd timer')
         if d.get('flatpak_configured'):
             for host in (False,True):
                 label='Flatpak Host' if host else 'Flatpak OwOffload'
@@ -3991,12 +3996,10 @@ def main():
     if host:
         if action=='search': call('pacman','-Ss','--',*args); return
         if action not in ('install','remove'): raise RuntimeError('Unsupported host operation')
-        if not Path(HOST).is_file(): raise RuntimeError('Optional native SteamOS host helper is not installed; no root changes made')
-        call('sudo',HOST,action,*packages(args)); return
+        call('sudo','--',HOST,action,*packages(args)); return
     if action in ('host-list','host-track','host-forget','restore'):
         mode={'host-list':'list','host-track':'track','host-forget':'forget','restore':'restore'}[action]
-        if not Path(HOST).is_file(): raise RuntimeError('Optional native SteamOS host helper is not installed')
-        call('sudo',HOST,mode,*(packages(args) if mode in ('track','forget') else [])); return
+        call('sudo','--',HOST,mode,*(packages(args) if mode in ('track','forget') else [])); return
     if action not in ('install','remove','search','update','sync-exports','export','orphans','autoremove','build','import','unimport'): raise RuntimeError('Unknown action; run owo help')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:

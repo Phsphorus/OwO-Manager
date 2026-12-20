@@ -60,6 +60,23 @@ class LogDoctorTests(unittest.TestCase):
         with patch.object(m,'mount_info',return_value={'uuid':'wrong','options':'rw'}),patch.object(m,'call',return_value='wrong /Containers/storage ext4 rw'),patch.object(m,'box') as box,patch.object(m,'sync') as sync:
             with self.assertRaises(RuntimeError): m.doctor(['--repair'])
         box.assert_not_called(); sync.assert_not_called()
+
+    def test_root_only_helper_does_not_hide_restore_timer(self):
+        from types import SimpleNamespace
+        from contextlib import redirect_stdout
+        import io
+        output=io.StringIO()
+        def call(*args,**kwargs): return 'good /Containers/storage ext4 rw' if args[0]=='findmnt' else 'running'
+        def systemctl(args,**kwargs):
+            if args[1]=='show': return SimpleNamespace(returncode=0,stdout='loaded\n')
+            if args[1]=='is-active': return SimpleNamespace(returncode=0,stdout='active\n')
+            raise AssertionError('unexpected systemctl call')
+        with patch.object(m,'mount_info',return_value={'uuid':'good','options':'rw'}), \
+             patch.object(m,'call',side_effect=call),patch.object(m,'capture',return_value='ok'), \
+             patch.object(m,'local_packages',return_value={'htop'}),patch.object(m.sp,'run',side_effect=systemctl), \
+             redirect_stdout(output):
+            m.doctor([])
+        self.assertIn('Native host restore timer: active',output.getvalue())
     def test_corrupt_registry_no_repair(self):
         m.MAN.write_text('{bad')
         with patch.object(m,'call') as call:
