@@ -5,7 +5,7 @@ No source of real authorization, boot identity, or update interception is wired.
 """
 import json
 import os
-from secure_update_state import SecureState,StateError
+from secure_update_state import SecureState,StateError,open_trusted_directory
 from update_gate_journal import JournalError,MESSAGE,PHASES,REQUIRED,TRANSITIONS
 
 
@@ -28,6 +28,14 @@ class SecureJournal:
     def __init__(self,directory_fd,expected_uid):
         try: self.state=SecureState(directory_fd,expected_uid)
         except (OSError,StateError) as exc: raise JournalError(MESSAGE+' Unsafe state directory') from exc
+
+    @classmethod
+    def open_beneath(cls,root_fd,components,expected_uid):
+        """Prototype path check; root fd and mount identity remain caller duties."""
+        try: fd=open_trusted_directory(root_fd,components,expected_uid)
+        except (OSError,StateError) as exc: raise JournalError(MESSAGE+' Unsafe state path') from exc
+        try: return cls(fd,expected_uid)
+        finally: os.close(fd)
 
     def __enter__(self):
         try:

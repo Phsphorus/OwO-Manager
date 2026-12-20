@@ -13,6 +13,48 @@ class StateError(RuntimeError):
     pass
 
 
+def open_trusted_directory(root_fd,components,expected_uid):
+    """Open existing directories beneath a caller-supplied trusted root fd.
+
+    This does not verify mount identity or protect against privileged actors.
+    No directory is created. The caller must close the returned fd.
+    """
+    if (type(expected_uid) is not int or expected_uid<0 or
+            not isinstance(components,(list,tuple)) or not 1<=len(components)<=64):
+        raise StateError('Invalid state path')
+    for part in components:
+        if (not isinstance(part,str) or not part or part in ('.','..') or
+                '/' in part or '\x00' in part or len(os.fsencode(part))>255):
+            raise StateError('Invalid state path component')
+    def validate(fd,final=False):
+        info=os.fstat(fd); mode=stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=expected_uid or info.st_nlink==0 or
+                mode & 0o7022 or (final and mode!=0o700)):
+            raise StateError('Unsafe state path ownership or permissions')
+        return info
+    current=None
+    try:
+        current=os.dup(root_fd)
+        validate(current)
+        for index,part in enumerate(components):
+            named=os.stat(part,dir_fd=current,follow_symlinks=False)
+            fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=current)
+            try:
+                opened=validate(fd,final=index==len(components)-1)
+                if (named.st_dev,named.st_ino)!=(opened.st_dev,opened.st_ino):
+                    raise StateError('State path changed while opening')
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(current); current=fd
+        result=current; current=None
+        return result
+    except OSError as exc:
+        raise StateError('State path is unavailable or unsafe') from exc
+    finally:
+        if current is not None: os.close(current)
+
+
 class SecureState:
     def __init__(self, directory_fd, expected_uid):
         if type(expected_uid) is not int or expected_uid<0:
