@@ -50,6 +50,15 @@ class SecureStateTests(unittest.TestCase):
         (self.root/'session.lock').symlink_to('/etc/passwd')
         with self.assertRaises(StateError): self.state.lock()
 
+    def test_renamed_and_replaced_lock_invalidates_old_owner(self):
+        self.state.lock(); self.state.write(b'{}')
+        (self.root/'session.lock').rename(self.root/'old.lock')
+        replacement=self.root/'session.lock'; replacement.write_text(''); replacement.chmod(0o600)
+        other=SecureState(self.fd,os.getuid()); self.addCleanup(other.close)
+        other.lock()
+        with self.assertRaises(StateError): self.state.read()
+        with self.assertRaises(StateError): self.state.write(b'new')
+
     def test_failed_directory_fsync_poisons_process(self):
         self.state.lock()
         real=os.fsync; count=[]

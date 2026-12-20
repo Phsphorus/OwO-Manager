@@ -43,6 +43,17 @@ class SecureState:
             raise StateError('State file ownership or permissions are unsafe')
         return info
 
+    def _check_lock_identity(self, fd):
+        locked=self._check_file(fd)
+        try:
+            named=os.stat('session.lock',dir_fd=self.directory_fd,follow_symlinks=False)
+        except OSError as exc:
+            raise StateError('State lock path is unavailable') from exc
+        if (not stat.S_ISREG(named.st_mode) or named.st_uid!=self.expected_uid or
+                stat.S_IMODE(named.st_mode)!=0o600 or named.st_nlink!=1 or
+                (named.st_dev,named.st_ino)!=(locked.st_dev,locked.st_ino)):
+            raise StateError('State lock path has changed')
+
     def lock(self):
         self._check_directory()
         if self.lock_fd is not None: raise StateError('State already locked')
@@ -52,6 +63,7 @@ class SecureState:
             fd=os.open('session.lock',flags,0o600,dir_fd=self.directory_fd)
             self._check_file(fd)
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self._check_lock_identity(fd)
             self.lock_fd=fd
             self.owner_pid=os.getpid()
             fd=None
@@ -65,7 +77,7 @@ class SecureState:
         if self.poisoned: raise StateError('A prior state write failed; recovery required')
         if self.lock_fd is None or self.owner_pid!=os.getpid():
             raise StateError('State lock not held by this process')
-        self._check_file(self.lock_fd)
+        self._check_lock_identity(self.lock_fd)
 
     def read(self):
         self._ready()
