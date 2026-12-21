@@ -120,7 +120,7 @@ class SwitchWorkflowTests(unittest.TestCase):
                       mock.patch.object(switch_root,'verify_pair',return_value=('a'*64,[st,st])),
                       mock.patch.object(switch_root,'switch_mounts',return_value=('1:1','2:2')),
                       mock.patch.object(switch_root,'open_switch_image',side_effect=lambda *a:(os.dup(self.fd),st)),
-                      mock.patch.object(switch_root,'stable_file'),mock.patch.object(switch_root,'switch_loops'),mock.patch.object(switch_root,'switch_reload'),mock.patch.object(switch_root,'check_update_idle')]
+                      mock.patch.object(switch_root,'stable_file'),mock.patch.object(switch_root,'switch_loops'),mock.patch.object(switch_root,'switch_reload'),mock.patch.object(switch_root,'check_update_idle'),mock.patch.object(switch_root,'check_backing_types')]
         for patch in self.patches:patch.start();self.addCleanup(patch.stop)
     def run_action(self,name,*args):return switch_root.run_switch(name,list(args),**self.kw)
     def stage(self):return self.run_action('stage',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
@@ -185,6 +185,14 @@ class ImagePairTests(unittest.TestCase):
                 self.assertEqual(len(digest),64);self.assertEqual(len(identities),2)
                 b.write_bytes(b'wrong image')
                 with self.assertRaisesRegex(ValueError,'Images differ'):switch_root.verify_pair(record)
+
+class BackingTypeTests(unittest.TestCase):
+    def test_real_fstab_filesystem_types_are_checked(self):
+        def inspect(mount):return {'fstype':'ntfs3'}
+        with mock.patch.object(switch_root,'find_mount',side_effect=inspect):
+            switch_root.check_backing_types(FSTAB,ARGS[1],ARGS[2])
+            with self.assertRaisesRegex(ValueError,'type differs'):
+                switch_root.check_backing_types(FSTAB.replace(b'/run/media/deck/FilesB ntfs3',b'/run/media/deck/FilesB ext4'),ARGS[1],ARGS[2])
 
 class ActiveVerificationTests(unittest.TestCase):
     def test_finalize_requires_the_exact_loop_backing_inode(self):

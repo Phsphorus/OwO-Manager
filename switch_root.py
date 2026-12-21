@@ -391,6 +391,22 @@ def find_mount(path):
     return rows[0]
 
 
+def check_backing_types(original,old_mount,new_mount):
+    """Verify fstab's filesystem drivers match the currently mounted volumes."""
+    entries={}
+    for line in original.decode('utf-8').splitlines():
+        fields=line.split()
+        if not fields or fields[0].startswith('#'):continue
+        if len(fields)<4:raise ValueError('Invalid fstab entry')
+        if fields[1] in (old_mount,new_mount):
+            if fields[1] in entries:raise ValueError('Duplicate backing fstab target')
+            entries[fields[1]]=fields[2]
+    if set(entries)!={old_mount,new_mount}:raise ValueError('Backing fstab entries missing')
+    for mount,expected in entries.items():
+        if find_mount(mount).get('fstype')!=expected:
+            raise ValueError('Mounted filesystem type differs from fstab: '+mount)
+
+
 def verify_active(record):
     drive=find_mount(record['new_mount']);image=find_mount(record['root'])
     if (drive.get('uuid')!=record['new_uuid'] or drive.get('fsroot')!='/' or
@@ -487,12 +503,14 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                     'root':root,'old_image':old_image,'candidate':candidate,'old_uuid':old_uuid,'new_uuid':new_uuid,
                     'image_uuid':expected_uuid,'dependents':dependents,'original_sha256':hashlib.sha256(original).hexdigest(),
                     'proposed_sha256':hashlib.sha256(proposed).hexdigest()}
+            check_backing_types(original,old_mount,new_mount)
             digest,images=verify_pair(record)
             journal=directory/identifier;create_directory(journal,owner,0o700)
             def publish_marker_and_recheck():
                 atomic_publish(marker,encode_record({'version':1,'id':identifier}),0o644,owner,os.getegid())
                 if boot_id()!=record['boot_id']:raise ValueError('Boot changed during switch')
                 check_update_idle()
+                check_backing_types(original,old_mount,new_mount)
                 devices=switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid)
                 fresh=[]
                 try:
