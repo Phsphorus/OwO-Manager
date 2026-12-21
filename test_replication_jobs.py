@@ -110,7 +110,7 @@ class ReplicationJobTests(unittest.TestCase):
 
     def test_running_checkpoint_is_visible_while_copy_lock_is_held(self):
         seen=[]
-        def copy(source,replica,expected,progress_hook):
+        def copy(source,replica,expected,progress_hook,temporary_hook):
             progress_hook({'copied_files':2,'copied_bytes':20,'inflight_copy_bytes':9})
             job=next(p.name for p in (self.state/'replication-jobs').iterdir() if p.is_dir())
             seen.append(M['replication_job_observe'](job))
@@ -165,5 +165,106 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertEqual((self.dst/'new.txt').read_bytes(),b'new data')
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=record['id'])
         self.assertEqual(self.job_rows()[0]['state'],'partial_complete')
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_process_death_records_temporary_file_and_resume_preserves_it(self):
+        pid=os.fork()
+        if pid==0:
+            old_write=os.write
+            def crash(fd,data):
+                count=old_write(fd,data)
+                try:name=os.readlink('/proc/self/fd/'+str(fd))
+                except OSError:name=''
+                if '.owo-copy-' in name:os._exit(77)
+                return count
+            try:
+                with mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],2)
+        self.assertEqual(len(row['temporary_files']),1)
+        entry=row['temporary_files'][0];temporary=self.dst.joinpath(*entry['directory'],entry['name'])
+        self.assertTrue(temporary.is_file());self.assertEqual(temporary.stat().st_ino,entry['inode'])
+        old=temporary.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        result=self.job_rows()[0];self.assertEqual(result['state'],'partial_complete')
+        self.assertEqual(result['temporary_files'],[entry]);self.assertEqual(temporary.read_bytes(),old)
+        self.assertEqual((self.dst/'new.txt').read_bytes(),b'new data')
+
+    def test_version_one_job_is_upgraded_when_resumed(self):
+        import json
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0];path=self.state/'replication-jobs'/row['id']/'gate.json'
+        row['version']=1;row.pop('temporary_files');path.write_text(json.dumps(row))
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        result=self.job_rows()[0];self.assertEqual(result['version'],2);self.assertEqual(result['temporary_files'],[])
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_crash_after_publication_preserves_temporary_and_published_file(self):
+        pid=os.fork()
+        if pid==0:
+            old_link=os.link
+            def crash(source,destination,*args,**kwargs):
+                result=old_link(source,destination,*args,**kwargs)
+                if destination=='new.txt':os._exit(77)
+                return result
+            try:
+                with mock.patch.object(os,'link',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];entry=row['temporary_files'][0]
+        temporary=self.dst.joinpath(*entry['directory'],entry['name']);published=self.dst/'new.txt'
+        self.assertEqual(temporary.stat().st_ino,published.stat().st_ino)
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(published.read_bytes(),b'new data');self.assertTrue(temporary.exists())
+        self.assertEqual(self.job_rows()[0]['temporary_files'],[entry])
+
+    def test_temporary_journal_failure_stops_before_copying_bytes(self):
+        original=M['replication_job_write'];count=[0]
+        def fail_second(state,record):
+            count[0]+=1
+            if count[0]==2:raise RuntimeError('journal unavailable')
+            return original(state,record)
+        with mock.patch.dict(self.ns,{'replication_job_write':fail_second}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'journal unavailable'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertFalse((self.dst/'new.txt').exists())
+        self.assertFalse(list(self.dst.glob('.owo-copy-*')))
+        self.assertEqual(self.job_rows()[0]['temporary_files'],[])
+
+    def test_temporary_inventory_limit_stops_before_copy(self):
+        import json
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0]
+        row['temporary_files']=[{'directory':[],'name':'.owo-copy-'+format(i,'032x'),'device':1,'inode':i+1} for i in range(64)]
+        path=self.state/'replication-jobs'/row['id']/'gate.json';path.write_text(json.dumps(row))
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'Too many recorded temporary files'):M['replication_job_run'](job_id=row['id'])
+        self.assertFalse((self.dst/'new.txt').exists());self.assertFalse(list(self.dst.glob('.owo-copy-*')))
+        self.assertEqual(len(self.job_rows()[0]['temporary_files']),64)
+
+    def test_forget_temporary_removes_only_record_not_the_file(self):
+        import json
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0];name='.owo-copy-'+'a'*32;temp=self.dst/name;temp.write_bytes(b'keep this')
+        info=temp.stat();row['temporary_files']=[{'directory':[],'name':name,'device':info.st_dev,'inode':info.st_ino}]
+        path=self.state/'replication-jobs'/row['id']/'gate.json';path.write_text(json.dumps(row))
+        with contextlib.redirect_stdout(io.StringIO()):M['replication_job_command']('forget-temporary',row['id'],name)
+        self.assertEqual(temp.read_bytes(),b'keep this');self.assertEqual(self.job_rows()[0]['temporary_files'],[])
+        with self.assertRaisesRegex(RuntimeError,'missing or ambiguous'):M['replication_job_command']('forget-temporary',row['id'],name)
+
+    def test_invalid_temporary_record_blocks_resume(self):
+        import json
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0]
+        row['temporary_files']=[{'directory':['..'],'name':'.owo-copy-'+'a'*32,'device':1,'inode':1}]
+        (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
+        with self.assertRaisesRegex(RuntimeError,'missing or invalid'):M['replication_job_run'](job_id=row['id'])
+        self.assertFalse((self.dst/'new.txt').exists())
 
 if __name__=='__main__':unittest.main()
