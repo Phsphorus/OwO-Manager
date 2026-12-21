@@ -54,6 +54,19 @@ class CopyMissingTests(unittest.TestCase):
         self.assertEqual(report['existing_matching'],2)
         self.assertEqual((self.dst/'large.txt').read_bytes(),data)
 
+    def test_progress_reports_chunks_before_publication_and_during_comparison(self):
+        data=b'X'*(1024*1024+8)
+        (self.src/'large-copy').write_bytes(data)
+        (self.src/'large-existing').write_bytes(data);(self.dst/'large-existing').write_bytes(data)
+        observations=[]
+        def observe(row):observations.append(dict(row))
+        M['replication_copy_tree'](self.sfd,self.dfd,self.identity,self.report,minimum_free=0,progress_hook=observe)
+        self.assertTrue(any(0<r.get('inflight_copy_bytes',0)<len(data) for r in observations))
+        self.assertTrue(any(r.get('inflight_verify_bytes',0)>0 for r in observations))
+        self.assertTrue(any(r.get('inflight_compare_bytes',0)>0 for r in observations))
+        self.assertEqual(self.report['inflight_copy_bytes'],0)
+        self.assertEqual((self.dst/'large-copy').read_bytes(),data)
+
     def test_existing_symlink_is_not_followed_or_overwritten(self):
         (self.dst/'existing.txt').unlink();(self.dst/'existing.txt').symlink_to('/etc/passwd')
         report=self.copy()

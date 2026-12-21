@@ -5327,7 +5327,7 @@ def replication_dest_directory(root_fd,parts,mount_id):
 
 
 
-def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,source_id,replica_id):
+def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,source_id,replica_id,report=None,progress_hook=None):
     """Compare regular files by checksum while verifying their open identities."""
     fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
     sfd=None;dfd=None
@@ -5349,6 +5349,8 @@ def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,so
                     size+=len(block)
                     if size>expected:raise RuntimeError('Replication stopped: an existing file changed during verification')
                     value.update(block)
+                    if progress_hook is not None:
+                        report['inflight_compare_bytes']+=len(block);progress_hook(report)
                 if size!=expected:raise RuntimeError('Replication stopped: an existing file changed during verification')
                 return value.digest()
             matches=digest(sfd,src.st_size)==digest(dfd,dst.st_size)
@@ -5381,6 +5383,8 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
         target=replication_dest_directory(replica_fd,parts,replica_id)
         try:
             for name in files:
+                if progress_hook is not None:
+                    report.update(inflight_total_bytes=0,inflight_copy_bytes=0,inflight_verify_bytes=0,inflight_compare_bytes=0)
                 if name in ('.','..') or '/' in name or '\x00' in name:
                     raise RuntimeError('Replication stopped: unsafe source filename')
                 st=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
@@ -5393,7 +5397,8 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                 else:
                     if not stat.S_ISREG(dest_stat.st_mode):
                         report['existing_skipped_unverified']+=1;continue
-                    if replication_compare_existing(src_dir,target,name,st,dest_stat,source_id,replica_id):
+                    if progress_hook is not None:report['inflight_total_bytes']=st.st_size*2
+                    if replication_compare_existing(src_dir,target,name,st,dest_stat,source_id,replica_id,report,progress_hook):
                         report['existing_matching']+=1
                     else:
                         report['existing_differing']+=1
@@ -5411,6 +5416,7 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                     if free<before.st_size+minimum_free:
                         raise RuntimeError('Replication stopped: insufficient replica space for the next file and reserve')
                     temporary='.owo-copy-'+secrets.token_hex(16)
+                    if progress_hook is not None:report['inflight_total_bytes']=before.st_size
                     tfd=os.open(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=target)
                     digest=hashlib.sha256(); copied=0
                     while True:
@@ -5424,6 +5430,8 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                             written=os.write(tfd,data)
                             if written<=0: raise OSError('short copy write')
                             data=data[written:]
+                        if progress_hook is not None:
+                            report['inflight_copy_bytes']=copied;progress_hook(report)
                     after=os.fstat(sfd); named=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
                     if copied!=before.st_size or fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named):
                         raise RuntimeError('Replication stopped: a source file changed during copying')
@@ -5433,6 +5441,8 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                         block=os.read(tfd,1024*1024)
                         if not block: break
                         verified+=len(block);target_hash.update(block)
+                        if progress_hook is not None:
+                            report['inflight_verify_bytes']=verified;progress_hook(report)
                     if verified!=copied or target_hash.digest()!=digest.digest():
                         raise RuntimeError('Replication stopped: destination verification failed')
                     try:
@@ -5458,7 +5468,9 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                         except FileNotFoundError: pass
                     if tfd is not None: os.close(tfd)
         finally: os.close(target)
-        if progress_hook is not None: progress_hook(report)
+        if progress_hook is not None:
+            report.update(inflight_total_bytes=0,inflight_copy_bytes=0,inflight_verify_bytes=0,inflight_compare_bytes=0)
+            progress_hook(report)
     return report
 
 
@@ -5662,6 +5674,13 @@ def replication_job_record(jobs,job_id,create=False):
 
 
 def replication_job_read(state,job_id):
+    try: data=state.read()
+    except SimulationStateError as exc:
+        raise RuntimeError('Replication job journal is missing or invalid; inspect it before proceeding') from exc
+    return replication_job_parse(data,job_id)
+
+
+def replication_job_parse(data,job_id):
     def unique(pairs):
         result={}
         for k,v in pairs:
@@ -5669,7 +5688,7 @@ def replication_job_read(state,job_id):
             result[k]=v
         return result
     try:
-        value=json.loads(state.read(),object_pairs_hook=unique)
+        value=json.loads(data,object_pairs_hook=unique)
         keys={'version','id','state','attempt','identity','statistics','error','updated'}
         if (not isinstance(value,dict) or set(value)!=keys or type(value['version']) is not int or value['version']!=1 or
                 value['id']!=job_id or value['state'] not in ('running','failed','partial_complete','abandoned') or
@@ -5684,8 +5703,43 @@ def replication_job_read(state,job_id):
             if not isinstance(mount,str) or not mount.startswith('/') or os.path.normpath(mount)!=mount:
                 raise ValueError('invalid mountpoint')
         return value
-    except (ValueError,UnicodeError,TypeError,KeyError,SimulationStateError) as exc:
+    except (ValueError,UnicodeError,TypeError,KeyError) as exc:
         raise RuntimeError('Replication job journal is missing or invalid; inspect it before proceeding') from exc
+
+
+def replication_job_observe(job_id):
+    """Read an atomic journal snapshot without blocking or creating files."""
+    if not isinstance(job_id,str) or not REPLICATION_JOB_ID.fullmatch(job_id):
+        raise RuntimeError('Invalid replication job ID')
+    fds=[]
+    try:
+        if os.path.realpath(str(STATE))!=str(STATE):raise ValueError('unsafe state path')
+        fd=os.open(STATE,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC);fds.append(fd)
+        st=os.fstat(fd)
+        if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)&0o7022:raise ValueError('unsafe state directory')
+        for part in ('replication-jobs',job_id):
+            fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd);fds.append(fd)
+            st=os.fstat(fd)
+            if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)!=0o700 or st.st_nlink==0:raise ValueError('unsafe journal directory')
+        parent=fd
+        fd=os.open('gate.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,dir_fd=parent);fds.append(fd)
+        before=os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid() or
+                stat.S_IMODE(before.st_mode)!=0o600 or before.st_nlink!=1):raise ValueError('unsafe journal file')
+        chunks=[];total=0
+        while total<=65536:
+            block=os.read(fd,min(65537-total,65536))
+            if not block:break
+            chunks.append(block);total+=len(block)
+        after=os.fstat(fd);named=os.stat('gate.json',dir_fd=parent,follow_symlinks=False)
+        fingerprint=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+        if total>65536 or total!=before.st_size or fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named):
+            raise ValueError('journal changed during observation')
+        return replication_job_parse(b''.join(chunks),job_id)
+    except (OSError,ValueError) as exc:
+        raise RuntimeError('Replication job observation unavailable or changed; retry') from exc
+    finally:
+        for fd in reversed(fds):os.close(fd)
 
 
 def replication_job_write(state,value):
@@ -5746,6 +5800,7 @@ def replication_job_run(source=None,replica=None,job_id=None):
             def checkpoint(report):
                 if time.monotonic()-last[0]>=5:
                     record['statistics']=dict(report);replication_job_write(state,record);last[0]=time.monotonic()
+                    print('[REPLICATION] Published '+str(report['copied_files'])+' files / '+str(report['copied_bytes']//(1024**2))+' MiB; current file copied '+str(report.get('inflight_copy_bytes',0)//(1024**2))+' MiB, verified '+str(report.get('inflight_verify_bytes',0)//(1024**2))+' MiB, compared '+str(report.get('inflight_compare_bytes',0)//(1024**2))+' MiB.',file=sys.stderr,flush=True)
             try:
                 result=replication_copy_missing(source,replica,expected=record['identity'],progress_hook=checkpoint)
                 record['statistics']=dict(result);record['state']='partial_complete';record['error']=''
@@ -5759,6 +5814,10 @@ def replication_job_run(source=None,replica=None,job_id=None):
 
 
 def replication_job_command(action,job_id=None):
+    if action=='job':
+        value=replication_job_observe(job_id)
+        value['observation']='Atomic snapshot; may be stale and does not prove storage authority.'
+        print(json.dumps(value,indent=2));return
     with replication_jobs_locked() as jobs:
         if action=='jobs':
             rows=replication_job_entries(jobs)
@@ -5769,7 +5828,6 @@ def replication_job_command(action,job_id=None):
                 if record['state'] not in ('running','failed'):raise RuntimeError('Only an unresolved job may be abandoned')
                 record['state']='abandoned';replication_job_write(state,record)
                 print('[REPLICATION] Job abandoned; previously copied and temporary files were not removed.')
-            elif action=='job':print(json.dumps(record,indent=2))
             else:raise RuntimeError('Unknown replication job action')
 
 

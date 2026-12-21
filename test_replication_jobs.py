@@ -72,6 +72,36 @@ class ReplicationJobTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'another copy job'):M['replication_job_run'](str(self.src),str(self.dst))
         self.assertFalse((self.dst/'new.txt').exists())
 
+    def test_job_can_be_observed_without_taking_active_copy_lock(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        record=self.job_rows()[0]
+        with M['replication_jobs_locked'](),contextlib.redirect_stdout(io.StringIO()) as output:
+            M['replication_job_command']('job',record['id'])
+        import json
+        observed=json.loads(output.getvalue())
+        self.assertEqual(observed['state'],'failed');self.assertEqual(observed['id'],record['id'])
+        self.assertIn('stale',observed['observation'])
+
+    def test_observation_rejects_symlink_journal(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        record=self.job_rows()[0];path=self.state/'replication-jobs'/record['id']/'gate.json'
+        path.unlink();path.symlink_to(self.image)
+        with self.assertRaisesRegex(RuntimeError,'observation unavailable'):M['replication_job_observe'](record['id'])
+
+    def test_running_checkpoint_is_visible_while_copy_lock_is_held(self):
+        seen=[]
+        def copy(source,replica,expected,progress_hook):
+            progress_hook({'copied_files':2,'copied_bytes':20,'inflight_copy_bytes':9})
+            job=next(p.name for p in (self.state/'replication-jobs').iterdir() if p.is_dir())
+            seen.append(M['replication_job_observe'](job))
+            raise RuntimeError('stop')
+        with mock.patch.dict(self.ns,{'replication_copy_missing':copy}),mock.patch.object(M['time'],'monotonic',side_effect=[0,6,6]),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,'stop'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(seen[0]['state'],'running');self.assertEqual(seen[0]['statistics']['inflight_copy_bytes'],9)
+        self.assertIn('Published 2 files',output.getvalue())
+
     def test_pending_growth_blocks_new_and_resumed_jobs(self):
         with mock.patch.dict(self.ns,{'load_growth_record':lambda:{'state':'pending'}}):
             with self.assertRaisesRegex(RuntimeError,'image growth'):M['replication_job_run'](str(self.src),str(self.dst))
