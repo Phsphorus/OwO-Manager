@@ -79,4 +79,30 @@ class GrowthTests(unittest.TestCase):
             m.ensure_offload_capacity(18*m.GIB)
         execute.assert_called_once_with(r); plan.assert_not_called()
 
+    def test_running_replication_prevents_growth_before_journal(self):
+        with m.replication_jobs_locked(create=True):
+            with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=10*m.GIB,total=31*m.GIB)),patch.object(m,'growth_identity',return_value=self.identity),patch.object(m,'execute_growth') as execute:
+                with self.assertRaisesRegex(RuntimeError,'another copy job'):m.ensure_offload_capacity(18*m.GIB)
+        execute.assert_not_called();self.assertFalse(m.growth_record_path().exists())
+
+    def test_failed_replication_blocks_growth_without_losing_job(self):
+        job='a'*16
+        identity={'source':{'mountpoint':'/source'},'replica':{'mountpoint':'/replica'},'active_software_image':{}}
+        record={'version':1,'id':job,'state':'failed','attempt':1,'identity':identity,'statistics':{},'error':'stopped','updated':''}
+        with m.replication_jobs_locked(create=True) as jobs:
+            with m.replication_job_record(jobs,job,create=True) as state:m.replication_job_write(state,record)
+        with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=10*m.GIB,total=31*m.GIB)),patch.object(m,'growth_identity',return_value=self.identity),patch.object(m,'execute_growth') as execute:
+            with self.assertRaisesRegex(RuntimeError,'unresolved replication'):m.ensure_offload_capacity(18*m.GIB)
+        execute.assert_not_called();self.assertFalse(m.growth_record_path().exists())
+        with m.replication_jobs_locked() as jobs:self.assertEqual(m.replication_job_entries(jobs)[0]['state'],'failed')
+
+    def test_growth_holds_replication_lock_until_completion(self):
+        def during_growth(record):
+            with self.assertRaisesRegex(RuntimeError,'another copy job'):
+                with m.replication_jobs_locked(create=True):pass
+            raise KeyboardInterrupt()
+        with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=10*m.GIB,total=31*m.GIB)),patch.object(m,'growth_identity',return_value=self.identity),patch.object(m,'execute_growth',side_effect=during_growth):
+            with self.assertRaises(KeyboardInterrupt):m.ensure_offload_capacity(18*m.GIB)
+        self.assertEqual(m.load_growth_record()['state'],'pending')
+
 if __name__=='__main__': unittest.main()

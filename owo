@@ -1612,6 +1612,15 @@ def execute_growth(record):
     record['state']='complete'; save_growth_record(record)
     print('[STORAGE] Image growth verified; available '+str(shutil.disk_usage(STORE).free//1024**2)+' MiB.',flush=True)
 
+@contextmanager
+def growth_replication_exclusion():
+    """Do not invalidate a copy job's recorded active-image identity."""
+    with replication_jobs_locked(create=True) as jobs:
+        unresolved=[row['id'] for row in replication_job_entries(jobs) if row['state'] in ('running','failed')]
+        if unresolved:
+            raise RuntimeError('Image growth blocked by unresolved replication job(s): '+', '.join(unresolved)+'; inspect and resume or abandon them first')
+        yield
+
 def ensure_offload_capacity(required,preview=False,manual=False):
     if type(required) is not int or required<=0: raise RuntimeError('Invalid required capacity')
     guard()
@@ -1620,7 +1629,8 @@ def ensure_offload_capacity(required,preview=False,manual=False):
         identity=growth_identity(); verify_growth_identity(record,identity)
         if preview:
             print(json.dumps(dict(record,remaining_allocation=remaining_growth_allocation(record,identity)),indent=2)); return
-        execute_growth(record)
+        with growth_replication_exclusion():
+            execute_growth(record)
     available=shutil.disk_usage(STORE).free
     if available>=required:
         if preview: print('[STORAGE] No expansion needed; '+str(available)+' bytes available.')
@@ -1631,8 +1641,9 @@ def ensure_offload_capacity(required,preview=False,manual=False):
     record=growth_plan(required,available,identity)
     if preview:
         print(json.dumps(record,indent=2)); return
-    save_growth_record(record)
-    execute_growth(record)
+    with growth_replication_exclusion():
+        save_growth_record(record)
+        execute_growth(record)
     if shutil.disk_usage(STORE).free<required:
         raise RuntimeError('Expanded image still lacks the requested headroom; no package transaction started')
 
@@ -5699,6 +5710,9 @@ def replication_job_entries(jobs):
 
 def replication_job_run(source=None,replica=None,job_id=None):
     with replication_jobs_locked(create=job_id is None) as jobs:
+        growth=load_growth_record()
+        if growth and growth['state']=='pending':
+            raise RuntimeError('Replication blocked: interrupted software image growth must be resolved first')
         records=replication_job_entries(jobs)
         if job_id is None:
             unresolved=[row['id'] for row in records if row['state'] in ('running','failed')]

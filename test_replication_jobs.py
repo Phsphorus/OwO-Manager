@@ -72,6 +72,17 @@ class ReplicationJobTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'another copy job'):M['replication_job_run'](str(self.src),str(self.dst))
         self.assertFalse((self.dst/'new.txt').exists())
 
+    def test_pending_growth_blocks_new_and_resumed_jobs(self):
+        with mock.patch.dict(self.ns,{'load_growth_record':lambda:{'state':'pending'}}):
+            with self.assertRaisesRegex(RuntimeError,'image growth'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(self.job_rows(),[])
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_invalid_growth_journal_blocks_replication(self):
+        (self.state/'storage-growth.json').write_text('{invalid')
+        with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertFalse((self.dst/'new.txt').exists())
+
     def test_readonly_replica_does_not_create_job(self):
         self.inventory['replica']['mode']='ro'
         with self.assertRaisesRegex(RuntimeError,'read/write'):M['replication_job_run'](str(self.src),str(self.dst))
