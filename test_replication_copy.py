@@ -227,6 +227,7 @@ class CopyMissingTests(unittest.TestCase):
         result=json.loads(out.getvalue())
         self.assertEqual(result['result'],'passed')
         self.assertEqual(result['partial_resume_test'],'passed')
+        self.assertEqual(result['snapshot_scope_test'],'passed')
         self.assertFalse(result['replication_ready']);self.assertFalse(result['failover_ready'])
         self.assertEqual(sorted(p.name for p in self.src.iterdir()),original)
         self.assertEqual((self.src/'new/file.txt').read_bytes(),b'new contents')

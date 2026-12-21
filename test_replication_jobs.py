@@ -129,7 +129,7 @@ class ReplicationJobTests(unittest.TestCase):
 
     def test_running_checkpoint_is_visible_while_copy_lock_is_held(self):
         seen=[]
-        def copy(source,replica,expected,progress_hook,temporary_hook):
+        def copy(source,replica,expected,progress_hook,temporary_hook,defer_output):
             progress_hook({'copied_files':2,'copied_bytes':20,'inflight_copy_bytes':9})
             job=next(p.name for p in (self.state/'replication-jobs').iterdir() if p.is_dir())
             seen.append(M['replication_job_observe'](job))
@@ -202,7 +202,7 @@ class ReplicationJobTests(unittest.TestCase):
                     M['replication_job_run'](str(self.src),str(self.dst))
             finally:os._exit(78)
         _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
-        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],3)
+        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],4)
         self.assertEqual(len(row['temporary_files']),1)
         entry=row['temporary_files'][0];temporary=self.dst.joinpath(*entry['directory'],entry['name'])
         self.assertTrue(temporary.is_file());self.assertEqual(temporary.stat().st_ino,entry['inode'])
@@ -225,9 +225,9 @@ class ReplicationJobTests(unittest.TestCase):
         with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
         row=self.job_rows()[0];path=self.state/'replication-jobs'/row['id']/'gate.json'
-        row['version']=1;row.pop('temporary_files');path.write_text(json.dumps(row))
+        row['version']=1;row.pop('temporary_files');row.pop('scope');path.write_text(json.dumps(row))
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
-        result=self.job_rows()[0];self.assertEqual(result['version'],3);self.assertEqual(result['temporary_files'],[])
+        result=self.job_rows()[0];self.assertEqual(result['version'],4);self.assertEqual(result['temporary_files'],[])
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
     def test_changed_partial_prefix_stops_without_deleting_or_publishing(self):
@@ -293,12 +293,12 @@ class ReplicationJobTests(unittest.TestCase):
     def test_legacy_version_two_temporary_is_preserved_not_resumed(self):
         import json
         row,temp=self.crash_with_partial();before=temp.read_bytes()
-        row['version']=2
+        row['version']=2;row.pop('scope')
         for entry in row['temporary_files']:entry.pop('source');entry.pop('owner')
         (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
         result=self.job_rows()[0]
-        self.assertEqual(result['version'],3);self.assertEqual(len(result['temporary_files']),1)
+        self.assertEqual(result['version'],4);self.assertEqual(len(result['temporary_files']),1)
         self.assertEqual(temp.read_bytes(),before);self.assertEqual((self.dst/'new.txt').read_bytes(),b'A'*(2*1024*1024)+b'end')
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
@@ -366,5 +366,98 @@ class ReplicationJobTests(unittest.TestCase):
         (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
         with self.assertRaisesRegex(RuntimeError,'missing or invalid'):M['replication_job_run'](job_id=row['id'])
         self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_snapshot_copy_transfers_only_selected_file(self):
+        folder=self.src/'snapshots';folder.mkdir();data=b'selected image bytes'
+        (folder/'software.img').write_bytes(data);(folder/'other.img').write_bytes(b'not selected')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='snapshots/software.img')
+        result=self.job_rows()[0]
+        self.assertEqual(result['scope'],{'kind':'snapshot','path':['snapshots','software.img']})
+        self.assertEqual((self.dst/'snapshots/software.img').read_bytes(),data)
+        self.assertFalse((self.dst/'snapshots/other.img').exists());self.assertFalse((self.dst/'new.txt').exists())
+        self.assertFalse((self.dst/'Software.img').exists())
+
+    def test_snapshot_rejects_active_image_aliases_and_existing_destination(self):
+        (self.src/'alias.img').hardlink_to(self.image)
+        (self.src/'symlink.img').symlink_to(self.image)
+        (self.src/'existing.txt').write_bytes(b'source')
+        for selected in ('Software.img','alias.img','symlink.img','existing.txt','../other','missing.img'):
+            with self.subTest(selected=selected),self.assertRaises(RuntimeError):
+                M['replication_job_run'](str(self.src),str(self.dst),selection=selected)
+        self.assertEqual(self.job_rows(),[])
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'keep this')
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_snapshot_scope_survives_crash_and_resumes_partial(self):
+        content=b'S'*(2*1024*1024)+b'end';(self.src/'snapshot.img').write_bytes(content)
+        pid=os.fork()
+        if pid==0:
+            old_write=os.write
+            def crash(fd,data):
+                count=old_write(fd,data)
+                try:name=os.readlink('/proc/self/fd/'+str(fd))
+                except OSError:name=''
+                if '.owo-copy-' in name:os._exit(77)
+                return count
+            try:
+                with mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];self.assertEqual(row['scope']['kind'],'snapshot')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        result=self.job_rows()[0]
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+        self.assertGreater(result['statistics']['resumed_bytes'],0)
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_snapshot_recovers_after_own_publication_without_replacing_it(self):
+        (self.src/'snapshot.img').write_bytes(b'known data')
+        pid=os.fork()
+        if pid==0:
+            old_link=os.link
+            def crash(source,destination,*args,**kwargs):
+                result=old_link(source,destination,*args,**kwargs)
+                if destination=='snapshot.img':os._exit(77)
+                return result
+            try:
+                with mock.patch.object(os,'link',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];published=self.dst/'snapshot.img';inode=published.stat().st_ino
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        result=self.job_rows()[0]
+        self.assertEqual(result['state'],'partial_complete');self.assertEqual(published.stat().st_ino,inode)
+        self.assertEqual(published.read_bytes(),b'known data');self.assertEqual(len(result['temporary_files']),1)
+
+    def test_snapshot_preserves_destination_that_appears_during_copy(self):
+        (self.src/'snapshot.img').write_bytes(b'source snapshot')
+        real_link=os.link
+        def race(source,destination,*args,**kwargs):
+            if destination=='snapshot.img':
+                fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600,dir_fd=kwargs['dst_dir_fd'])
+                try:os.write(fd,b'external data')
+                finally:os.close(fd)
+            return real_link(source,destination,*args,**kwargs)
+        with mock.patch.object(os,'link',side_effect=race),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'destination appeared'):M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),b'external data')
+        self.assertEqual(self.job_rows()[0]['state'],'failed')
+        self.assertEqual(len(self.job_rows()[0]['temporary_files']),1)
+
+    def test_snapshot_never_prints_success_if_completion_journal_fails(self):
+        (self.src/'snapshot.img').write_bytes(b'known data');original=M['replication_job_write']
+        def fail_completion(state,record):
+            if record['state']=='partial_complete':raise RuntimeError('completion journal unavailable')
+            return original(state,record)
+        with mock.patch.dict(self.ns,{'replication_job_write':fail_completion}),contextlib.redirect_stdout(io.StringIO()) as output,contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'completion journal unavailable'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+        self.assertNotIn('snapshot_copy_complete',output.getvalue())
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),b'known data')
+        self.assertEqual(self.job_rows()[0]['state'],'failed')
 
 if __name__=='__main__':unittest.main()
