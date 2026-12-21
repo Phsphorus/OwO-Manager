@@ -174,6 +174,30 @@ class UpdateAdvisoryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'exit 7'):M['system_update_prompt']()
         self.assertEqual(run.call_args_list[1].args[0],['/usr/bin/atomupd-manager','update'])
 
+    def test_real_dialog_can_install_manager_update_and_restart_itself(self):
+        report=M['system_update_advisory'](readiness())
+        replies=[mock.Mock(returncode=0,stdout='check_updates'),mock.Mock(returncode=0,stdout='nightly'),
+                 mock.Mock(returncode=0,stdout=''),mock.Mock(returncode=0,stdout='')]
+        check=mock.Mock(return_value={'status':'available','installed_version':'3.1.0','candidate_version':'3.1.0'})
+        install=mock.Mock(return_value=True)
+        class Restarted(BaseException):pass
+        patches={'system_update_advisory':lambda:report,'check_manager_update':check,'nightly_update':install}
+        with mock.patch.dict(self.ns,patches),mock.patch.dict(os.environ,{'DISPLAY':':0'}),mock.patch.object(M['shutil'],'which',return_value='/usr/bin/kdialog'),mock.patch.object(M['sp'],'run',side_effect=replies),mock.patch.object(os,'execv',side_effect=Restarted) as restart:
+            with self.assertRaises(Restarted):M['system_update_prompt']()
+        install.assert_called_once_with();restart.assert_called_once()
+        self.assertEqual(restart.call_args.args[1][-2:],['system-update','start'])
+
+    def test_declining_manager_update_never_installs_or_starts_os_update(self):
+        report=M['system_update_advisory'](readiness())
+        replies=[mock.Mock(returncode=0,stdout='check_updates'),mock.Mock(returncode=0,stdout='nightly'),
+                 mock.Mock(returncode=1,stdout=''),mock.Mock(returncode=1,stdout='')]
+        check=mock.Mock(return_value={'status':'available','installed_version':'3.1.0','candidate_version':'3.1.0'})
+        install=mock.Mock(side_effect=AssertionError('install declined'));host=mock.Mock(side_effect=AssertionError('no OS update chosen'))
+        patches={'system_update_advisory':lambda:report,'check_manager_update':check,'nightly_update':install,'system_update_host_program':host}
+        with mock.patch.dict(self.ns,patches),mock.patch.dict(os.environ,{'DISPLAY':':0'}),mock.patch.object(M['shutil'],'which',return_value='/usr/bin/kdialog'),mock.patch.object(M['sp'],'run',side_effect=replies):
+            result=M['system_update_prompt']()
+        self.assertEqual(result['decision'],'cancel');install.assert_not_called();host.assert_not_called()
+
     def test_launcher_install_is_idempotent_and_preserves_collisions(self):
         exe=self.root/'owo';exe.write_text('#!/usr/bin/python3\n');apps=self.root/'applications'
         with mock.patch.dict(self.ns,{'EXE':exe,'APPS':apps}):

@@ -4196,6 +4196,10 @@ def system_update_prompt(preview=False):
         selected=result.stdout.strip()
         if selected not in {key for key,_ in choices}:raise RuntimeError('Invalid desktop dialog selection')
         return selected
+    def confirm(message):
+        result=sp.run([dialog,'--title','Desktop Extensions update','--yesno',message],capture_output=True,text=True)
+        if result.returncode not in (0,1):raise RuntimeError('Desktop dialog failed')
+        return result.returncode==0
     actions=[(a['id'],a['label']) for a in report['actions'] if a['id']!='cancel']
     message=update_warning_markup(report,preview=preview)
     while True:
@@ -4235,10 +4239,24 @@ def system_update_prompt(preview=False):
             if channel=='cancel':continue
             try:
                 result=check_manager_update(channel)
-                show('Channel: '+channel+'\nStatus: '+result['status']+'\nInstalled: '+result['installed_version']+
-                     '\nCandidate: '+result['candidate_version']+'\n\nNo update was installed.')
             except Exception as exc:
-                show('Update check failed ('+type(exc).__name__+'). No update was installed. Try owo self-update check '+channel+' for details.')
+                show('Update check failed ('+type(exc).__name__+'). No update was installed. Try owo self-update check '+channel+' for details.');continue
+            detail=('Channel: '+channel+'\nStatus: '+result['status']+'\nInstalled: '+result['installed_version']+
+                    '\nCandidate: '+result['candidate_version'])
+            if preview or result['status']!='available':
+                show(detail+'\n\nNo update was installed.');continue
+            if not confirm(detail+'\n\nInstall the latest '+channel+' update now? The candidate is checked again before installation. Updates currently trust GitHub and HTTPS.'):
+                continue
+            try:
+                with progress('Install '+channel+' Desktop Extensions update'):
+                    changed=nightly_update() if channel=='nightly' else update_manager(manual=True)
+            except Exception as exc:
+                show('Desktop Extensions update failed ('+type(exc).__name__+'). Inspect the terminal output and verify the installed version before retrying.');continue
+            if not changed:
+                show('Desktop Extensions is already current. No update was installed.');continue
+            show('Desktop Extensions updated. The compatibility check will reopen using the new version.')
+            try:os.execv(sys.executable,[sys.executable,str(EXE),'system-update','start'])
+            except OSError as exc:raise RuntimeError('Desktop Extensions updated, but the compatibility check could not restart; reopen it from the application menu') from exc
 
 
 def system_update_prompt_preview():
