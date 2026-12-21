@@ -6653,7 +6653,40 @@ def replication_copy_result(report,selection):
                        'Existing differences were preserved; unsupported entries and the live image were skipped. Checks do not cover all metadata or establish a consistent snapshot.')}
 
 
-def replication_copy_missing(source,replica,expected=None,progress_hook=None,temporary_hook=None,selection=None,destination=None,defer_output=False,expected_manifest=None):
+def replication_offline_source_check(mount,image):
+    '''Reject writable aliases and attached loops before copying a detached image.'''
+    try:
+        raw=Path('/proc/self/mountinfo').read_bytes()
+        if not raw or len(raw)>4*1024*1024:raise ValueError('mount table unavailable')
+        lines=raw.decode('utf-8').splitlines()
+        config=settings()
+        root=config.get('storage_root') if config.get('storage_mode')=='isolated' else '/var/mnt/Linux'
+        if not isinstance(root,str) or not root.startswith('/') or os.path.normpath(root)!=root:
+            raise ValueError('invalid software mount')
+        found=False
+        for line in lines:
+            left,sep,right=line.partition(' - ');fields=left.split()
+            if not sep or len(fields)<6 or len(right.split())<3:raise ValueError('invalid mount table')
+            encoded=fields[4]
+            if re.search(r'\\(?!040|011|012|134)',encoded):raise ValueError('invalid mount escape')
+            target=re.sub(r'\\(040|011|012|134)',lambda m:{'040':' ','011':'\t','012':'\n','134':'\\'}[m.group(1)],encoded)
+            if target==root:raise RuntimeError('Offline copy denied: configured software mount is still active')
+            if fields[2]==mount['device']:
+                found=True
+                modes=set(fields[5].split(',')) & {'ro','rw'}
+                if modes!={'ro'}:raise RuntimeError('Offline copy denied: source filesystem has a writable mount alias')
+        if not found:raise ValueError('source mount missing')
+        info=os.stat(image,follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or os.path.realpath(image)!=image:
+            raise ValueError('image path is unsafe')
+        if str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))!=mount['device']:
+            raise ValueError('image is not on source filesystem')
+        image_check_loops(info)
+    except (OSError,ValueError,KeyError) as exc:
+        raise RuntimeError('Offline copy denied: source mount or image could not be verified') from exc
+
+
+def replication_copy_missing(source,replica,expected=None,progress_hook=None,temporary_hook=None,selection=None,destination=None,defer_output=False,expected_manifest=None,offline=False):
     """Perform an explicitly requested, non-overwriting partial bulk copy."""
     before=replication_inspect(source,replica)
     if expected is not None and replication_job_identity(before)!=expected:
@@ -6661,7 +6694,11 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
     if before['source']['mode'] not in ('ro','rw') or before['replica']['mode']!='rw':
         raise RuntimeError('Replication denied: source mount mode must be known and replica mounted read/write; no mounts were changed')
     image=before['active_software_image']
-    if (image.get('status')!='observed' or
+    if offline:
+        if selection is None or expected_manifest is None or before['source']['mode']!='ro' or image.get('status')=='observed':
+            raise RuntimeError('Offline copy requires a read-only source, a manifest, and no active configured image')
+        replication_offline_source_check(before['source'],str(Path(source).joinpath(*selection)))
+    elif (image.get('status')!='observed' or
             (selection is None and (image.get('backing_uuid')!=before['source']['uuid'] or
                                     image.get('backing_mountpoint')!=source))):
         raise RuntimeError('Replication denied: active software image could not be verified for this copy')
@@ -6678,20 +6715,25 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
             return str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))==expected
         if not match_device(sfd,before['source']['device']) or not match_device(dfd,before['replica']['device']):
             raise RuntimeError('Replication denied: open filesystems do not match the observed devices')
-        image_stat=os.stat(image['backing_file'],follow_symlinks=False)
-        if not stat.S_ISREG(image_stat.st_mode) or (selection is None and image_stat.st_dev!=os.fstat(sfd).st_dev):
+        image_stat=None if offline else os.stat(image['backing_file'],follow_symlinks=False)
+        if not offline and (not stat.S_ISREG(image_stat.st_mode) or (selection is None and image_stat.st_dev!=os.fstat(sfd).st_dev)):
             raise RuntimeError('Replication denied: cannot identify the active image inode')
-        print('[REPLICATION] Copying missing regular files and comparing existing files; existing files are not replaced.',file=sys.stderr,flush=True)
-        print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
+        if offline:
+            print('[REPLICATION] Copying the detached image to a new file; no activation or deletion is performed.',file=sys.stderr,flush=True)
+        else:
+            print('[REPLICATION] Copying missing regular files and comparing existing files; existing files are not replaced.',file=sys.stderr,flush=True)
+            print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
         with progress('Copy and verify new replica files'):
             options={'progress_hook':progress_hook,'temporary_hook':temporary_hook,'selection':selection,'destination':destination}
             if expected_manifest is not None:options['expected_manifest']=expected_manifest
-            replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report,**options)
+            replication_copy_tree(sfd,dfd,None if offline else (image_stat.st_dev,image_stat.st_ino),report,**options)
         after=replication_inspect(source,replica)
-        active_after=os.stat(image['backing_file'],follow_symlinks=False)
+        active_after=None if offline else os.stat(image['backing_file'],follow_symlinks=False)
+        if offline:replication_offline_source_check(after['source'],str(Path(source).joinpath(*selection)))
         if (after['source']!=before['source'] or after['replica']!=before['replica'] or
-                after['active_software_image']!=image or not stat.S_ISREG(active_after.st_mode) or
-                (image_stat.st_dev,image_stat.st_ino)!=(active_after.st_dev,active_after.st_ino) or
+                after['active_software_image']!=image or
+                (not offline and (not stat.S_ISREG(active_after.st_mode) or
+                 (image_stat.st_dev,image_stat.st_ino)!=(active_after.st_dev,active_after.st_ino))) or
                 replication_nested_mounts((source,replica))):
             raise RuntimeError('Replication stopped: mount or image identity changed; review the partial copy')
         if not defer_output:print(json.dumps(replication_copy_result(report,selection),indent=2))
@@ -6984,8 +7026,8 @@ def replication_job_parse(data,job_id):
     try:
         value=json.loads(data,object_pairs_hook=unique)
         keys={'version','id','state','attempt','identity','statistics','error','updated'}
-        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2,3,4,5,6,7) or
-                set(value)!=(keys if value['version']==1 else keys|({'temporary_files','scope','expected_manifest','filesystem_check'} if value['version']==7 else ({'temporary_files','scope','expected_manifest'} if value['version']==6 else ({'temporary_files','scope'} if value['version']>=4 else {'temporary_files'})))) or
+        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2,3,4,5,6,7,8) or
+                set(value)!=(keys if value['version']==1 else keys|({'temporary_files','scope','expected_manifest','filesystem_check'} if value['version'] in (7,8) else ({'temporary_files','scope','expected_manifest'} if value['version']==6 else ({'temporary_files','scope'} if value['version']>=4 else {'temporary_files'})))) or
                 value['id']!=job_id or value['state'] not in ('running','failed','partial_complete','abandoned') or
                 type(value['attempt']) is not int or not 1<=value['attempt']<=10000 or
                 not isinstance(value['identity'],dict) or set(value['identity'])!={'source','replica','active_software_image'} or
@@ -7011,11 +7053,11 @@ def replication_job_parse(data,job_id):
                         not all(isinstance(part,str) and part not in ('','.','..') and '/' not in part and '\x00' not in part for part in dest) or
                         (scope['kind']=='tree' and dest) or (scope['kind']=='snapshot' and not dest)):
                     raise ValueError('invalid copy destination')
-        if value['version'] in (6,7):
+        if value['version'] in (6,7,8):
             if value['scope']['kind']!='snapshot':raise ValueError('manifest requires snapshot scope')
             image_manifest_validate(value['expected_manifest'])
-        if value['version']==7 and value['filesystem_check'] is not True:raise ValueError('invalid filesystem check setting')
-        if value['version'] in (2,3,4,5,6,7):
+        if value['version'] in (7,8) and value['filesystem_check'] is not True:raise ValueError('invalid filesystem check setting')
+        if value['version'] in (2,3,4,5,6,7,8):
             temp=value['temporary_files']
             if not isinstance(temp,list) or len(temp)>64:raise ValueError('invalid temporary file inventory')
             seen=set()
@@ -7158,7 +7200,9 @@ def replication_update_guard():
         raise RuntimeError('Replication denied: SteamOS timer recovery marker could not be checked')
 
 
-def replication_job_run(source=None,replica=None,job_id=None,selection=None,destination=None,manifest=None,filesystem_check=False):
+def replication_job_run(source=None,replica=None,job_id=None,selection=None,destination=None,manifest=None,filesystem_check=False,offline=False):
+    if type(offline) is not bool or (offline and (job_id is not None or selection is None or manifest is None or not filesystem_check)):
+        raise RuntimeError('Offline copy requires a selected image, manifest, and --check-filesystem')
     if manifest is not None and (job_id is not None or selection is None):
         raise RuntimeError('A manifest can only be supplied when starting a snapshot copy')
     if type(filesystem_check) is not bool or (filesystem_check and (manifest is None or selection is None or job_id is not None)):
@@ -7185,7 +7229,11 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
             if identity['source']['mode'] not in ('ro','rw') or identity['replica']['mode']!='rw':
                 raise RuntimeError('Replication denied: source mount mode must be known and replica mounted read/write; no mounts were changed')
             image=observed['active_software_image']
-            if (image.get('status')!='observed' or
+            if offline:
+                if identity['source']['mode']!='ro' or image.get('status')=='observed':
+                    raise RuntimeError('Offline copy requires a read-only source and no active configured image')
+                replication_offline_source_check(identity['source'],str(Path(source).joinpath(*parts)))
+            elif (image.get('status')!='observed' or
                     (not parts and (image.get('backing_uuid')!=observed['source']['uuid'] or
                                     image.get('backing_mountpoint')!=source))):
                 raise RuntimeError('Replication denied: active software image could not be verified for this copy')
@@ -7196,11 +7244,11 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
                 try:
                     if os.path.realpath(candidate)!=str(candidate) or os.path.realpath(target_path.parent)!=str(target_path.parent):
                         raise ValueError('symlink path')
-                    info=candidate.lstat();active=os.stat(image['backing_file'],follow_symlinks=False)
+                    info=candidate.lstat();active=None if offline else os.stat(image['backing_file'],follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):raise ValueError('not regular')
                     if expected_manifest is not None and info.st_size!=expected_manifest['size_bytes']:
                         raise RuntimeError('Snapshot copy denied: source size does not match the supplied manifest')
-                    if (info.st_dev,info.st_ino)==(active.st_dev,active.st_ino):
+                    if active is not None and (info.st_dev,info.st_ino)==(active.st_dev,active.st_ino):
                         raise RuntimeError('Snapshot copy denied: selected file is the active software image')
                     if os.path.lexists(target_path):raise RuntimeError('Snapshot copy denied: destination already exists')
                 except (OSError,ValueError) as exc:
@@ -7208,13 +7256,15 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
                 if filesystem_check:
                     check=image_check(str(candidate))
                     if check.get('result')!='clean':raise RuntimeError('Snapshot copy denied: filesystem check did not pass')
+                    if offline and (not settings().get('storage_uuid') or check.get('filesystem_uuid')!=settings().get('storage_uuid')):
+                        raise RuntimeError('Offline copy denied: image UUID differs from configured software storage')
                     replication_update_guard()
                     if replication_job_identity(replication_inspect(source,replica))!=identity:
                         raise RuntimeError('Snapshot copy denied: storage identity changed during filesystem check')
                     prechecked=True
             job_id=secrets.token_hex(8)
             with replication_job_record(jobs,job_id,create=True) as state:
-                record={'version':7 if filesystem_check else (6 if expected_manifest is not None else 5),'id':job_id,'state':'running','attempt':1,'identity':identity,
+                record={'version':8 if offline else (7 if filesystem_check else (6 if expected_manifest is not None else 5)),'id':job_id,'state':'running','attempt':1,'identity':identity,
                         'statistics':{},'error':'','updated':'','temporary_files':[],
                         'scope':{'kind':'snapshot' if parts else 'tree','path':list(parts),'destination':list(dest_parts)}}
                 if expected_manifest is not None:record['expected_manifest']=expected_manifest
@@ -7263,17 +7313,20 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
                 if record['scope']['kind']=='snapshot':
                     options['selection']=record['scope']['path']
                     options['destination']=record['scope']['destination']
-                    if record['version'] in (6,7):options['expected_manifest']=record['expected_manifest']
-                    if record['version']==7 and not prechecked:
+                    if record['version'] in (6,7,8):options['expected_manifest']=record['expected_manifest']
+                    if record['version']==8:options['offline']=True
+                    if record['version'] in (7,8) and not prechecked:
                         candidate=str(Path(source).joinpath(*record['scope']['path']))
                         check=image_check(candidate)
                         if check.get('result')!='clean':raise RuntimeError('Snapshot copy stopped: filesystem check did not pass')
+                        if record['version']==8 and (not settings().get('storage_uuid') or check.get('filesystem_uuid')!=settings().get('storage_uuid')):
+                            raise RuntimeError('Offline copy stopped: image UUID differs from configured software storage')
                         replication_update_guard()
                     print('[REPLICATION] Copying only the selected snapshot; consistency and authority are not verified.',file=sys.stderr,flush=True)
                 result=replication_copy_missing(source,replica,**options)
-                if record['version'] in (6,7) and result.get('manifest_matched')!=1:
+                if record['version'] in (6,7,8) and result.get('manifest_matched')!=1:
                     raise RuntimeError('Snapshot copy did not verify the saved manifest; inspect the job')
-                if record['version']==7:result['filesystem_checked']=1
+                if record['version'] in (7,8):result['filesystem_checked']=1
                 replication_update_guard()
                 record['statistics']=dict(result);record['state']='partial_complete';record['error']=''
                 replication_job_write(state,record)
@@ -7363,12 +7416,12 @@ def main():
         if len(sys.argv)==6 and sys.argv[2]=='copy-missing' and sys.argv[5]=='--apply':
             replication_job_run(source=sys.argv[3],replica=sys.argv[4]); return
         if len(sys.argv)>2 and sys.argv[2]=='copy-snapshot':
-            usage='Usage: owo replication copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] --apply'
+            usage='Usage: owo replication copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply'
             if len(sys.argv)<7 or sys.argv[-1]!='--apply':raise RuntimeError(usage)
             extra=sys.argv[6:-1];options={};index=0
             while index<len(extra):
                 flag=extra[index]
-                if flag=='--check-filesystem':
+                if flag in ('--check-filesystem','--offline'):
                     if flag in options:raise RuntimeError(usage)
                     options[flag]=True;index+=1;continue
                 if flag not in ('--to','--manifest') or flag in options or index+1>=len(extra) or extra[index+1].startswith('--'):
@@ -7378,8 +7431,9 @@ def main():
             if '--to' in options:args['destination']=options['--to']
             if '--manifest' in options:args['manifest']=options['--manifest']
             if '--check-filesystem' in options:args['filesystem_check']=True
+            if '--offline' in options:args['offline']=True
             replication_job_run(**args);return
-        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
         else: replication_compare(sys.argv[3],sys.argv[4])
         return
@@ -7500,7 +7554,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
