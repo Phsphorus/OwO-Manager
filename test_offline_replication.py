@@ -33,6 +33,42 @@ class OfflineCopyTests(unittest.TestCase):
         self.run_copy();self.assertEqual((self.dst/'image.img').read_bytes(),self.image.read_bytes())
         row=self.rows()[0];self.assertEqual(row['version'],8);self.assertEqual(row['statistics']['manifest_matched'],1)
         self.assertEqual(row['statistics']['filesystem_checked'],1);self.assertEqual(row['state'],'partial_complete')
+    def test_stage_image_computes_and_persists_manifest_before_copy(self):
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='image.img',filesystem_check=True,offline=True,auto_manifest=True)
+        row=self.rows()[0];self.assertEqual(row['version'],8)
+        self.assertEqual(row['expected_manifest']['sha256'],hashlib.sha256(self.image.read_bytes()).hexdigest())
+        self.assertEqual((self.dst/'image.img').read_bytes(),self.image.read_bytes())
+        self.assertEqual(row['statistics']['filesystem_checked'],1)
+    def test_stage_image_preserves_existing_replica_and_skips_hash(self):
+        (self.dst/'image.img').write_bytes(b'old replica')
+        hash_fn=mock.Mock()
+        with mock.patch.dict(self.ns,{'image_manifest_hash':hash_fn}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'destination already exists'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='image.img',filesystem_check=True,offline=True,auto_manifest=True)
+        self.assertEqual((self.dst/'image.img').read_bytes(),b'old replica');hash_fn.assert_not_called();self.assertEqual(self.rows(),[])
+    def test_auto_manifest_failure_before_copy_creates_no_job(self):
+        with mock.patch.dict(self.ns,{'image_manifest_hash':mock.Mock(side_effect=RuntimeError('checksum interrupted'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'checksum interrupted'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='image.img',filesystem_check=True,offline=True,auto_manifest=True)
+        self.assertEqual(self.rows(),[]);self.assertFalse((self.dst/'image.img').exists())
+    def test_auto_manifest_copy_rechecks_on_resume(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('interrupted'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='image.img',filesystem_check=True,offline=True,auto_manifest=True)
+        row=self.rows()[0];self.assertEqual(row['state'],'failed')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(self.check.call_count,2);self.assertEqual((self.dst/'image.img').read_bytes(),self.image.read_bytes())
+    def test_auto_manifest_rejects_changed_mount_identity(self):
+        old=self.ns['image_manifest_hash']
+        def changed(path):
+            result=old(path);self.inventory['source']['uuid']='changed';return result
+        # Return distinct snapshots, as the real inspector does.
+        import copy
+        with mock.patch.dict(self.ns,{'image_manifest_hash':changed,'replication_inspect':lambda a,b:copy.deepcopy(self.inventory)}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'storage identity changed'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='image.img',filesystem_check=True,offline=True,auto_manifest=True)
+        self.assertEqual(self.rows(),[]);self.assertFalse((self.dst/'image.img').exists())
     def test_source_must_be_readonly_and_image_unmounted(self):
         for source_mode,active in [('rw',{'status':'unavailable'}),('ro',{'status':'observed'})]:
             self.inventory['source']['mode']=source_mode;self.inventory['active_software_image']=active

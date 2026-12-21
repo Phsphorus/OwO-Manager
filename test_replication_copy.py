@@ -247,6 +247,17 @@ class CopyMissingTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
             fn.assert_not_called()
 
+    def test_stage_image_command_enables_offline_checked_copy(self):
+        import sys
+        ns=M['main'].__globals__;fn=mock.Mock()
+        argv=['owo','replication','stage-image','/source','/replica','db/image.img','--to','staged/image.img','--apply']
+        with mock.patch.object(sys,'argv',argv),mock.patch.dict(ns,{'replication_job_run':fn}):M['main']()
+        fn.assert_called_once_with(source='/source',replica='/replica',selection='db/image.img',destination='staged/image.img',offline=True,filesystem_check=True,auto_manifest=True)
+        fn.reset_mock()
+        with mock.patch.object(sys,'argv',argv[:-1]),mock.patch.dict(ns,{'replication_job_run':fn}):
+            with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+        fn.assert_not_called()
+
     def test_snapshot_command_passes_offline_flag(self):
         import sys
         ns=M['main'].__globals__
