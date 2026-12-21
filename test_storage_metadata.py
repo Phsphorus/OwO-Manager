@@ -105,6 +105,59 @@ class MetadataBackupTests(unittest.TestCase):
         with self.assertRaises(OSError): self.export()
         self.assertFalse(self.out.exists())
 
+    def test_compare_reports_differences_missing_and_newer_records(self):
+        self.export()
+        (self.state/'exports.json').write_text('{"packages":["changed"]}')
+        (self.state/'transactions'/('a'*16+'.json')).unlink()
+        (self.state/'transactions'/('b'*16+'.json')).write_text('{"state":"complete"}')
+        report=M['metadata_compare_archive'](str(self.out))
+        rows={row['name']:row for row in report['entries']}
+        self.assertEqual(report['operation_lock'],'held')
+        self.assertEqual(rows['state/exports.json']['comparison'],'different')
+        self.assertEqual(rows['state/transactions/'+('a'*16)+'.json']['comparison'],'archive_only')
+        self.assertEqual(rows['state/transactions/'+('b'*16)+'.json']['comparison'],'not_captured')
+        self.assertEqual(rows['config/config.json']['comparison'],'match')
+        self.assertEqual((self.state/'exports.json').read_text(),'{"packages":["changed"]}')
+
+    def test_compare_refuses_busy_lock_without_writes(self):
+        self.export();fd=os.open(self.state/'lock',os.O_RDWR)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError,'in progress'):M['metadata_compare_archive'](str(self.out))
+        finally:os.close(fd)
+
+    def test_recovery_plan_matches_image_uuid_but_never_activates(self):
+        self.export()
+        fake={'image_signature':{'status':'observed','uuid':'test'}}
+        with mock.patch.dict(self.ns,{'storage_adoption_inspect':lambda path:fake}):
+            result=M['metadata_recovery_plan'](str(self.out),'/candidate.img')
+        self.assertTrue(result['image_uuid_matches'])
+        self.assertFalse(result['activation_implemented'])
+        self.assertEqual(result['decision'],'blocked')
+        fake['image_signature']['uuid']='different'
+        with mock.patch.dict(self.ns,{'storage_adoption_inspect':lambda path:fake}):
+            result=M['metadata_recovery_plan'](str(self.out),'/candidate.img')
+        self.assertFalse(result['image_uuid_matches'])
+
+    def test_plan_cannot_infer_uuid_from_invalid_config_or_unobserved_image(self):
+        (self.config/'config.json').write_text('{invalid')
+        self.export()
+        fake={'image_signature':{'status':'unavailable'}}
+        with mock.patch.dict(self.ns,{'storage_adoption_inspect':lambda path:fake}):
+            result=M['metadata_recovery_plan'](str(self.out),'/candidate.img')
+        self.assertIsNone(result['archive_image_uuid'])
+        self.assertIsNone(result['image_uuid_matches'])
+        self.assertEqual(result['decision'],'blocked')
+
+    def test_old_archive_does_not_claim_new_fields_were_absent(self):
+        self.export();doc=json.loads(self.out.read_text());doc['version']=1
+        doc['files'].pop('config/containers/storage.conf');doc['absent'].remove('system/fstab')
+        self.out.write_text(json.dumps(doc))
+        report=M['metadata_compare_archive'](str(self.out))
+        rows={row['name']:row for row in report['entries']}
+        self.assertEqual(rows['config/containers/storage.conf']['comparison'],'not_captured')
+        self.assertEqual(rows['system/fstab']['comparison'],'not_captured')
+
     def test_no_overwrite_and_integrity_failure(self):
         self.export();before=self.out.read_bytes()
         with self.assertRaisesRegex(RuntimeError,'already exists'):self.export()

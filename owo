@@ -4933,6 +4933,114 @@ def metadata_unpack(path,destination):
                       'warning':'Files were not installed; do not overwrite live OwO state without verifying compatibility and recovery.'},indent=2))
 
 
+
+
+def metadata_live_paths():
+    return {'config/config.json':CONFIG,'config/storage.conf':CONFIG.parent/'storage.conf',
+            'config/containers/storage.conf':METADATA_PODMAN_CONFIG,'system/fstab':METADATA_FSTAB,
+            'state/exports.json':STATE/'exports.json','state/environments.json':STATE/'environments.json',
+            'state/snapshots.json':STATE/'snapshots.json','state/storage-growth.json':STATE/'storage-growth.json'}
+
+
+def metadata_compare_archive(path,loaded=None):
+    """Compare archive and live host metadata without applying either copy."""
+    doc,archived=metadata_load(path) if loaded is None else loaded
+    supported=METADATA_FIXED_V1 if doc['version']==1 else METADATA_FIXED_V2
+    paths=metadata_live_paths(); lock_fd=None; lock_status='unavailable'
+    try:
+        if STATE.is_dir() and not STATE.is_symlink() and os.path.realpath(str(STATE))==str(STATE):
+            try:
+                lock_fd=os.open(STATE/'lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+            except FileNotFoundError: lock_status='missing'
+            else:
+                info=os.fstat(lock_fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1:
+                    raise RuntimeError('Comparison denied: unsafe OwO operation lock')
+                try: fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError as exc: raise RuntimeError('Comparison denied: an OwO operation is in progress') from exc
+                lock_status='held'
+        transaction_status='not_present'
+        try:
+            directory=transaction_dir()
+            if os.path.lexists(directory):
+                if os.path.realpath(str(directory))!=str(directory): raise ValueError('unsafe transaction path')
+                with os.scandir(directory) as entries:
+                    for index,entry in enumerate(entries):
+                        if index>=10000: raise ValueError('too many transactions')
+                        if not entry.name.endswith('.json') or not TX_ID.fullmatch(entry.name[:-5]): continue
+                        if not entry.is_file(follow_symlinks=False): raise ValueError('unsafe transaction entry')
+                        paths['state/transactions/'+entry.name]=Path(entry.path)
+                transaction_status='observed'
+        except (OSError,RuntimeError,ValueError):
+            transaction_status='unavailable'
+        names=set(paths)|set(archived)|set(doc['absent'])
+        rows=[]
+        for name in sorted(names):
+            if not metadata_allowed(name,METADATA_FIXED_V2): continue
+            if name not in paths and name.startswith('state/transactions/'):
+                paths[name]=STATE/'transactions'/name.rsplit('/',1)[1]
+            target=paths.get(name)
+            old='captured' if name in archived else 'absent' if name in doc['absent'] else 'not_captured'
+            live='unknown'; comparison='unknown'
+            try:
+                if target is None or os.path.realpath(str(target.parent))!=str(target.parent):
+                    raise ValueError('unsafe parent path')
+                if name.startswith('state/transactions/') and transaction_status=='unavailable':
+                    raise ValueError('transaction directory unavailable')
+                if not os.path.lexists(target): live='missing'
+                else:
+                    data=metadata_read_file(target,require_root=name=='system/fstab')
+                    live='observed'
+                    if old=='captured': comparison='match' if data==archived[name] else 'different'
+            except (OSError,ValueError,RuntimeError): pass
+            if live=='missing' and old=='captured': comparison='archive_only'
+            elif live=='observed' and old=='absent': comparison='host_only'
+            elif live=='missing' and old=='absent': comparison='both_absent'
+            elif old=='not_captured': comparison='not_captured'
+            rows.append({'name':name,'archive':old,'host':live,'comparison':comparison})
+        return {'archive_version':doc['version'],'operation_lock':lock_status,
+                'live_transactions':transaction_status,'entries':rows,
+                'warning':'Read-only comparison only. Missing or changed files are not automatically safe to restore or delete; external writers and races remain possible.'}
+    finally:
+        if lock_fd is not None: os.close(lock_fd)
+
+
+def metadata_recovery_plan(archive,candidate):
+    doc,files=metadata_load(archive)
+    compare=metadata_compare_archive(archive,(doc,files))
+    candidate_info=storage_adoption_inspect(candidate)
+    expected=None
+    try:
+        def unique(pairs):
+            result={}
+            for k,v in pairs:
+                if k in result: raise ValueError('duplicate key')
+                result[k]=v
+            return result
+        config=json.loads(files['config/config.json'],object_pairs_hook=unique)
+        if isinstance(config,dict) and isinstance(config.get('storage_uuid'),str) and config['storage_uuid']:
+            expected=config['storage_uuid']
+    except (ValueError,KeyError,UnicodeError,TypeError): pass
+    observed=candidate_info['image_signature']
+    actual=observed.get('uuid') if observed.get('status')=='observed' else None
+    same=(expected==actual) if expected and actual else None
+    findings=[]
+    if expected is None: findings.append('Archived configured software UUID is unavailable or invalid.')
+    if actual is None: findings.append('Candidate image UUID is not observed; select an image file to check its signature.')
+    elif same is False: findings.append('Candidate image UUID differs from the archive configuration.')
+    if any(row['comparison']=='different' for row in compare['entries']):
+        findings.append('Some current host metadata differs from the archive; preserve and inspect both versions.')
+    if any(row['comparison']=='archive_only' for row in compare['entries']):
+        findings.append('Some archived metadata is missing from the current host.')
+    if compare['operation_lock']!='held' or compare['live_transactions']=='unavailable' or any(row['host']=='unknown' for row in compare['entries']):
+        findings.append('Some live host metadata could not be observed consistently.')
+    findings.append('An image signature and matching UUID do not prove integrity or establish which copy is authoritative.')
+    return {'decision':'blocked','activation_implemented':False,'archive_version':doc['version'],
+            'archive_image_uuid':expected,'candidate_image_uuid':actual,'image_uuid_matches':same,
+            'findings':findings,'metadata_comparison':compare,'candidate':candidate_info,
+            'warning':'Plan only: no metadata restored, files changed, mounts switched, or update gate installed.'}
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
@@ -4940,8 +5048,10 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='storage' and len(sys.argv)>2 and sys.argv[2]=='metadata':
         if len(sys.argv)==5 and sys.argv[3]=='export': metadata_export(sys.argv[4]); return
         if len(sys.argv)==5 and sys.argv[3]=='inspect': metadata_inspect(sys.argv[4]); return
+        if len(sys.argv)==5 and sys.argv[3]=='compare': print(json.dumps(metadata_compare_archive(sys.argv[4]),indent=2)); return
+        if len(sys.argv)==6 and sys.argv[3]=='plan': print(json.dumps(metadata_recovery_plan(sys.argv[4],sys.argv[5]),indent=2)); return
         if len(sys.argv)==6 and sys.argv[3]=='unpack': metadata_unpack(sys.argv[4],sys.argv[5]); return
-        raise RuntimeError('Usage: owo storage metadata export|inspect FILE | unpack FILE NEW_DIRECTORY')
+        raise RuntimeError('Usage: owo storage metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE')
     if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','inspect']:
         if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
@@ -5044,7 +5154,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect FILE | unpack FILE NEW_DIRECTORY | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
