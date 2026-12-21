@@ -1,5 +1,7 @@
 import contextlib
+import hashlib
 import io
+import json
 import os
 import runpy
 import tempfile
@@ -419,6 +421,93 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertEqual((self.dst/'snapshots/software.img').read_bytes(),data)
         self.assertFalse((self.dst/'snapshots/other.img').exists());self.assertFalse((self.dst/'new.txt').exists())
         self.assertFalse((self.dst/'Software.img').exists())
+
+    def test_snapshot_manifest_matches_before_publication(self):
+        content=b'known snapshot';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json'
+        manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+        row=self.job_rows()[0]
+        self.assertEqual(row['version'],6);self.assertEqual(row['statistics']['manifest_matched'],1)
+        self.assertEqual(row['expected_manifest']['sha256'],hashlib.sha256(content).hexdigest())
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+
+    def test_snapshot_wrong_manifest_never_publishes(self):
+        content=b'known snapshot';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json'
+        manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':'0'*64}))
+        with contextlib.redirect_stdout(io.StringIO()) as output,contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'checksum does not match'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+        self.assertNotIn('snapshot_copy_complete',output.getvalue())
+        self.assertFalse((self.dst/'snapshot.img').exists())
+        row=self.job_rows()[0];self.assertEqual(row['state'],'failed');self.assertEqual(len(row['temporary_files']),1)
+
+    def test_snapshot_wrong_size_or_invalid_manifest_creates_no_job(self):
+        (self.src/'snapshot.img').write_bytes(b'data');manifest=self.root/'manifest.json'
+        manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':99,'sha256':'0'*64}))
+        with self.assertRaisesRegex(RuntimeError,'source size'):M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+        manifest.write_text('{bad')
+        with self.assertRaisesRegex(RuntimeError,'manifest'):M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+        self.assertEqual(self.job_rows(),[]);self.assertFalse((self.dst/'snapshot.img').exists())
+
+    def test_invalid_recorded_manifest_cannot_be_resumed(self):
+        content=b'known snapshot';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json'
+        manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('interrupted'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+        row=self.job_rows()[0];row['expected_manifest']['sha256']='invalid'
+        (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
+        with self.assertRaisesRegex(RuntimeError,'journal is missing or invalid'):M['replication_job_run'](job_id=row['id'])
+        self.assertFalse((self.dst/'snapshot.img').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_snapshot_manifest_is_pinned_across_crash_and_external_change(self):
+        content=b'X'*(2*1024*1024)+b'end';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';expected={'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}
+        manifest.write_text(json.dumps(expected));pid=os.fork()
+        if pid==0:
+            old_write=os.write
+            def crash(fd,data):
+                count=old_write(fd,data)
+                try:name=os.readlink('/proc/self/fd/'+str(fd))
+                except OSError:name=''
+                if '.owo-copy-' in name:os._exit(77)
+                return count
+            try:
+                with mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];self.assertEqual(row['expected_manifest'],expected)
+        manifest.write_text(json.dumps(dict(expected,sha256='0'*64)))
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+        self.assertEqual(self.job_rows()[0]['statistics']['manifest_matched'],1)
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_snapshot_manifest_checked_when_resuming_after_publication(self):
+        content=b'known data';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        pid=os.fork()
+        if pid==0:
+            old_link=os.link
+            def crash(source,destination,*args,**kwargs):
+                result=old_link(source,destination,*args,**kwargs)
+                if destination=='snapshot.img':os._exit(77)
+                return result
+            try:
+                with mock.patch.object(os,'link',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];target=self.dst/'snapshot.img';inode=target.stat().st_ino
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(target.stat().st_ino,inode);self.assertEqual(target.read_bytes(),content)
+        self.assertEqual(self.job_rows()[0]['statistics']['manifest_matched'],1)
 
     def test_snapshot_can_copy_from_mount_without_active_image(self):
         active=self.root/'active.img';active.write_bytes(b'live image')

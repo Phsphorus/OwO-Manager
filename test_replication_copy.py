@@ -235,6 +235,18 @@ class CopyMissingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
         fn.assert_not_called()
 
+    def test_snapshot_command_passes_manifest_and_rejects_ambiguous_flags(self):
+        import sys
+        ns=M['main'].__globals__;fn=mock.Mock()
+        argv=['owo','replication','copy-snapshot','/source','/replica','input.img','--manifest','/manifest','--to','stage.img','--apply']
+        with mock.patch.object(sys,'argv',argv),mock.patch.dict(ns,{'replication_job_run':fn}):M['main']()
+        fn.assert_called_once_with(source='/source',replica='/replica',selection='input.img',destination='stage.img',manifest='/manifest')
+        for args in (argv[:-1],argv[:-1]+['--manifest','/other','--apply'],argv[:-1]+['--unknown','x','--apply']):
+            fn.reset_mock()
+            with mock.patch.object(sys,'argv',args),mock.patch.dict(ns,{'replication_job_run':fn}):
+                with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+            fn.assert_not_called()
+
     def test_no_space_does_not_publish_or_modify_existing_files(self):
         with self.assertRaisesRegex(RuntimeError,'insufficient replica space'):
             M['replication_copy_tree'](self.sfd,self.dfd,self.identity,self.report,minimum_free=10**30)

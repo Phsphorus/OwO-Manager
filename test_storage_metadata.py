@@ -216,6 +216,18 @@ class MetadataBackupTests(unittest.TestCase):
         report=M['metadata_compare_archive'](str(self.out))
         self.assertEqual(next(x for x in report['entries'] if x['name']==name)['comparison'],'different')
 
+    def test_manifest_pinned_replication_journal_survives_metadata_export(self):
+        job=self.create_replication_record()
+        expected={'format':'owo-image-manifest','version':1,'size_bytes':3,'sha256':'a'*64}
+        with M['replication_jobs_locked']() as jobs:
+            with M['replication_job_record'](jobs,job) as state:
+                row=M['replication_job_read'](state,job);row['version']=6
+                row['temporary_files']=[];row['scope']={'kind':'snapshot','path':['image'],'destination':['staged']}
+                row['expected_manifest']=expected;M['replication_job_write'](state,row)
+        self.export();_,files=M['metadata_load'](self.out)
+        name='state/replication-jobs/'+job+'/gate.json'
+        self.assertEqual(json.loads(files[name])['expected_manifest'],expected)
+
     def test_metadata_export_refuses_active_replication_job(self):
         with M['replication_jobs_locked'](create=True):
             with self.assertRaisesRegex(RuntimeError,'another copy job'):self.export()
