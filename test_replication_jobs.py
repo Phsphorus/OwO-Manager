@@ -433,6 +433,107 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertEqual(row['expected_manifest']['sha256'],hashlib.sha256(content).hexdigest())
         self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
 
+    def test_snapshot_filesystem_check_and_manifest_are_connected(self):
+        content=b'known snapshot';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        check=mock.Mock(return_value={'result':'clean'})
+        with mock.patch.dict(self.ns,{'image_check':check}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+        row=self.job_rows()[0]
+        self.assertEqual(row['version'],7);self.assertTrue(row['filesystem_check'])
+        self.assertEqual(row['statistics']['filesystem_checked'],1);self.assertEqual(row['statistics']['manifest_matched'],1)
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+        check.assert_called_once_with(str(self.src/'snapshot.img'))
+
+    def test_snapshot_filesystem_check_runs_real_child_before_copy(self):
+        content=b'synthetic image';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        sysblock=self.root/'sysblock';sysblock.mkdir();marker=self.root/'fsck-ran';programs={}
+        sources={'losetup':'print(\'{"loopdevices":[]}\')\n','blkid':'print("TYPE=ext4\\nUUID=test")\n',
+                 'e2fsck':'import os,sys\nassert sys.argv[1:3]==["-f","-n"]\nassert open(sys.argv[3],"rb").read()==b"synthetic image"\nopen(os.environ["OWO_TEST_FSCK_MARKER"],"w").write("checked")\n'}
+        for name,body in sources.items():
+            path=self.root/name;path.write_text('#!/usr/bin/python3\n'+body);path.chmod(0o755);programs[name]=str(path)
+        with mock.patch.dict(self.ns,{'IMAGE_SYS_BLOCK':sysblock}),mock.patch.dict(os.environ,{'OWO_TEST_FSCK_MARKER':str(marker)}),mock.patch.object(M['shutil'],'which',side_effect=lambda name:programs.get(name)),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+        self.assertEqual(marker.read_text(),'checked');self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+        self.assertEqual(self.job_rows()[0]['statistics']['filesystem_checked'],1)
+
+    def test_snapshot_failed_filesystem_check_creates_no_job(self):
+        content=b'dirty';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        with mock.patch.dict(self.ns,{'image_check':lambda path:{'result':'issues_found'}}):
+            with self.assertRaisesRegex(RuntimeError,'filesystem check did not pass'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+        self.assertEqual(self.job_rows(),[]);self.assertFalse((self.dst/'snapshot.img').exists())
+
+    def test_snapshot_filesystem_check_requires_manifest(self):
+        (self.src/'snapshot.img').write_bytes(b'data')
+        with self.assertRaisesRegex(RuntimeError,'requires a manifest'):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',filesystem_check=True)
+        self.assertEqual(self.job_rows(),[])
+
+    def test_snapshot_resume_rechecks_filesystem_before_copy(self):
+        content=b'known snapshot';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        check=mock.Mock(side_effect=[{'result':'clean'},{'result':'issues_found'},{'result':'clean'}])
+        with mock.patch.dict(self.ns,{'image_check':check,'replication_copy_missing':mock.Mock(side_effect=RuntimeError('interrupted'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+        row=self.job_rows()[0]
+        with mock.patch.dict(self.ns,{'image_check':check}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'filesystem check did not pass'):M['replication_job_run'](job_id=row['id'])
+            self.assertFalse((self.dst/'snapshot.img').exists())
+            M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(check.call_count,3);self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+        self.assertEqual(self.job_rows()[0]['statistics']['filesystem_checked'],1)
+
+    def test_invalid_record_cannot_disable_required_filesystem_recheck(self):
+        content=b'data';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        with mock.patch.dict(self.ns,{'image_check':lambda path:{'result':'clean'},'replication_copy_missing':mock.Mock(side_effect=RuntimeError('interrupted'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+        row=self.job_rows()[0];row['filesystem_check']=False
+        (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
+        with self.assertRaisesRegex(RuntimeError,'journal is missing or invalid'):M['replication_job_run'](job_id=row['id'])
+        self.assertFalse((self.dst/'snapshot.img').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_filesystem_checked_snapshot_rechecks_after_process_crash(self):
+        content=b'X'*(2*1024*1024)+b'end';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        checks=self.root/'checks'
+        def check(path):
+            with checks.open('a') as output:output.write('checked\n')
+            return {'result':'clean'}
+        pid=os.fork()
+        if pid==0:
+            old_write=os.write
+            def crash(fd,data):
+                count=old_write(fd,data)
+                try:name=os.readlink('/proc/self/fd/'+str(fd))
+                except OSError:name=''
+                if '.owo-copy-' in name:os._exit(77)
+                return count
+            try:
+                with mock.patch.dict(self.ns,{'image_check':check}),mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];self.assertEqual(row['version'],7)
+        with mock.patch.dict(self.ns,{'image_check':check}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(checks.read_text().splitlines(),['checked','checked'])
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+
+    def test_update_start_during_filesystem_check_prevents_job_creation(self):
+        content=b'data';(self.src/'snapshot.img').write_bytes(content)
+        manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'format':'owo-image-manifest','version':1,'size_bytes':len(content),'sha256':hashlib.sha256(content).hexdigest()}))
+        guard=mock.Mock(side_effect=[None,RuntimeError('SteamOS update started')])
+        with mock.patch.dict(self.ns,{'image_check':lambda path:{'result':'clean'},'replication_update_guard':guard}):
+            with self.assertRaisesRegex(RuntimeError,'update started'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',manifest=str(manifest),filesystem_check=True)
+        self.assertEqual(self.job_rows(),[]);self.assertFalse((self.dst/'snapshot.img').exists())
+
     def test_snapshot_wrong_manifest_never_publishes(self):
         content=b'known snapshot';(self.src/'snapshot.img').write_bytes(content)
         manifest=self.root/'manifest.json'

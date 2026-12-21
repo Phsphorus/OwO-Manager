@@ -491,6 +491,18 @@ class MetadataBackupTests(unittest.TestCase):
         name='state/replication-jobs/'+job+'/gate.json'
         self.assertEqual(json.loads(files[name])['expected_manifest'],expected)
 
+    def test_filesystem_checked_replication_journal_survives_metadata_export(self):
+        job=self.create_replication_record()
+        expected={'format':'owo-image-manifest','version':1,'size_bytes':3,'sha256':'a'*64}
+        with M['replication_jobs_locked']() as jobs:
+            with M['replication_job_record'](jobs,job) as state:
+                row=M['replication_job_read'](state,job);row['version']=7
+                row['temporary_files']=[];row['scope']={'kind':'snapshot','path':['image'],'destination':['staged']}
+                row['expected_manifest']=expected;row['filesystem_check']=True;M['replication_job_write'](state,row)
+        self.export();_,files=M['metadata_load'](self.out)
+        record=json.loads(files['state/replication-jobs/'+job+'/gate.json'])
+        self.assertEqual(record['expected_manifest'],expected);self.assertTrue(record['filesystem_check'])
+
     def test_metadata_export_refuses_active_replication_job(self):
         with M['replication_jobs_locked'](create=True):
             with self.assertRaisesRegex(RuntimeError,'another copy job'):self.export()
