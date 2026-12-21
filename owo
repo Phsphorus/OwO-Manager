@@ -4608,10 +4608,53 @@ def replication_compare(source,replica):
     print('[REPLICATION] Comparison finished. No changes were applied; image contents were not compared.',file=sys.stderr,flush=True)
 
 
+
+
+def storage_adoption_inspect(candidate):
+    """Observe a user-selected storage directory or image, without adopting it."""
+    if (not isinstance(candidate,str) or not candidate.startswith('/') or '\x00' in candidate or
+            os.path.normpath(candidate)!=candidate or candidate=='/'):
+        raise RuntimeError('Adoption inspection requires an absolute normalized path')
+    try:
+        path=Path(candidate)
+        if path.is_symlink() or os.path.realpath(candidate)!=candidate:
+            raise RuntimeError('Adoption inspection cannot follow symlinked paths')
+        info=path.lstat()
+        if stat.S_ISDIR(info.st_mode): kind='directory'
+        elif stat.S_ISREG(info.st_mode): kind='file'
+        else: raise RuntimeError('Adoption inspection accepts only a directory or regular image file')
+        row=growth_mount(candidate)
+        target=row.get('target'); modes=set(str(row.get('options','')).split(',')) & {'ro','rw'}
+        if (not isinstance(target,str) or not target.startswith('/') or target=='/' or
+                not (candidate==target or candidate.startswith(target+'/')) or len(modes)!=1):
+            raise ValueError('candidate data mount is unavailable')
+        if not isinstance(row.get('maj:min'),str) or not re.fullmatch(r'[0-9]+:[0-9]+',row['maj:min']):
+            raise ValueError('device number is unavailable')
+        config=settings()
+        return {'operation':'read_only_adoption_inspection','selected':candidate,'kind':kind,
+                'size_bytes':info.st_size if kind=='file' else None,
+                'backing_mount':{'mountpoint':target,'filesystem':row.get('fstype'),
+                                 'uuid':row.get('uuid'),'source':row.get('source'),
+                                 'device':row['maj:min'],'mode':next(iter(modes)),
+                                 'filesystem_root':row.get('fsroot')},
+                'configured_storage_mode':config.get('storage_mode','legacy'),
+                'configured_storage_uuid':config.get('storage_uuid'),
+                'current_active_image':replication_active_image_observation(),
+                'adopted':False,'usable_as_offload':False,
+                'blockers':['The selected content and consistency have not been verified.',
+                            'Storage adoption, mount rewiring and recovery are not implemented.'],
+                'warning':'Inspection only; no files, mounts or configuration were changed.'}
+    except (OSError,ValueError,KeyError,sp.CalledProcessError) as exc:
+        raise RuntimeError('Adoption inspection could not verify the selected path and mount') from exc
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
+    if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','inspect']:
+        if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
+        print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
         if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
@@ -4711,7 +4754,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
