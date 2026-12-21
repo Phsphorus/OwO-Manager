@@ -36,7 +36,7 @@ class MetadataBackupTests(unittest.TestCase):
 
     def test_roundtrip_preserves_exact_files_and_absences(self):
         result=self.export();doc,files=M['metadata_load'](self.out)
-        self.assertEqual(result['result'],'exported');self.assertEqual(doc['version'],2)
+        self.assertEqual(result['result'],'exported');self.assertEqual(doc['version'],3)
         self.assertEqual(files['config/containers/storage.conf'],self.podman.read_bytes())
         self.assertIn('system/fstab',doc['absent'])
         self.assertEqual(files['config/config.json'],b'{"storage_uuid":"test"}')
@@ -192,5 +192,59 @@ class MetadataBackupTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):M['metadata_load'](self.out)
         self.out.write_text('{"format":"a","format":"b"}')
         with self.assertRaises(RuntimeError):M['metadata_load'](self.out)
+
+    def create_replication_record(self):
+        job='c'*16
+        identity={'source':{'mountpoint':'/mnt/source'},'replica':{'mountpoint':'/mnt/replica'},'active_software_image':{}}
+        record={'version':1,'id':job,'state':'failed','attempt':1,'identity':identity,'statistics':{},'error':'interrupted','updated':''}
+        with M['replication_jobs_locked'](create=True) as jobs:
+            with M['replication_job_record'](jobs,job,create=True) as state:M['replication_job_write'](state,record)
+        return job
+
+    def test_replication_journal_export_and_staged_recovery(self):
+        job=self.create_replication_record(); self.export()
+        doc,files=M['metadata_load'](self.out);name='state/replication-jobs/'+job+'/gate.json'
+        self.assertEqual(files[name],(self.state/'replication-jobs'/job/'gate.json').read_bytes())
+        target=self.root/'staged-jobs'
+        with contextlib.redirect_stdout(io.StringIO()):M['metadata_unpack'](str(self.out),str(target))
+        self.assertEqual((target/name).read_bytes(),files[name])
+        report=M['metadata_compare_archive'](str(self.out))
+        self.assertEqual(next(x for x in report['entries'] if x['name']==name)['comparison'],'match')
+        with M['replication_jobs_locked']() as jobs:
+            with M['replication_job_record'](jobs,job) as state:
+                row=M['replication_job_read'](state,job);row['state']='abandoned';M['replication_job_write'](state,row)
+        report=M['metadata_compare_archive'](str(self.out))
+        self.assertEqual(next(x for x in report['entries'] if x['name']==name)['comparison'],'different')
+
+    def test_metadata_export_refuses_active_replication_job(self):
+        with M['replication_jobs_locked'](create=True):
+            with self.assertRaisesRegex(RuntimeError,'another copy job'):self.export()
+        self.assertFalse(self.out.exists())
+
+    def test_legacy_archive_cannot_claim_to_include_replication_journal(self):
+        self.create_replication_record();self.export();doc=json.loads(self.out.read_text());doc['version']=2
+        self.out.write_text(json.dumps(doc))
+        with self.assertRaises(RuntimeError):M['metadata_load'](self.out)
+
+    def test_version_two_archive_remains_readable(self):
+        self.export();doc=json.loads(self.out.read_text());doc['version']=2;self.out.write_text(json.dumps(doc))
+        self.assertEqual(M['metadata_load'](self.out)[0]['version'],2)
+        job=self.create_replication_record()
+        rows=M['metadata_compare_archive'](str(self.out))['entries']
+        self.assertEqual(next(row for row in rows if job in row['name'])['comparison'],'not_captured')
+
+    def test_corrupt_replication_journal_denies_export(self):
+        job=self.create_replication_record();(self.state/'replication-jobs'/job/'gate.json').write_text('{bad')
+        with self.assertRaisesRegex(RuntimeError,'missing or invalid'):self.export()
+        self.assertFalse(self.out.exists())
+
+    def test_journal_changed_during_capture_denies_export(self):
+        self.create_replication_record();cls=M['SimulationSecureState'];original=cls.read;count=[0]
+        def changing(state):
+            count[0]+=1;data=original(state)
+            return b'{}' if count[0]==4 else data
+        with mock.patch.object(cls,'read',changing):
+            with self.assertRaisesRegex(RuntimeError,'changed during metadata capture'):self.export()
+        self.assertFalse(self.out.exists())
 
 if __name__=='__main__':unittest.main()

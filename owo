@@ -3,7 +3,7 @@
 import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
 import io, stat, tarfile, threading
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
 VERSION = '3.1.0'
 REPO='Phsphorus/OwO-Manager'
@@ -4941,9 +4941,23 @@ METADATA_FSTAB=Path('/etc/fstab')
 METADATA_LIMIT=64*1024*1024
 METADATA_FILE_LIMIT=16*1024*1024
 
-def metadata_allowed(name,fixed):
+def metadata_allowed(name,fixed,version=2):
     return (name in fixed or
-            isinstance(name,str) and bool(re.fullmatch(r'state/transactions/[a-f0-9]{16}\.json',name)))
+            isinstance(name,str) and (bool(re.fullmatch(r'state/transactions/[a-f0-9]{16}\.json',name)) or
+            version>=3 and bool(re.fullmatch(r'state/replication-jobs/[a-f0-9]{16}/gate\.json',name))))
+
+
+def metadata_replication_snapshot(jobs):
+    """Capture validated records under the replication job lock."""
+    result={}
+    for row in replication_job_entries(jobs):
+        with replication_job_record(jobs,row['id']) as state:
+            before=state.read()
+            replication_job_read(state,row['id'])
+            after=state.read()
+            if before!=after: raise RuntimeError('Replication journal changed during metadata capture')
+            result['state/replication-jobs/'+row['id']+'/gate.json']=after
+    return result
 
 
 def metadata_read_file(path,require_root=False):
@@ -4969,19 +4983,19 @@ def metadata_read_file(path,require_root=False):
 
 def metadata_validate(document):
     if (not isinstance(document,dict) or set(document)!={'format','version','files','absent'} or
-            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version'] not in (1,2) or
+            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version'] not in (1,2,3) or
             not isinstance(document['files'],dict) or not isinstance(document['absent'],list)):
         raise RuntimeError('Invalid OwO metadata archive')
     files=document['files']; absent=document['absent']
     fixed=METADATA_FIXED_V1 if document['version']==1 else METADATA_FIXED_V2
-    if len(files)>10000+len(fixed) or len(absent)>len(fixed) or len(set(absent))!=len(absent):
+    if len(files)>(20000 if document['version']>=3 else 10000)+len(fixed) or len(absent)>len(fixed) or len(set(absent))!=len(absent):
         raise RuntimeError('Invalid OwO metadata inventory')
     if not all(isinstance(x,str) and x in fixed for x in absent): raise RuntimeError('Invalid absent metadata entry')
     if set(absent)| (set(files)&fixed)!=fixed or set(absent)&set(files):
         raise RuntimeError('Incomplete or contradictory metadata inventory')
     result={}; total=0
     for name,item in files.items():
-        if (not isinstance(name,str) or not metadata_allowed(name,fixed) or not isinstance(item,dict) or
+        if (not isinstance(name,str) or not metadata_allowed(name,fixed,document['version']) or not isinstance(item,dict) or
                 set(item)!={'sha256','data'} or not isinstance(item['sha256'],str) or
                 not re.fullmatch(r'[0-9a-f]{64}',item['sha256']) or not isinstance(item['data'],str)):
             raise RuntimeError('Invalid metadata file entry')
@@ -5025,13 +5039,15 @@ def metadata_export(destination):
     for directory in (STATE,CONFIG.parent):
         if directory.is_symlink() or not directory.is_dir() or os.path.realpath(str(directory))!=str(directory):
             raise RuntimeError('OwO metadata directory is missing or uses symlinks')
-    lock_fd=None; temp=None
+    lock_fd=None; temp=None; locks=ExitStack()
     try:
         lock_fd=os.open(STATE/'lock',os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
         lockinfo=os.fstat(lock_fd)
         if not stat.S_ISREG(lockinfo.st_mode) or lockinfo.st_uid!=os.getuid() or lockinfo.st_nlink!=1:
             raise RuntimeError('OwO operation lock is unsafe')
         fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        jobs=locks.enter_context(replication_jobs_locked(create=True))
+        replication_records=metadata_replication_snapshot(jobs)
         paths={'config/config.json':CONFIG,'config/storage.conf':CONFIG.parent/'storage.conf',
                'state/exports.json':STATE/'exports.json','state/environments.json':STATE/'environments.json',
                'state/snapshots.json':STATE/'snapshots.json','state/storage-growth.json':STATE/'storage-growth.json',
@@ -5057,9 +5073,13 @@ def metadata_export(destination):
             data=metadata_read_file(path,require_root=(name=='system/fstab'));total+=len(data)
             if total>METADATA_LIMIT: raise RuntimeError('OwO host metadata exceeds backup size limit')
             files[name]={'sha256':hashlib.sha256(data).hexdigest(),'data':base64.b64encode(data).decode('ascii')}
+        for name,data in sorted(replication_records.items()):
+            total+=len(data)
+            if total>METADATA_LIMIT: raise RuntimeError('OwO host metadata exceeds backup size limit')
+            files[name]={'sha256':hashlib.sha256(data).hexdigest(),'data':base64.b64encode(data).decode('ascii')}
         if 'config/config.json' not in files:
             raise RuntimeError('OwO configuration is missing; refusing to create an incomplete metadata backup')
-        document={'format':'owo-host-metadata','version':2,'files':files,'absent':absent}
+        document={'format':'owo-host-metadata','version':3,'files':files,'absent':absent}
         metadata_validate(document)
         encoded=(json.dumps(document,sort_keys=True,separators=(',',':'))+'\n').encode()
         tfd,temp=tempfile.mkstemp(prefix='.owo-metadata-',dir=out.parent)
@@ -5076,6 +5096,7 @@ def metadata_export(destination):
     except (BlockingIOError,FileNotFoundError) as exc:
         raise RuntimeError('OwO operation lock or metadata unavailable; retry after operations finish') from exc
     finally:
+        locks.close()
         if lock_fd is not None: os.close(lock_fd)
         if temp is not None:
             try: os.unlink(temp)
@@ -5114,6 +5135,14 @@ def metadata_unpack(path,destination):
         if any(name.startswith('state/transactions/') for name in files):
             os.mkdir('transactions',0o700,dir_fd=dirs['state'])
             dirs['state/transactions']=os.open('transactions',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state'])
+        job_names=[name for name in files if name.startswith('state/replication-jobs/')]
+        if job_names:
+            os.mkdir('replication-jobs',0o700,dir_fd=dirs['state'])
+            dirs['state/replication-jobs']=os.open('replication-jobs',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state'])
+            for name in sorted(job_names):
+                job_id=name.split('/')[2]
+                os.mkdir(job_id,0o700,dir_fd=dirs['state/replication-jobs'])
+                dirs['state/replication-jobs/'+job_id]=os.open(job_id,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state/replication-jobs'])
         for name,data in sorted(files.items()):
             parent,leaf=name.rsplit('/',1)
             fd=os.open(leaf,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=dirs[parent])
@@ -5168,15 +5197,28 @@ def metadata_compare_archive(path,loaded=None):
                 transaction_status='observed'
         except (OSError,RuntimeError,ValueError):
             transaction_status='unavailable'
-        names=set(paths)|set(archived)|set(doc['absent'])
+        job_status='unavailable'; job_data={}
+        try:
+            with replication_jobs_locked() as jobs:
+                job_data=metadata_replication_snapshot(jobs)
+                job_status='observed' if jobs is not None else 'not_present'
+        except (OSError,RuntimeError,SimulationStateError): pass
+        names=set(paths)|set(archived)|set(doc['absent'])|set(job_data)
         rows=[]
         for name in sorted(names):
-            if not metadata_allowed(name,METADATA_FIXED_V2): continue
+            if not metadata_allowed(name,METADATA_FIXED_V2,3): continue
             if name not in paths and name.startswith('state/transactions/'):
                 paths[name]=STATE/'transactions'/name.rsplit('/',1)[1]
             target=paths.get(name)
             old='captured' if name in archived else 'absent' if name in doc['absent'] else 'not_captured'
             live='unknown'; comparison='unknown'
+            if name.startswith('state/replication-jobs/'):
+                if job_status!='unavailable':
+                    live='observed' if name in job_data else 'missing'
+                    if old=='captured': comparison=('match' if archived[name]==job_data[name] else 'different') if name in job_data else 'archive_only'
+                    elif old=='not_captured': comparison='not_captured'
+                rows.append({'name':name,'archive':old,'host':live,'comparison':comparison})
+                continue
             try:
                 if target is None or os.path.realpath(str(target.parent))!=str(target.parent):
                     raise ValueError('unsafe parent path')
@@ -5194,7 +5236,7 @@ def metadata_compare_archive(path,loaded=None):
             elif old=='not_captured': comparison='not_captured'
             rows.append({'name':name,'archive':old,'host':live,'comparison':comparison})
         return {'archive_version':doc['version'],'operation_lock':lock_status,
-                'live_transactions':transaction_status,'entries':rows,
+                'live_transactions':transaction_status,'live_replication_jobs':job_status,'entries':rows,
                 'warning':'Read-only comparison only. Missing or changed files are not automatically safe to restore or delete; external writers and races remain possible.'}
     finally:
         if lock_fd is not None: os.close(lock_fd)
