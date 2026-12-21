@@ -20,9 +20,13 @@ class MetadataBackupTests(unittest.TestCase):
         (self.state/'exports.json').write_text('{"packages":["example"]}')
         (self.state/'transactions').mkdir()
         (self.state/'transactions'/('a'*16+'.json')).write_text('{"state":"pending"}')
+        self.podman=self.root/'podman'/'storage.conf';self.podman.parent.mkdir()
+        self.podman.write_text('[storage]\ngraphroot = \"/home/deck/storage\"\n')
+        self.fstab=self.root/'fstab' # absent unless a test specifically models a system fstab
         self.out=self.root/'backup.owo-meta'
         self.ns=M['metadata_export'].__globals__
-        self.patch=mock.patch.dict(self.ns,{'STATE':self.state,'CONFIG':self.config/'config.json'})
+        self.patch=mock.patch.dict(self.ns,{'STATE':self.state,'CONFIG':self.config/'config.json',
+                                           'METADATA_PODMAN_CONFIG':self.podman,'METADATA_FSTAB':self.fstab})
         self.patch.start();self.addCleanup(self.patch.stop)
 
     def export(self):
@@ -32,7 +36,9 @@ class MetadataBackupTests(unittest.TestCase):
 
     def test_roundtrip_preserves_exact_files_and_absences(self):
         result=self.export();doc,files=M['metadata_load'](self.out)
-        self.assertEqual(result['result'],'exported')
+        self.assertEqual(result['result'],'exported');self.assertEqual(doc['version'],2)
+        self.assertEqual(files['config/containers/storage.conf'],self.podman.read_bytes())
+        self.assertIn('system/fstab',doc['absent'])
         self.assertEqual(files['config/config.json'],b'{"storage_uuid":"test"}')
         self.assertIn('state/transactions/'+('a'*16)+'.json',files)
         self.assertIn('state/storage-growth.json',doc['absent'])
@@ -43,10 +49,61 @@ class MetadataBackupTests(unittest.TestCase):
         self.export();destination=self.root/'recovery'
         with contextlib.redirect_stdout(io.StringIO()): M['metadata_unpack'](str(self.out),str(destination))
         self.assertEqual((destination/'config/config.json').read_bytes(),(self.config/'config.json').read_bytes())
+        self.assertEqual((destination/'config/containers/storage.conf').read_bytes(),self.podman.read_bytes())
         self.assertEqual((destination/'state/transactions'/('a'*16+'.json')).read_bytes(),b'{\"state\":\"pending\"}')
         self.assertEqual((destination/'config/config.json').stat().st_mode & 0o777,0o600)
         with self.assertRaisesRegex(RuntimeError,'already exists'):M['metadata_unpack'](str(self.out),str(destination))
         self.assertEqual((self.config/'config.json').read_text(),'{\"storage_uuid\":\"test\"}')
+
+    def test_version_one_archive_remains_readable_and_unpackable(self):
+        self.export();doc=json.loads(self.out.read_text())
+        doc['version']=1
+        doc['files'].pop('config/containers/storage.conf')
+        doc['absent'].remove('system/fstab')
+        self.out.write_text(json.dumps(doc))
+        old,files=M['metadata_load'](self.out)
+        self.assertEqual(old['version'],1)
+        self.assertNotIn('config/containers/storage.conf',files)
+        destination=self.root/'v1-restore'
+        with contextlib.redirect_stdout(io.StringIO()): M['metadata_unpack'](str(self.out),str(destination))
+        self.assertEqual((destination/'config/config.json').read_bytes(),(self.config/'config.json').read_bytes())
+
+    def test_version_one_rejects_version_two_fields(self):
+        self.export();doc=json.loads(self.out.read_text())
+        doc['version']=1;doc['absent'].remove('system/fstab')
+        self.out.write_text(json.dumps(doc))
+        with self.assertRaises(RuntimeError):M['metadata_load'](self.out)
+
+    def test_root_owned_system_fstab_is_backed_up_when_readable(self):
+        actual=Path('/etc/fstab')
+        if not actual.is_file() or actual.is_symlink() or actual.stat().st_uid!=0: self.skipTest('root-owned fstab unavailable')
+        with mock.patch.dict(self.ns,{'METADATA_FSTAB':actual}): self.export()
+        doc,files=M['metadata_load'](self.out)
+        self.assertEqual(files['system/fstab'],actual.read_bytes())
+        destination=self.root/'system-staging'
+        with contextlib.redirect_stdout(io.StringIO()): M['metadata_unpack'](str(self.out),str(destination))
+        self.assertEqual((destination/'system/fstab').read_bytes(),actual.read_bytes())
+
+    def test_system_fstab_is_copied_with_root_requirement(self):
+        self.fstab.write_text('UUID=example /mnt/data ext4 defaults 0 2\n')
+        original=M['metadata_read_file']; calls=[]
+        def read(path,require_root=False):
+            if path==self.fstab:
+                calls.append(require_root)
+                return self.fstab.read_bytes()
+            return original(path,require_root=require_root)
+        with mock.patch.dict(self.ns,{'metadata_read_file':read}): self.export()
+        doc,files=M['metadata_load'](self.out)
+        self.assertEqual(calls,[True])
+        self.assertEqual(files['system/fstab'],self.fstab.read_bytes())
+        destination=self.root/'fstab-staging'
+        with contextlib.redirect_stdout(io.StringIO()): M['metadata_unpack'](str(self.out),str(destination))
+        self.assertEqual((destination/'system/fstab').read_bytes(),self.fstab.read_bytes())
+
+    def test_symlinked_podman_config_is_rejected(self):
+        self.podman.unlink();self.podman.symlink_to(self.config/'config.json')
+        with self.assertRaises(OSError): self.export()
+        self.assertFalse(self.out.exists())
 
     def test_no_overwrite_and_integrity_failure(self):
         self.export();before=self.out.read_bytes()

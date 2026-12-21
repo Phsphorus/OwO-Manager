@@ -4738,24 +4738,27 @@ def storage_adoption_inspect(candidate):
 
 
 # A portable copy of host-side OwO metadata. It is not a full storage backup.
-METADATA_FIXED={'config/config.json','config/storage.conf','state/exports.json',
-                'state/environments.json','state/snapshots.json','state/storage-growth.json'}
+METADATA_FIXED_V1={'config/config.json','config/storage.conf','state/exports.json',
+                   'state/environments.json','state/snapshots.json','state/storage-growth.json'}
+METADATA_FIXED_V2=METADATA_FIXED_V1|{'config/containers/storage.conf','system/fstab'}
+METADATA_PODMAN_CONFIG=H/'.config/containers/storage.conf'
+METADATA_FSTAB=Path('/etc/fstab')
 METADATA_LIMIT=64*1024*1024
 METADATA_FILE_LIMIT=16*1024*1024
 
-def metadata_allowed(name):
-    return (name in METADATA_FIXED or
+def metadata_allowed(name,fixed):
+    return (name in fixed or
             isinstance(name,str) and bool(re.fullmatch(r'state/transactions/[a-f0-9]{16}\.json',name)))
 
 
-def metadata_read_file(path):
+def metadata_read_file(path,require_root=False):
     fd=None
     try:
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
         with os.fdopen(fd,'rb') as f:
             fd=None
             before=os.fstat(f.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid() or before.st_size>METADATA_FILE_LIMIT:
+            if not stat.S_ISREG(before.st_mode) or before.st_uid!=(0 if require_root else os.getuid()) or before.st_size>METADATA_FILE_LIMIT:
                 raise RuntimeError('Metadata file is unsafe or too large: '+str(path))
             data=f.read(METADATA_FILE_LIMIT+1)
             after=os.fstat(f.fileno())
@@ -4771,18 +4774,19 @@ def metadata_read_file(path):
 
 def metadata_validate(document):
     if (not isinstance(document,dict) or set(document)!={'format','version','files','absent'} or
-            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version']!=1 or
+            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version'] not in (1,2) or
             not isinstance(document['files'],dict) or not isinstance(document['absent'],list)):
         raise RuntimeError('Invalid OwO metadata archive')
     files=document['files']; absent=document['absent']
-    if len(files)>10006 or len(absent)>len(METADATA_FIXED) or len(set(absent))!=len(absent):
+    fixed=METADATA_FIXED_V1 if document['version']==1 else METADATA_FIXED_V2
+    if len(files)>10000+len(fixed) or len(absent)>len(fixed) or len(set(absent))!=len(absent):
         raise RuntimeError('Invalid OwO metadata inventory')
-    if not all(isinstance(x,str) and x in METADATA_FIXED for x in absent): raise RuntimeError('Invalid absent metadata entry')
-    if set(absent)| (set(files)&METADATA_FIXED)!=METADATA_FIXED or set(absent)&set(files):
+    if not all(isinstance(x,str) and x in fixed for x in absent): raise RuntimeError('Invalid absent metadata entry')
+    if set(absent)| (set(files)&fixed)!=fixed or set(absent)&set(files):
         raise RuntimeError('Incomplete or contradictory metadata inventory')
     result={}; total=0
     for name,item in files.items():
-        if (not isinstance(name,str) or not metadata_allowed(name) or not isinstance(item,dict) or
+        if (not isinstance(name,str) or not metadata_allowed(name,fixed) or not isinstance(item,dict) or
                 set(item)!={'sha256','data'} or not isinstance(item['sha256'],str) or
                 not re.fullmatch(r'[0-9a-f]{64}',item['sha256']) or not isinstance(item['data'],str)):
             raise RuntimeError('Invalid metadata file entry')
@@ -4835,7 +4839,8 @@ def metadata_export(destination):
         fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         paths={'config/config.json':CONFIG,'config/storage.conf':CONFIG.parent/'storage.conf',
                'state/exports.json':STATE/'exports.json','state/environments.json':STATE/'environments.json',
-               'state/snapshots.json':STATE/'snapshots.json','state/storage-growth.json':STATE/'storage-growth.json'}
+               'state/snapshots.json':STATE/'snapshots.json','state/storage-growth.json':STATE/'storage-growth.json',
+               'config/containers/storage.conf':METADATA_PODMAN_CONFIG,'system/fstab':METADATA_FSTAB}
         directory=transaction_dir()
         if directory.exists():
             with os.scandir(directory) as entries:
@@ -4847,15 +4852,19 @@ def metadata_export(destination):
         files={}; absent=[]; total=0
         for name,path in sorted(paths.items()):
             if not os.path.lexists(path):
-                if name in METADATA_FIXED: absent.append(name)
+                if name in METADATA_FIXED_V2: absent.append(name)
                 else: raise RuntimeError('Transaction metadata disappeared during backup')
                 continue
-            data=metadata_read_file(path);total+=len(data)
+            if name=='config/containers/storage.conf' and (path.parent.is_symlink() or os.path.realpath(str(path.parent))!=str(path.parent)):
+                raise RuntimeError('Podman metadata directory is unsafe')
+            if name=='system/fstab' and os.path.realpath(str(path.parent))!=str(path.parent):
+                raise RuntimeError('System metadata directory is unsafe')
+            data=metadata_read_file(path,require_root=(name=='system/fstab'));total+=len(data)
             if total>METADATA_LIMIT: raise RuntimeError('OwO host metadata exceeds backup size limit')
             files[name]={'sha256':hashlib.sha256(data).hexdigest(),'data':base64.b64encode(data).decode('ascii')}
         if 'config/config.json' not in files:
             raise RuntimeError('OwO configuration is missing; refusing to create an incomplete metadata backup')
-        document={'format':'owo-host-metadata','version':1,'files':files,'absent':absent}
+        document={'format':'owo-host-metadata','version':2,'files':files,'absent':absent}
         metadata_validate(document)
         encoded=(json.dumps(document,sort_keys=True,separators=(',',':'))+'\n').encode()
         tfd,temp=tempfile.mkstemp(prefix='.owo-metadata-',dir=out.parent)
@@ -4868,7 +4877,7 @@ def metadata_export(destination):
         try: os.fsync(parent_fd)
         finally: os.close(parent_fd)
         print(json.dumps({'result':'exported','file':str(out),'files':len(files),'absent':absent,
-             'warning':'Contains potentially sensitive paths and package data; no software image, app data, system mounts, root helper, or automatic restore is included.'},indent=2))
+             'warning':'Contains potentially sensitive paths and package data; no software image, app data, mount units, root helper, or automatic restore is included. The fstab copy may contain credentials.'},indent=2))
     except (BlockingIOError,FileNotFoundError) as exc:
         raise RuntimeError('OwO operation lock or metadata unavailable; retry after operations finish') from exc
     finally:
@@ -4901,9 +4910,12 @@ def metadata_unpack(path,destination):
     root=None; dirs={}
     try:
         root=os.open(out,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
-        for name in ('config','state'):
+        for name in ('config','state','system'):
             os.mkdir(name,0o700,dir_fd=root)
             dirs[name]=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root)
+        if 'config/containers/storage.conf' in files:
+            os.mkdir('containers',0o700,dir_fd=dirs['config'])
+            dirs['config/containers']=os.open('containers',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['config'])
         if any(name.startswith('state/transactions/') for name in files):
             os.mkdir('transactions',0o700,dir_fd=dirs['state'])
             dirs['state/transactions']=os.open('transactions',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state'])
