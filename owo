@@ -5077,7 +5077,46 @@ def replication_dest_directory(root_fd,parts,mount_id):
         if current is not None: os.close(current)
 
 
-def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3):
+
+
+def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,source_id,replica_id):
+    """Compare regular files by checksum while verifying their open identities."""
+    fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+    sfd=None;dfd=None
+    try:
+        flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK
+        sfd=os.open(name,flags,dir_fd=src_dir);dfd=os.open(name,flags,dir_fd=dst_dir)
+        src=os.fstat(sfd);dst=os.fstat(dfd)
+        if (not stat.S_ISREG(src.st_mode) or not stat.S_ISREG(dst.st_mode) or
+                fingerprint(source_stat)!=fingerprint(src) or fingerprint(target_stat)!=fingerprint(dst) or
+                replication_fd_mount_id(sfd)!=source_id or replication_fd_mount_id(dfd)!=replica_id):
+            raise RuntimeError('Replication stopped: an existing file or mount changed')
+        matches=False
+        if src.st_size==dst.st_size:
+            def digest(fd,expected):
+                value=hashlib.sha256();size=0
+                while True:
+                    block=os.read(fd,1024*1024)
+                    if not block:break
+                    size+=len(block)
+                    if size>expected:raise RuntimeError('Replication stopped: an existing file changed during verification')
+                    value.update(block)
+                if size!=expected:raise RuntimeError('Replication stopped: an existing file changed during verification')
+                return value.digest()
+            matches=digest(sfd,src.st_size)==digest(dfd,dst.st_size)
+        src_after=os.fstat(sfd);dst_after=os.fstat(dfd)
+        named_src=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
+        named_dst=os.stat(name,dir_fd=dst_dir,follow_symlinks=False)
+        if (fingerprint(src)!=fingerprint(src_after) or fingerprint(src_after)!=fingerprint(named_src) or
+                fingerprint(dst)!=fingerprint(dst_after) or fingerprint(dst_after)!=fingerprint(named_dst)):
+            raise RuntimeError('Replication stopped: an existing file changed during verification')
+        return matches
+    finally:
+        if sfd is not None:os.close(sfd)
+        if dfd is not None:os.close(dfd)
+
+
+def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3,announce_conflicts=True):
     """Copy new regular files only. Descriptor-based; no existing file is replaced."""
     source_id=replication_fd_mount_id(source_fd); replica_id=replication_fd_mount_id(replica_fd)
     fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
@@ -5101,10 +5140,18 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                     report['unsupported_skipped']+=1;continue
                 if (st.st_dev,st.st_ino)==image_identity:
                     report['active_image_skipped']+=1;continue
-                try: os.stat(name,dir_fd=target,follow_symlinks=False)
+                try: dest_stat=os.stat(name,dir_fd=target,follow_symlinks=False)
                 except FileNotFoundError: pass
                 else:
-                    report['existing_skipped_unverified']+=1;continue
+                    if not stat.S_ISREG(dest_stat.st_mode):
+                        report['existing_skipped_unverified']+=1;continue
+                    if replication_compare_existing(src_dir,target,name,st,dest_stat,source_id,replica_id):
+                        report['existing_matching']+=1
+                    else:
+                        report['existing_differing']+=1
+                        if announce_conflicts:
+                            print('[REPLICATION] Different existing file preserved: '+json.dumps(str(Path(root)/name)),file=sys.stderr,flush=True)
+                    continue
                 sfd=None; tfd=None; temporary=None
                 try:
                     sfd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,dir_fd=src_dir)
@@ -5178,7 +5225,7 @@ def replication_copy_missing(source,replica):
     if replication_nested_mounts((source,replica)):
         raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
     sfd=None;dfd=None
-    report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,
+    report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,
             'active_image_skipped':0,'unsupported_skipped':0}
     try:
         flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
@@ -5191,7 +5238,7 @@ def replication_copy_missing(source,replica):
         image_stat=os.stat(image['backing_file'],follow_symlinks=False)
         if not stat.S_ISREG(image_stat.st_mode) or image_stat.st_dev!=os.fstat(sfd).st_dev:
             raise RuntimeError('Replication denied: cannot identify the active image inode')
-        print('[REPLICATION] Copying missing regular files only; existing files are not checked or replaced.',file=sys.stderr,flush=True)
+        print('[REPLICATION] Copying missing regular files and comparing existing files; existing files are not replaced.',file=sys.stderr,flush=True)
         print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
         with progress('Copy and verify new replica files'):
             replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report)
@@ -5201,7 +5248,7 @@ def replication_copy_missing(source,replica):
             raise RuntimeError('Replication stopped: mount or image identity changed; review the partial copy')
         print(json.dumps({'result':'partial_bulk_copy_complete','statistics':report,
                           'replication_ready':False,'failover_ready':False,
-                          'warning':'Existing files were not compared; unsupported entries and the live image were skipped. This is not a consistent snapshot or a complete replica.'},indent=2))
+                          'warning':'Existing differences were preserved; unsupported entries and the live image were skipped. Checks do not cover all metadata or establish a consistent snapshot.'},indent=2))
     except BaseException:
         print('[REPLICATION] Interrupted or failed; existing files were not intentionally replaced. Partial new files and temporary files may remain. Counts: '+json.dumps(report),file=sys.stderr,flush=True)
         raise
@@ -5248,11 +5295,11 @@ def replication_self_test(mountpoint):
             finally:os.close(file_fd)
         image=create(src_fd,'software-image.test',b'synthetic image')
         create(src_fd,'new.test',b'new file contents')
-        create(src_fd,'existing.test',b'source contents')
+        create(src_fd,'existing.test',b'KEEP existing replica contents')
         create(dst_fd,'existing.test',b'keep existing replica contents')
-        report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,
+        report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,
                 'active_image_skipped':0,'unsupported_skipped':0}
-        replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),report,minimum_free=0)
+        replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),report,minimum_free=0,announce_conflicts=False)
         new_fd=os.open('new.test',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dst_fd)
         try:
             info=os.fstat(new_fd);data=os.read(new_fd,1024)
@@ -5262,13 +5309,13 @@ def replication_self_test(mountpoint):
         try: existing=os.read(existing_fd,1024)
         finally:os.close(existing_fd)
         if (data!=b'new file contents' or existing!=b'keep existing replica contents' or
-                report['copied_files']!=1 or report['existing_skipped_unverified']!=1 or
+                report['copied_files']!=1 or report['existing_differing']!=1 or
                 report['active_image_skipped']!=1):
             raise RuntimeError('Replication self-test failed: unexpected copy result')
-        second={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,
+        second={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,
                 'active_image_skipped':0,'unsupported_skipped':0}
-        replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),second,minimum_free=0)
-        if second['copied_files']!=0 or second['existing_skipped_unverified']!=2:
+        replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),second,minimum_free=0,announce_conflicts=False)
+        if second['copied_files']!=0 or second['existing_matching']!=1 or second['existing_differing']!=1:
             raise RuntimeError('Replication self-test failed: repeated copy changed an existing file')
         success=True
     finally:

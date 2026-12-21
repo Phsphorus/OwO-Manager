@@ -24,7 +24,7 @@ class CopyMissingTests(unittest.TestCase):
         self.sfd=os.open(self.src,os.O_RDONLY|os.O_DIRECTORY);self.addCleanup(os.close,self.sfd)
         self.dfd=os.open(self.dst,os.O_RDONLY|os.O_DIRECTORY);self.addCleanup(os.close,self.dfd)
         st=self.image.stat();self.identity=(st.st_dev,st.st_ino)
-        self.report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'active_image_skipped':0,'unsupported_skipped':0}
+        self.report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,'active_image_skipped':0,'unsupported_skipped':0}
     def copy(self):return M['replication_copy_tree'](self.sfd,self.dfd,self.identity,self.report,minimum_free=0)
 
     def test_copies_new_data_without_replacing_deleting_or_copying_image(self):
@@ -34,8 +34,45 @@ class CopyMissingTests(unittest.TestCase):
         self.assertFalse((self.dst/'Software.img').exists());self.assertFalse((self.dst/'image-alias').exists())
         self.assertFalse((self.dst/'link').exists())
         self.assertEqual(report['copied_files'],1);self.assertEqual(report['active_image_skipped'],2)
-        self.assertEqual(report['unsupported_skipped'],1);self.assertEqual(report['existing_skipped_unverified'],1)
+        self.assertEqual(report['unsupported_skipped'],1);self.assertEqual(report['existing_differing'],1)
         self.assertEqual(self.copy()['copied_files'],1)
+
+    def test_checksum_identifies_same_size_match_and_conflict(self):
+        (self.src/'same.txt').write_bytes(b'1234');(self.dst/'same.txt').write_bytes(b'1234')
+        (self.src/'changed.txt').write_bytes(b'1234');(self.dst/'changed.txt').write_bytes(b'1235')
+        report=self.copy()
+        self.assertEqual(report['existing_matching'],1)
+        self.assertEqual(report['existing_differing'],2)
+        self.assertEqual((self.dst/'changed.txt').read_bytes(),b'1235')
+
+    def test_multi_chunk_and_empty_existing_files_are_compared(self):
+        data=b'A'*(1024*1024)+b'B'
+        for root in (self.src,self.dst):
+            (root/'large.txt').write_bytes(data)
+            (root/'empty.txt').write_bytes(b'')
+        report=self.copy()
+        self.assertEqual(report['existing_matching'],2)
+        self.assertEqual((self.dst/'large.txt').read_bytes(),data)
+
+    def test_existing_symlink_is_not_followed_or_overwritten(self):
+        (self.dst/'existing.txt').unlink();(self.dst/'existing.txt').symlink_to('/etc/passwd')
+        report=self.copy()
+        self.assertEqual(report['existing_skipped_unverified'],1)
+        self.assertTrue((self.dst/'existing.txt').is_symlink())
+
+    def test_existing_file_changes_during_verification_abort(self):
+        source=self.src/'same.txt';target=self.dst/'same.txt'
+        source.write_bytes(b'1234');target.write_bytes(b'1234')
+        inode=target.stat().st_ino;old_read=os.read;changed=[False]
+        def read(fd,size):
+            data=old_read(fd,size)
+            if not changed[0] and os.fstat(fd).st_ino==inode:
+                changed[0]=True
+                target.write_bytes(b'5678')
+            return data
+        with mock.patch.object(os,'read',side_effect=read):
+            with self.assertRaisesRegex(RuntimeError,'changed during'):self.copy()
+        self.assertEqual(target.read_bytes(),b'5678')
 
     def test_existing_symlink_directory_is_not_followed(self):
         outside=self.root/'outside';outside.mkdir();(self.dst/'new').symlink_to(outside)
