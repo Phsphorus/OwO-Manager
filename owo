@@ -5311,7 +5311,7 @@ def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,so
         if dfd is not None:os.close(dfd)
 
 
-def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3,announce_conflicts=True):
+def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3,announce_conflicts=True,progress_hook=None):
     """Copy new regular files only. Descriptor-based; no existing file is replaced."""
     source_id=replication_fd_mount_id(source_fd); replica_id=replication_fd_mount_id(replica_fd)
     fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
@@ -5405,12 +5405,15 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                         except FileNotFoundError: pass
                     if tfd is not None: os.close(tfd)
         finally: os.close(target)
+        if progress_hook is not None: progress_hook(report)
     return report
 
 
-def replication_copy_missing(source,replica):
+def replication_copy_missing(source,replica,expected=None,progress_hook=None):
     """Perform an explicitly requested, non-overwriting partial bulk copy."""
     before=replication_inspect(source,replica)
+    if expected is not None and replication_job_identity(before)!=expected:
+        raise RuntimeError('Replication denied: source, replica or active image identity differs from the saved job')
     if before['source']['mode']!='rw' or before['replica']['mode']!='rw':
         raise RuntimeError('Replication denied: source and replica must be mounted read/write; no mounts were changed')
     image=before['active_software_image']
@@ -5436,7 +5439,7 @@ def replication_copy_missing(source,replica):
         print('[REPLICATION] Copying missing regular files and comparing existing files; existing files are not replaced.',file=sys.stderr,flush=True)
         print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
         with progress('Copy and verify new replica files'):
-            replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report)
+            replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report,progress_hook=progress_hook)
         after=replication_inspect(source,replica)
         if (after['source']!=before['source'] or after['replica']!=before['replica'] or
                 after['active_software_image']!=image or replication_nested_mounts((source,replica))):
@@ -5444,6 +5447,7 @@ def replication_copy_missing(source,replica):
         print(json.dumps({'result':'partial_bulk_copy_complete','statistics':report,
                           'replication_ready':False,'failover_ready':False,
                           'warning':'Existing differences were preserved; unsupported entries and the live image were skipped. Checks do not cover all metadata or establish a consistent snapshot.'},indent=2))
+        return report
     except BaseException:
         print('[REPLICATION] Interrupted or failed; existing files were not intentionally replaced. Partial new files and temporary files may remain. Counts: '+json.dumps(report),file=sys.stderr,flush=True)
         raise
@@ -5550,6 +5554,169 @@ def replication_self_test(mountpoint):
                           'warning':'Synthetic file test only; no existing user files or software images were copied.'},indent=2))
 
 
+
+
+REPLICATION_JOB_ID=re.compile(r'[a-f0-9]{16}\Z')
+
+
+def replication_job_identity(observation):
+    return {key:observation[key] for key in ('source','replica','active_software_image')}
+
+
+@contextmanager
+def replication_jobs_locked(create=False):
+    """Serialize OwO copy jobs separately from normal package operations."""
+    if not STATE.is_dir() or STATE.is_symlink() or os.path.realpath(str(STATE))!=str(STATE):
+        raise RuntimeError('Replication job state directory is unavailable or unsafe')
+    parent=os.open(STATE,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    jobs=None; state=None
+    try:
+        info=os.fstat(parent)
+        if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)&0o7022:
+            raise RuntimeError('Replication job state directory ownership or mode is unsafe')
+        if create:
+            try:os.mkdir('replication-jobs',0o700,dir_fd=parent);os.fsync(parent)
+            except FileExistsError:pass
+        try:jobs=os.open('replication-jobs',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
+        except FileNotFoundError:
+            if create:raise
+            yield None;return
+        state=SimulationSecureState(jobs,os.getuid());state.lock()
+        yield jobs
+    except SimulationStateError as exc:
+        raise RuntimeError('Replication job journal is unavailable or another copy job is running') from exc
+    finally:
+        if state is not None:state.close()
+        if jobs is not None:os.close(jobs)
+        os.close(parent)
+
+
+@contextmanager
+def replication_job_record(jobs,job_id,create=False):
+    if jobs is None or not isinstance(job_id,str) or not REPLICATION_JOB_ID.fullmatch(job_id):
+        raise RuntimeError('Invalid or missing replication job ID')
+    fd=None;state=None
+    try:
+        if create:os.mkdir(job_id,0o700,dir_fd=jobs);os.fsync(jobs)
+        fd=os.open(job_id,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=jobs)
+        state=SimulationSecureState(fd,os.getuid());state.lock()
+        yield state
+    except (OSError,SimulationStateError) as exc:
+        raise RuntimeError('Replication job record is unavailable or unsafe') from exc
+    finally:
+        if state is not None:state.close()
+        if fd is not None:os.close(fd)
+
+
+def replication_job_read(state,job_id):
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            if k in result:raise ValueError('duplicate field')
+            result[k]=v
+        return result
+    try:
+        value=json.loads(state.read(),object_pairs_hook=unique)
+        keys={'version','id','state','attempt','identity','statistics','error','updated'}
+        if (not isinstance(value,dict) or set(value)!=keys or type(value['version']) is not int or value['version']!=1 or
+                value['id']!=job_id or value['state'] not in ('running','failed','partial_complete','abandoned') or
+                type(value['attempt']) is not int or not 1<=value['attempt']<=10000 or
+                not isinstance(value['identity'],dict) or set(value['identity'])!={'source','replica','active_software_image'} or
+                not all(isinstance(value['identity'][k],dict) for k in value['identity']) or
+                not isinstance(value['statistics'],dict) or not all(isinstance(k,str) and type(v) is int and v>=0 for k,v in value['statistics'].items()) or
+                not isinstance(value['error'],str) or len(value['error'])>500 or not isinstance(value['updated'],str)):
+            raise ValueError('invalid record')
+        for key in ('source','replica'):
+            mount=value['identity'][key].get('mountpoint')
+            if not isinstance(mount,str) or not mount.startswith('/') or os.path.normpath(mount)!=mount:
+                raise ValueError('invalid mountpoint')
+        return value
+    except (ValueError,UnicodeError,TypeError,KeyError,SimulationStateError) as exc:
+        raise RuntimeError('Replication job journal is missing or invalid; inspect it before proceeding') from exc
+
+
+def replication_job_write(state,value):
+    value['updated']=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
+    replication_job_readable=json.dumps(value,sort_keys=True,separators=(',',':'))+'\n'
+    try:state.write(replication_job_readable.encode('utf-8'))
+    except (OSError,SimulationStateError,UnicodeError) as exc:
+        raise RuntimeError('Replication journal could not be saved; copy stopped for recovery') from exc
+
+
+def replication_job_entries(jobs):
+    if jobs is None:return []
+    result=[]
+    with os.scandir(jobs) as entries:
+        for count,entry in enumerate(entries):
+            if count>=10000:raise RuntimeError('Too many replication job entries')
+            if not REPLICATION_JOB_ID.fullmatch(entry.name):continue
+            if not entry.is_dir(follow_symlinks=False):raise RuntimeError('Unsafe replication job entry')
+            with replication_job_record(jobs,entry.name) as state:result.append(replication_job_read(state,entry.name))
+    return sorted(result,key=lambda row:(row['updated'],row['id']))
+
+
+def replication_job_run(source=None,replica=None,job_id=None):
+    with replication_jobs_locked(create=job_id is None) as jobs:
+        records=replication_job_entries(jobs)
+        if job_id is None:
+            unresolved=[row['id'] for row in records if row['state'] in ('running','failed')]
+            if unresolved:raise RuntimeError('Unresolved replication job(s): '+', '.join(unresolved)+'; inspect or resume before starting another')
+            observed=replication_inspect(source,replica)
+            identity=replication_job_identity(observed)
+            if identity['source']['mode']!='rw' or identity['replica']['mode']!='rw':
+                raise RuntimeError('Replication denied: source and replica must be mounted read/write; no mounts were changed')
+            image=observed['active_software_image']
+            if (image.get('status')!='observed' or image.get('backing_uuid')!=observed['source']['uuid'] or
+                    image.get('backing_mountpoint')!=source):
+                raise RuntimeError('Replication denied: active software image is not verified on the source')
+            if replication_nested_mounts((source,replica)):
+                raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
+            job_id=secrets.token_hex(8)
+            with replication_job_record(jobs,job_id,create=True) as state:
+                record={'version':1,'id':job_id,'state':'running','attempt':1,'identity':identity,
+                        'statistics':{},'error':'','updated':''}
+                replication_job_write(state,record)
+        with replication_job_record(jobs,job_id) as state:
+            record=replication_job_read(state,job_id)
+            if record['state'] not in ('running','failed'):raise RuntimeError('Only an interrupted or failed replication job can be resumed')
+            if source is None:
+                source=record['identity']['source']['mountpoint'];replica=record['identity']['replica']['mountpoint']
+                current=replication_job_identity(replication_inspect(source,replica))
+                if current!=record['identity']:raise RuntimeError('Replication denied: saved source, replica or image identity changed')
+                record['attempt']+=1;record['state']='running';record['statistics']={};record['error']=''
+                replication_job_write(state,record)
+            print('[REPLICATION] Job '+job_id+'; inspect with owo replication job '+job_id,flush=True)
+            last=[time.monotonic()]
+            def checkpoint(report):
+                if time.monotonic()-last[0]>=5:
+                    record['statistics']=dict(report);replication_job_write(state,record);last[0]=time.monotonic()
+            try:
+                result=replication_copy_missing(source,replica,expected=record['identity'],progress_hook=checkpoint)
+                record['statistics']=dict(result);record['state']='partial_complete';record['error']=''
+                replication_job_write(state,record)
+            except BaseException as exc:
+                record['state']='failed';record['error']=aur_safe_text(type(exc).__name__+': '+str(exc),500)
+                try:replication_job_write(state,record)
+                except (RuntimeError,OSError):print('[REPLICATION] Could not record failure; job remains unresolved.',file=sys.stderr)
+                print('[REPLICATION] Job '+job_id+' remains unresolved; inspect it before resuming.',file=sys.stderr)
+                raise
+
+
+def replication_job_command(action,job_id=None):
+    with replication_jobs_locked() as jobs:
+        if action=='jobs':
+            rows=replication_job_entries(jobs)
+            print(json.dumps({'jobs':rows,'warning':'User-owned copy journals do not enforce failover or system update protection.'},indent=2));return
+        with replication_job_record(jobs,job_id) as state:
+            record=replication_job_read(state,job_id)
+            if action=='abandon':
+                if record['state'] not in ('running','failed'):raise RuntimeError('Only an unresolved job may be abandoned')
+                record['state']='abandoned';replication_job_write(state,record)
+                print('[REPLICATION] Job abandoned; previously copied and temporary files were not removed.')
+            elif action=='job':print(json.dumps(record,indent=2))
+            else:raise RuntimeError('Unknown replication job action')
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
@@ -5566,9 +5733,13 @@ def main():
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
         if len(sys.argv)==4 and sys.argv[2]=='self-test': replication_self_test(sys.argv[3]); return
+        if sys.argv[2:]==['jobs']: replication_job_command('jobs'); return
+        if len(sys.argv)==4 and sys.argv[2]=='job': replication_job_command('job',sys.argv[3]); return
+        if len(sys.argv)==5 and sys.argv[2]=='resume' and sys.argv[4]=='--apply': replication_job_run(job_id=sys.argv[3]); return
+        if len(sys.argv)==5 and sys.argv[2]=='abandon' and sys.argv[4]=='--keep-files': replication_job_command('abandon',sys.argv[3]); return
         if len(sys.argv)==6 and sys.argv[2]=='copy-missing' and sys.argv[5]=='--apply':
-            replication_copy_missing(sys.argv[3],sys.argv[4]); return
-        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply')
+            replication_job_run(source=sys.argv[3],replica=sys.argv[4]); return
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
         else: replication_compare(sys.argv[3],sys.argv[4])
         return
@@ -5670,7 +5841,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

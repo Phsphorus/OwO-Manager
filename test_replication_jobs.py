@@ -1,0 +1,110 @@
+import contextlib
+import io
+import os
+import runpy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+M=runpy.run_path(str(Path(__file__).with_name('owo')),run_name='owo_replication_jobs_test')
+
+class ReplicationJobTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.state=self.root/'state';self.state.mkdir(mode=0o700)
+        self.src=self.root/'source';self.dst=self.root/'replica';self.src.mkdir();self.dst.mkdir()
+        self.image=self.src/'Software.img';self.image.write_bytes(b'active image')
+        (self.src/'new.txt').write_bytes(b'new data')
+        (self.dst/'existing.txt').write_bytes(b'keep this')
+        mm=str(os.major(self.src.stat().st_dev))+':'+str(os.minor(self.src.stat().st_dev))
+        self.inventory={'source':{'mountpoint':str(self.src),'mode':'rw','device':mm,'uuid':'source'},
+             'replica':{'mountpoint':str(self.dst),'mode':'rw','device':mm,'uuid':'replica'},
+             'active_software_image':{'status':'observed','backing_uuid':'source','backing_mountpoint':str(self.src),'backing_file':str(self.image)}}
+        self.ns=M['replication_job_run'].__globals__
+        self.patch=mock.patch.dict(self.ns,{'STATE':self.state,'replication_inspect':lambda a,b:self.inventory,
+                                             'replication_nested_mounts':lambda roots:[]})
+        self.patch.start();self.addCleanup(self.patch.stop)
+
+    def job_rows(self):
+        with M['replication_jobs_locked']() as jobs:return M['replication_job_entries'](jobs)
+
+    def test_interrupted_copy_is_recorded_and_resumes_without_overwrite(self):
+        original=M['replication_copy_tree']
+        def interrupted(*args,**kwargs):
+            original(*args,**kwargs)
+            raise RuntimeError('simulated interruption')
+        with mock.patch.dict(self.ns,{'replication_copy_tree':interrupted}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'simulated interruption'):M['replication_job_run'](str(self.src),str(self.dst))
+        record=self.job_rows()[0];self.assertEqual(record['state'],'failed');self.assertIn('simulated interruption',record['error'])
+        self.assertEqual((self.dst/'new.txt').read_bytes(),b'new data')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=record['id'])
+        result=self.job_rows()[0]
+        self.assertEqual(result['state'],'partial_complete');self.assertEqual(result['attempt'],2)
+        self.assertEqual(result['statistics']['existing_matching'],1)
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'keep this')
+
+    def test_changed_identity_blocks_resume_before_writes(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        record=self.job_rows()[0];self.inventory['replica']['uuid']='different'
+        with self.assertRaisesRegex(RuntimeError,'identity changed'):M['replication_job_run'](job_id=record['id'])
+        self.assertFalse((self.dst/'new.txt').exists());self.assertEqual(self.job_rows()[0]['state'],'failed')
+
+    def test_unresolved_job_blocks_new_and_abandon_preserves_files(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        record=self.job_rows()[0]
+        with self.assertRaisesRegex(RuntimeError,'Unresolved'):M['replication_job_run'](str(self.src),str(self.dst))
+        with contextlib.redirect_stdout(io.StringIO()):M['replication_job_command']('abandon',record['id'])
+        self.assertEqual(self.job_rows()[0]['state'],'abandoned')
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'keep this')
+
+    def test_invalid_record_blocks_new_copy(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        record=self.job_rows()[0];path=self.state/'replication-jobs'/record['id']/'gate.json';path.write_text('{bad')
+        with self.assertRaisesRegex(RuntimeError,'missing or invalid'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_global_copy_lock_prevents_concurrent_jobs(self):
+        with M['replication_jobs_locked'](create=True):
+            with self.assertRaisesRegex(RuntimeError,'another copy job'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_readonly_replica_does_not_create_job(self):
+        self.inventory['replica']['mode']='ro'
+        with self.assertRaisesRegex(RuntimeError,'read/write'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(self.job_rows(),[])
+
+    def test_preflight_failure_does_not_leave_unresolved_job(self):
+        self.inventory['active_software_image']['status']='unknown'
+        with self.assertRaisesRegex(RuntimeError,'active software image'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(self.job_rows(),[])
+
+    def test_journal_write_failure_prevents_copy(self):
+        copy=mock.Mock()
+        with mock.patch.dict(self.ns,{'replication_job_write':mock.Mock(side_effect=OSError('disk full')),'replication_copy_missing':copy}):
+            with self.assertRaisesRegex(RuntimeError,'record is unavailable'):M['replication_job_run'](str(self.src),str(self.dst))
+        copy.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_process_death_after_copy_can_be_resumed(self):
+        original=M['replication_copy_tree']
+        pid=os.fork()
+        if pid==0:
+            def crash(*args,**kwargs):
+                original(*args,**kwargs)
+                os._exit(77)
+            try:
+                with mock.patch.dict(self.ns,{'replication_copy_tree':crash}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0)
+        self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        record=self.job_rows()[0];self.assertEqual(record['state'],'running')
+        self.assertEqual((self.dst/'new.txt').read_bytes(),b'new data')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=record['id'])
+        self.assertEqual(self.job_rows()[0]['state'],'partial_complete')
+
+if __name__=='__main__':unittest.main()
