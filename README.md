@@ -4,6 +4,8 @@ A SteamOS package manager that installs Arch packages and external Linux softwar
 
 **Development notice:** `main` is now the 3.0.0 development line, not a stable release. The last working 2.6.4 nightly checkpoint is [`4a3497d6def3`](https://github.com/Phsphorus/OwO-Manager/commit/4a3497d6def351659462b6db057d3068c1ee68d5), verified on the original SteamOS installation for Flatpak setup and both storage destinations. It was not a fully regression-tested stable release. See [the 3.0 plan](OWO_3.md).
 
+The nightly build includes `owo replication inspect SOURCE_MOUNT REPLICA_MOUNT`, a read-only inventory of two mounted filesystems and the active software image when detectable. It does not register disks, copy or delete files, switch mounts, or enable failover. See [replication design and status](docs/REPLICATION.md).
+
 ## Install
 
 SteamOS 3.5+ with working Python 3, Bash, Podman, Distrobox and util-linux is required. From a reviewed checkout or downloaded source archive:

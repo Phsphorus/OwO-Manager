@@ -4460,10 +4460,89 @@ def rehearsal_command(action):
         os.close(fd)
 
 
+
+
+def replication_mount_observation(path):
+    """Inspect an explicit existing filesystem mountpoint; never create it."""
+    if (not isinstance(path,str) or not path.startswith('/') or path=='/' or
+            '\x00' in path or any(part in ('.','..') for part in path.split('/')) or
+            os.path.normpath(path)!=path):
+        raise RuntimeError('Replication inspection requires an absolute, normalized data mountpoint')
+    try:
+        if Path(path).is_symlink() or not Path(path).is_dir() or os.path.realpath(path)!=path:
+            raise RuntimeError('Replication inspection does not accept symlinked mount paths')
+        row=growth_mount(path,exact=True)
+    except (OSError,ValueError,KeyError,sp.CalledProcessError) as exc:
+        raise RuntimeError('Replication inspection cannot verify mountpoint: '+path) from exc
+    uuid=row.get('uuid'); mm=row.get('maj:min'); options=row.get('options'); fsroot=row.get('fsroot')
+    if (row.get('target')!=path or not isinstance(uuid,str) or not uuid or
+            not isinstance(mm,str) or not re.fullmatch(r'[0-9]+:[0-9]+',mm) or
+            not isinstance(options,str) or fsroot!='/'):
+        raise RuntimeError('Replication inspection requires a unique mounted filesystem root with UUID: '+path)
+    modes=set(options.split(',')) & {'ro','rw'}
+    if len(modes)!=1: raise RuntimeError('Replication inspection cannot determine mount mode: '+path)
+    return {'mountpoint':path,'uuid':uuid,'device':mm,'filesystem':row.get('fstype'),
+            'source':row.get('source'),'mode':next(iter(modes))}
+
+
+def replication_active_image_observation():
+    """Report the current software loop backing, without changing mounts."""
+    config=settings()
+    root=config.get('storage_root') if config.get('storage_mode')=='isolated' else '/var/mnt/Linux'
+    try:
+        if not isinstance(root,str) or not root.startswith('/'): raise ValueError('invalid software root')
+        row=growth_mount(root,exact=True)
+        mm=row.get('maj:min'); source=row.get('source'); fsuuid=row.get('uuid')
+        if (row.get('fstype')!='ext4' or not isinstance(source,str) or
+                not re.fullmatch(r'/dev/loop[0-9]+',source) or not isinstance(mm,str) or
+                not re.fullmatch(r'[0-9]+:[0-9]+',mm) or fsuuid!=config.get('storage_uuid')):
+            raise ValueError('not a verified configured loop image')
+        loop=Path('/sys/dev/block')/mm/'loop'
+        if (loop/'offset').read_text().strip()!='0' or (loop/'sizelimit').read_text().strip()!='0':
+            raise ValueError('unsupported loop geometry')
+        raw=(loop/'backing_file').read_text().rstrip('\n')
+        if not raw.startswith('/'): raise ValueError('unsupported backing path')
+        backing=Path(raw).resolve(strict=True)
+        if not backing.is_file(): raise ValueError('backing is not a file')
+        host=growth_mount(str(backing))
+        if not host.get('uuid') or not host.get('target'):
+            raise ValueError('backing mount identity unavailable')
+        return {'status':'observed','software_mount':root,'image_uuid':fsuuid,
+                'loop_device':source,'backing_file':str(backing),
+                'backing_mountpoint':host['target'],'backing_uuid':host['uuid'],
+                'size_bytes':backing.stat().st_size}
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,sp.CalledProcessError):
+        return {'status':'unavailable','reason':'The configured active loop image or its backing mount could not be verified.'}
+
+
+def replication_inspect(source,replica):
+    primary=replication_mount_observation(source); secondary=replication_mount_observation(replica)
+    if primary['uuid']==secondary['uuid'] or primary['device']==secondary['device']:
+        raise RuntimeError('Replication inspection denied: source and replica must be distinct filesystems')
+    if Path(source) in Path(replica).parents or Path(replica) in Path(source).parents:
+        raise RuntimeError('Replication inspection denied: nested mountpoints are unsupported')
+    image=replication_active_image_observation()
+    concerns=[]
+    if primary['mode']!='rw': concerns.append('The proposed source is not mounted read/write.')
+    if secondary['mode']!='ro': concerns.append('The proposed passive replica is not mounted read-only.')
+    if image['status']!='observed': concerns.append('The active software image could not be identified.')
+    elif image['backing_uuid']!=primary['uuid'] or image['backing_mountpoint']!=primary['mountpoint']:
+        concerns.append('The active software image is not verified on the proposed source mount.')
+    return {'mode':'read_only_inventory','source':primary,'replica':secondary,'active_software_image':image,
+            'observations':concerns,'replication_ready':False,'failover_ready':False,
+            'blockers':['No registered authority or fencing mechanism exists.',
+                        'Offline image consistency, writer shutdown and replica verification are not implemented.',
+                        'Synchronization, promotion, recovery and boot persistence are not implemented.'],
+            'warning':'Diagnostic information only: no files copied, deleted, registered or switched.'}
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
+    if len(sys.argv)>1 and sys.argv[1]=='replication':
+        if len(sys.argv)!=5 or sys.argv[2]!='inspect': raise RuntimeError('Usage: owo replication inspect SOURCE_MOUNT REPLICA_MOUNT')
+        print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
         if len(sys.argv)==4 and sys.argv[2]=='rehearsal':
@@ -4558,7 +4637,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
