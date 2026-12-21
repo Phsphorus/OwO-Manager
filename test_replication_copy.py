@@ -123,6 +123,34 @@ class CopyMissingTests(unittest.TestCase):
         self.assertFalse((self.dst/'new/file.txt').exists())
         self.assertEqual(list((self.dst/'new').iterdir()),[])
 
+    def test_destination_mutation_after_last_read_is_not_published(self):
+        old_read=os.read;changed=[False]
+        def modify_after_read(fd,size):
+            block=old_read(fd,size)
+            try:name=os.readlink('/proc/self/fd/'+str(fd))
+            except OSError:name=''
+            if not block and '.owo-copy-' in name and not changed[0]:
+                changed[0]=True;os.pwrite(fd,b'X',0)
+            return block
+        with mock.patch.object(os,'read',side_effect=modify_after_read):
+            with self.assertRaisesRegex(RuntimeError,'changed during verification'):self.copy()
+        self.assertTrue(changed[0]);self.assertFalse((self.dst/'new/file.txt').exists())
+        self.assertEqual(list((self.dst/'new').iterdir()),[])
+
+    def test_source_mutation_during_destination_verification_is_not_published(self):
+        old_read=os.read;changed=[False];source=self.src/'new/file.txt'
+        def modify_source(fd,size):
+            block=old_read(fd,size)
+            try:name=os.readlink('/proc/self/fd/'+str(fd))
+            except OSError:name=''
+            if block and '.owo-copy-' in name and not changed[0]:
+                changed[0]=True;source.write_bytes(b'new source data')
+            return block
+        with mock.patch.object(os,'read',side_effect=modify_source):
+            with self.assertRaisesRegex(RuntimeError,'changed during verification'):self.copy()
+        self.assertTrue(changed[0]);self.assertFalse((self.dst/'new/file.txt').exists())
+        self.assertEqual(list((self.dst/'new').iterdir()),[])
+
     def test_late_destination_file_is_never_replaced(self):
         real_link=os.link; created=[False]
         def race(source,target,*args,**kwargs):
@@ -135,6 +163,32 @@ class CopyMissingTests(unittest.TestCase):
         self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'new external file')
         self.assertEqual(report['copied_files'],0)
         self.assertEqual(sorted(p.name for p in (self.dst/'new').iterdir()),['file.txt'])
+
+    def test_published_file_mutation_is_reported_and_left_for_inspection(self):
+        real_link=os.link;changed=[False]
+        def mutate(source,target,*args,**kwargs):
+            result=real_link(source,target,*args,**kwargs)
+            if target=='file.txt':
+                changed[0]=True
+                fd=os.open(target,os.O_WRONLY|os.O_NOFOLLOW,dir_fd=kwargs['dst_dir_fd'])
+                try:os.pwrite(fd,b'X',0)
+                finally:os.close(fd)
+            return result
+        with mock.patch.object(os,'link',side_effect=mutate):
+            with self.assertRaisesRegex(RuntimeError,'published file or source changed'):self.copy()
+        self.assertTrue(changed[0]);self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'Xew contents')
+        self.assertEqual(self.report['copied_files'],0)
+
+    def test_source_change_during_publication_is_reported(self):
+        real_link=os.link
+        def mutate(source,target,*args,**kwargs):
+            result=real_link(source,target,*args,**kwargs)
+            if target=='file.txt':(self.src/'new/file.txt').write_bytes(b'changed source')
+            return result
+        with mock.patch.object(os,'link',side_effect=mutate):
+            with self.assertRaisesRegex(RuntimeError,'published file or source changed'):self.copy()
+        self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'new contents')
+        self.assertEqual(self.report['copied_files'],0)
 
     def test_full_copy_entrypoint_uses_open_device_and_outputs_partial_status(self):
         mm=str(os.major(self.src.stat().st_dev))+':'+str(os.minor(self.src.stat().st_dev))

@@ -5489,6 +5489,9 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                     if copied!=before.st_size or fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named):
                         raise RuntimeError('Replication stopped: a source file changed during copying')
                     os.fsync(tfd);os.lseek(tfd,0,os.SEEK_SET)
+                    temp_before=os.fstat(tfd)
+                    if not stat.S_ISREG(temp_before.st_mode) or temp_before.st_size!=copied or temp_before.st_nlink!=1:
+                        raise RuntimeError('Replication stopped: temporary file is unsafe')
                     target_hash=hashlib.sha256(); verified=0
                     while True:
                         block=os.read(tfd,1024*1024)
@@ -5498,11 +5501,26 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                             report['inflight_verify_bytes']=verified;progress_hook(report)
                     if verified!=copied or target_hash.digest()!=digest.digest():
                         raise RuntimeError('Replication stopped: destination verification failed')
+                    temp_after=os.fstat(tfd);temp_named=os.stat(temporary,dir_fd=target,follow_symlinks=False)
+                    source_after=os.fstat(sfd);source_named=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
+                    if (fingerprint(temp_before)!=fingerprint(temp_after) or fingerprint(temp_after)!=fingerprint(temp_named) or
+                            fingerprint(before)!=fingerprint(source_after) or fingerprint(source_after)!=fingerprint(source_named) or
+                            replication_fd_mount_id(sfd)!=source_id or replication_fd_mount_id(tfd)!=replica_id or
+                            replication_fd_mount_id(target)!=replica_id):
+                        raise RuntimeError('Replication stopped: source, temporary file or mount changed during verification')
                     try:
                         os.link('/proc/self/fd/'+str(tfd),name,dst_dir_fd=target,follow_symlinks=True)
                     except FileExistsError:
                         report['existing_skipped_unverified']+=1
                     else:
+                        published=os.stat(name,dir_fd=target,follow_symlinks=False);current=os.fstat(tfd)
+                        source_after_publish=os.fstat(sfd);source_name_after_publish=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
+                        content_id=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
+                        if (not stat.S_ISREG(published.st_mode) or content_id(temp_after)!=content_id(current) or
+                                content_id(current)!=content_id(published) or replication_fd_mount_id(target)!=replica_id or
+                                fingerprint(before)!=fingerprint(source_after_publish) or
+                                fingerprint(source_after_publish)!=fingerprint(source_name_after_publish)):
+                            raise RuntimeError('Replication stopped: published file or source changed; inspect the partial replica')
                         report['copied_files']+=1;report['copied_bytes']+=copied
                     temp_info=os.stat(temporary,dir_fd=target,follow_symlinks=False)
                     open_info=os.fstat(tfd)
