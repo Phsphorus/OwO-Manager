@@ -4,6 +4,7 @@ import io
 import json
 import os
 import runpy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,6 +55,111 @@ class MetadataBackupTests(unittest.TestCase):
         self.assertEqual((destination/'config/config.json').stat().st_mode & 0o777,0o600)
         with self.assertRaisesRegex(RuntimeError,'already exists'):M['metadata_unpack'](str(self.out),str(destination))
         self.assertEqual((self.config/'config.json').read_text(),'{\"storage_uuid\":\"test\"}')
+
+    def test_restore_missing_file_into_live_state_and_retry(self):
+        self.export();target=self.state/'exports.json';expected=target.read_bytes();target.unlink()
+        result=M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertEqual(result['result'],'restored');self.assertEqual(target.read_bytes(),expected)
+        self.assertEqual(target.stat().st_mode&0o777,0o600)
+        self.assertEqual(M['metadata_restore_file'](str(self.out),'state/exports.json')['result'],'already_present')
+
+    def test_restore_preserves_conflicting_file_and_rejects_system_fstab(self):
+        self.export();target=self.state/'exports.json';target.write_text('{"newer":true}')
+        with self.assertRaisesRegex(RuntimeError,'refusing to overwrite'):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertEqual(target.read_text(),'{"newer":true}')
+        with self.assertRaisesRegex(RuntimeError,'root-owned'):M['metadata_restore_file'](str(self.out),'system/fstab')
+
+    def test_restore_refuses_invalid_archived_json(self):
+        target=self.state/'exports.json';target.write_text('{broken');self.export();target.unlink()
+        with self.assertRaisesRegex(RuntimeError,'invalid'):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertFalse(target.exists())
+
+    def test_restore_rejects_invalid_configuration_values(self):
+        target=self.config/'config.json';target.write_text('{"auto_update":"yes"}')
+        self.export();target.unlink()
+        with self.assertRaisesRegex(RuntimeError,'invalid'):M['metadata_restore_file'](str(self.out),'config/config.json')
+        self.assertFalse(target.exists())
+
+    def test_restore_rejects_duplicate_json_keys(self):
+        target=self.state/'exports.json';target.write_text('{"packages":[],"packages":["example"]}')
+        self.export();target.unlink()
+        with self.assertRaisesRegex(RuntimeError,'invalid'):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertFalse(target.exists())
+    def test_restore_refuses_existing_symlink(self):
+        target=self.state/'exports.json';self.export();target.unlink()
+        alias=self.root/'other';alias.write_bytes(b'untouched');target.symlink_to(alias)
+        with self.assertRaises(RuntimeError):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertEqual(alias.read_bytes(),b'untouched')
+
+    def test_restore_failure_does_not_publish_partial_file_and_can_retry(self):
+        self.export();target=self.state/'exports.json';expected=target.read_bytes();target.unlink()
+        original=os.write
+        def fail_restore(fd,data):
+            try:path=os.readlink('/proc/self/fd/'+str(fd))
+            except OSError:path=''
+            if '.owo-restore-' in path:raise OSError('injected failure')
+            return original(fd,data)
+        with mock.patch.object(os,'write',side_effect=fail_restore):
+            with self.assertRaisesRegex(RuntimeError,'restore failed'):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.state.glob('.owo-restore-*')),[])
+        self.assertEqual(M['metadata_restore_file'](str(self.out),'state/exports.json')['result'],'restored')
+        self.assertEqual(target.read_bytes(),expected)
+
+    def test_restore_requires_uncontended_operation_lock(self):
+        self.export();target=self.state/'exports.json';target.unlink()
+        with (self.state/'lock').open('r+') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError,'operation is running'):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertFalse(target.exists())
+
+    def test_restore_replication_journal_and_parse_afterward(self):
+        job=self.create_replication_record();self.export()
+        path=self.state/'replication-jobs'/job/'gate.json';original=path.read_bytes();path.unlink()
+        name='state/replication-jobs/'+job+'/gate.json'
+        self.assertEqual(M['metadata_restore_file'](str(self.out),name)['result'],'restored')
+        self.assertEqual(path.read_bytes(),original)
+        self.assertEqual(M['replication_job_observe'](job)['state'],'failed')
+
+    def test_restore_cli_requires_explicit_apply(self):
+        self.export();target=self.state/'exports.json';target.unlink()
+        argv=['owo','storage','metadata','restore-file',str(self.out),'state/exports.json']
+        with mock.patch.object(sys,'argv',argv):
+            with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+        self.assertFalse(target.exists())
+        with mock.patch.object(sys,'argv',argv+['--apply']),contextlib.redirect_stdout(io.StringIO()) as out:
+            M['main']()
+        self.assertEqual(json.loads(out.getvalue())['result'],'restored')
+        self.assertTrue(target.is_file())
+
+    def test_restore_destination_race_never_replaces_new_file(self):
+        self.export();target=self.state/'exports.json';target.unlink();real_link=os.link
+        def race(source,destination,*args,**kwargs):
+            if destination=='exports.json':
+                fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600,dir_fd=kwargs['dst_dir_fd'])
+                try:os.write(fd,b'newer')
+                finally:os.close(fd)
+            return real_link(source,destination,*args,**kwargs)
+        with mock.patch.object(os,'link',side_effect=race):
+            with self.assertRaisesRegex(RuntimeError,'appeared'):M['metadata_restore_file'](str(self.out),'state/exports.json')
+        self.assertEqual(target.read_bytes(),b'newer')
+        self.assertEqual(list(self.state.glob('.owo-restore-*')),[])
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_restore_after_crash_immediately_after_publication_is_idempotent(self):
+        self.export();target=self.state/'exports.json';expected=target.read_bytes();target.unlink();pid=os.fork()
+        if pid==0:
+            original=os.link
+            def crash(source,destination,*args,**kwargs):
+                result=original(source,destination,*args,**kwargs)
+                if destination=='exports.json':os._exit(77)
+                return result
+            try:
+                with mock.patch.object(os,'link',side_effect=crash):M['metadata_restore_file'](str(self.out),'state/exports.json')
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        self.assertEqual(target.read_bytes(),expected)
+        self.assertEqual(M['metadata_restore_file'](str(self.out),'state/exports.json')['result'],'already_present')
 
     def test_version_one_archive_remains_readable_and_unpackable(self):
         self.export();doc=json.loads(self.out.read_text())
