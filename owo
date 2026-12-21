@@ -5458,25 +5458,63 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                         if announce_conflicts:
                             print('[REPLICATION] Different existing file preserved: '+json.dumps(str(Path(root)/name)),file=sys.stderr,flush=True)
                     continue
-                sfd=None; tfd=None; temporary=None; temporary_record=None; journaled=False
+                sfd=None; tfd=None; temporary=None; temporary_record=None; journaled=False; created_here=False
                 try:
                     sfd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,dir_fd=src_dir)
                     before=os.fstat(sfd)
                     if (not stat.S_ISREG(before.st_mode) or fingerprint(st)!=fingerprint(before) or
                             replication_fd_mount_id(sfd)!=source_id):
                         raise RuntimeError('Replication stopped: source file or mount changed')
-                    fs=os.fstatvfs(target); free=fs.f_bavail*fs.f_frsize
-                    if free<before.st_size+minimum_free:
-                        raise RuntimeError('Replication stopped: insufficient replica space for the next file and reserve')
-                    temporary='.owo-copy-'+secrets.token_hex(16)
                     if progress_hook is not None:report['inflight_total_bytes']=before.st_size
-                    tfd=os.open(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=target)
+                    source_info={'name':name,'device':before.st_dev,'inode':before.st_ino,'size':before.st_size,
+                                 'mtime_ns':before.st_mtime_ns,'ctime_ns':before.st_ctime_ns}
                     if temporary_hook is not None:
-                        info=os.fstat(tfd)
-                        temporary_record={'directory':list(parts),'name':temporary,'device':info.st_dev,'inode':info.st_ino}
-                        os.fsync(target)
-                        temporary_hook('created',temporary_record);journaled=True
+                        temporary_record=temporary_hook('lookup',{'directory':list(parts),'source':source_info})
                     digest=hashlib.sha256(); copied=0
+                    if temporary_record is not None:
+                        temporary=temporary_record['name']
+                        try:tfd=os.open(temporary,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,dir_fd=target)
+                        except OSError as exc:raise RuntimeError('Replication stopped: recorded temporary file is unavailable; inspect the job') from exc
+                        journaled=True
+                        saved=os.fstat(tfd);named_temp=os.stat(temporary,dir_fd=target,follow_symlinks=False)
+                        if (not stat.S_ISREG(saved.st_mode) or saved.st_nlink!=1 or saved.st_size>before.st_size or
+                                saved.st_uid!=temporary_record['owner'] or
+                                (saved.st_dev,saved.st_ino)!=(temporary_record['device'],temporary_record['inode']) or
+                                fingerprint(saved)!=fingerprint(named_temp) or replication_fd_mount_id(tfd)!=replica_id):
+                            raise RuntimeError('Replication stopped: recorded temporary file identity changed; inspect the job')
+                        remaining=saved.st_size
+                        while remaining:
+                            chunk=os.read(sfd,min(1024*1024,remaining))
+                            if not chunk:raise RuntimeError('Replication stopped: source changed during resume verification')
+                            target_chunk=bytearray()
+                            while len(target_chunk)<len(chunk):
+                                block=os.read(tfd,len(chunk)-len(target_chunk))
+                                if not block:raise RuntimeError('Replication stopped: temporary file changed during resume verification')
+                                target_chunk.extend(block)
+                            if chunk!=target_chunk:raise RuntimeError('Replication stopped: temporary file prefix differs from source; inspect the job')
+                            digest.update(chunk);copied+=len(chunk);remaining-=len(chunk)
+                            if progress_hook is not None:
+                                report['inflight_compare_bytes']=copied;progress_hook(report)
+                        temp_after_prefix=os.fstat(tfd);source_after_prefix=os.fstat(sfd)
+                        if (fingerprint(saved)!=fingerprint(temp_after_prefix) or
+                                fingerprint(temp_after_prefix)!=fingerprint(os.stat(temporary,dir_fd=target,follow_symlinks=False)) or
+                                fingerprint(before)!=fingerprint(source_after_prefix) or
+                                fingerprint(source_after_prefix)!=fingerprint(os.stat(name,dir_fd=src_dir,follow_symlinks=False))):
+                            raise RuntimeError('Replication stopped: source or temporary file changed during resume verification')
+                        report['resumed_bytes']=report.get('resumed_bytes',0)+copied
+                    fs=os.fstatvfs(target); free=fs.f_bavail*fs.f_frsize
+                    if free<before.st_size-copied+minimum_free:
+                        raise RuntimeError('Replication stopped: insufficient replica space for the next file and reserve')
+                    if temporary_record is None:
+                        temporary='.owo-copy-'+secrets.token_hex(16)
+                        tfd=os.open(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=target)
+                        created_here=True
+                        if temporary_hook is not None:
+                            info=os.fstat(tfd)
+                            temporary_record={'directory':list(parts),'name':temporary,'device':info.st_dev,'inode':info.st_ino,
+                                              'owner':info.st_uid,'source':source_info}
+                            os.fsync(target)
+                            temporary_hook('created',temporary_record);journaled=True
                     while True:
                         block=os.read(sfd,1024*1024)
                         if not block: break
@@ -5537,17 +5575,13 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                         temporary_hook('removed',temporary_record);journaled=False
                 finally:
                     if sfd is not None: os.close(sfd)
-                    if temporary is not None and tfd is not None:
+                    if created_here and not journaled and temporary is not None and tfd is not None:
                         try:
                             temp_info=os.stat(temporary,dir_fd=target,follow_symlinks=False)
                             open_info=os.fstat(tfd)
                             if (temp_info.st_dev,temp_info.st_ino)==(open_info.st_dev,open_info.st_ino):
                                 os.unlink(temporary,dir_fd=target)
                                 os.fsync(target)
-                                if journaled:
-                                    try:temporary_hook('removed',temporary_record)
-                                    except (OSError,RuntimeError):
-                                        print('[REPLICATION] Temporary-file journal could not be cleared; inspect the job.',file=sys.stderr)
                         except FileNotFoundError: pass
                     if tfd is not None: os.close(tfd)
         finally: os.close(target)
@@ -5613,7 +5647,7 @@ def replication_self_test(mountpoint):
     flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
     mount_fd=os.open(mountpoint,flags); root_fd=None; src_fd=None; dst_fd=None
     name='.owo-replication-test-'+secrets.token_hex(8)
-    created_files=[]; created_dirs=[]; root_identity=None; root_created=False; leftover=False; success=False
+    created_files=[]; created_dirs=[]; root_identity=None; root_created=False; leftover=False; success=False; resume_identity=None
     try:
         info=os.fstat(mount_fd)
         if str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))!=observed['device']:
@@ -5664,8 +5698,51 @@ def replication_self_test(mountpoint):
         replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),second,minimum_free=0,announce_conflicts=False)
         if second['copied_files']!=0 or second['existing_matching']!=1 or second['existing_differing']!=1:
             raise RuntimeError('Replication self-test failed: repeated copy changed an existing file')
+        create(src_fd,'resume.test',b'R'*(1024*1024)+b'end')
+        pending=[];interrupted=[False]
+        def temporary_event(action,item):
+            nonlocal resume_identity
+            if action=='lookup':
+                matches=[entry for entry in pending if entry.get('source')==item['source'] and entry['directory']==item['directory']]
+                if len(matches)>1:raise RuntimeError('Replication self-test failed: ambiguous temporary file')
+                return matches[0] if matches else None
+            if action=='created':
+                pending.append(item);resume_identity=(item['device'],item['inode'])
+                created_files.append((dst_fd,item['name'],resume_identity))
+            elif action=='removed':pending.remove(item)
+            else:raise RuntimeError('Replication self-test failed: invalid temporary event')
+        def interrupt(report):
+            if not interrupted[0] and report.get('inflight_copy_bytes',0)>=1024*1024:
+                interrupted[0]=True;raise RuntimeError('synthetic copy interruption')
+        partial={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,
+                 'active_image_skipped':0,'unsupported_skipped':0}
+        try:
+            replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),partial,minimum_free=0,announce_conflicts=False,
+                                  progress_hook=interrupt,temporary_hook=temporary_event)
+            raise RuntimeError('Replication self-test failed: interruption did not occur')
+        except RuntimeError as exc:
+            if str(exc)!='synthetic copy interruption':raise
+        if len(pending)!=1:raise RuntimeError('Replication self-test failed: temporary file not recorded')
+        resumed={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,
+                 'active_image_skipped':0,'unsupported_skipped':0}
+        replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),resumed,minimum_free=0,announce_conflicts=False,
+                              temporary_hook=temporary_event)
+        resumed_fd=os.open('resume.test',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dst_fd)
+        try:
+            value=os.fstat(resumed_fd)
+            if ((value.st_dev,value.st_ino)!=resume_identity or value.st_size!=1024*1024+3 or
+                    resumed.get('resumed_bytes')!=1024*1024 or pending):
+                raise RuntimeError('Replication self-test failed: partial file was not resumed')
+        finally:os.close(resumed_fd)
         success=True
     finally:
+        if dst_fd is not None and resume_identity is not None:
+            try:
+                info=os.stat('resume.test',dir_fd=dst_fd,follow_symlinks=False)
+                if (info.st_dev,info.st_ino)==resume_identity:created_files.append((dst_fd,'resume.test',resume_identity))
+                else:leftover=True
+            except FileNotFoundError:pass
+            except OSError:leftover=True
         # Remove only known files with the exact inode created by this test.
         for parent,label,identity in reversed(created_files):
             try:
@@ -5698,7 +5775,7 @@ def replication_self_test(mountpoint):
     if success:
         print(json.dumps({'result':'passed' if not leftover else 'passed_with_temporary_files_remaining',
                           'filesystem':observed['filesystem'],'temporary_directory':str(Path(mountpoint)/name) if leftover else None,
-                          'replication_ready':False,'failover_ready':False,
+                          'partial_resume_test':'passed','replication_ready':False,'failover_ready':False,
                           'warning':'Synthetic file test only; no existing user files or software images were copied.'},indent=2))
 
 
@@ -5773,7 +5850,7 @@ def replication_job_parse(data,job_id):
     try:
         value=json.loads(data,object_pairs_hook=unique)
         keys={'version','id','state','attempt','identity','statistics','error','updated'}
-        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2) or
+        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2,3) or
                 set(value)!=(keys if value['version']==1 else keys|{'temporary_files'}) or
                 value['id']!=job_id or value['state'] not in ('running','failed','partial_complete','abandoned') or
                 type(value['attempt']) is not int or not 1<=value['attempt']<=10000 or
@@ -5786,17 +5863,26 @@ def replication_job_parse(data,job_id):
             mount=value['identity'][key].get('mountpoint')
             if not isinstance(mount,str) or not mount.startswith('/') or os.path.normpath(mount)!=mount:
                 raise ValueError('invalid mountpoint')
-        if value['version']==2:
+        if value['version'] in (2,3):
             temp=value['temporary_files']
             if not isinstance(temp,list) or len(temp)>64:raise ValueError('invalid temporary file inventory')
             seen=set()
             for item in temp:
-                if (not isinstance(item,dict) or set(item)!={'directory','name','device','inode'} or
+                basic={'directory','name','device','inode'}
+                if (not isinstance(item,dict) or set(item) not in ((basic,basic|{'source','owner'}) if value['version']==3 else (basic,)) or
                         not isinstance(item['directory'],list) or len(item['directory'])>256 or
                         not all(isinstance(part,str) and part not in ('','.','..') and '/' not in part and '\x00' not in part for part in item['directory']) or
                         not isinstance(item['name'],str) or not re.fullmatch(r'\.owo-copy-[a-f0-9]{32}',item['name']) or
                         type(item['device']) is not int or item['device']<0 or type(item['inode']) is not int or item['inode']<=0):
                     raise ValueError('invalid temporary file entry')
+                if 'source' in item:
+                    src=item['source']
+                    if (not isinstance(src,dict) or set(src)!={'name','device','inode','size','mtime_ns','ctime_ns'} or
+                            not isinstance(src['name'],str) or src['name'] in ('','.','..') or '/' in src['name'] or '\x00' in src['name'] or
+                            not all(type(src[k]) is int for k in ('device','inode','size','mtime_ns','ctime_ns')) or
+                            src['device']<0 or src['inode']<=0 or src['size']<0 or
+                            type(item['owner']) is not int or item['owner']<0):
+                        raise ValueError('invalid temporary source identity')
                 key=(tuple(item['directory']),item['name'])
                 if key in seen:raise ValueError('duplicate temporary file entry')
                 seen.add(key)
@@ -5918,7 +6004,7 @@ def replication_job_run(source=None,replica=None,job_id=None):
                 raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
             job_id=secrets.token_hex(8)
             with replication_job_record(jobs,job_id,create=True) as state:
-                record={'version':2,'id':job_id,'state':'running','attempt':1,'identity':identity,
+                record={'version':3,'id':job_id,'state':'running','attempt':1,'identity':identity,
                         'statistics':{},'error':'','updated':'','temporary_files':[]}
                 replication_job_write(state,record)
         with replication_job_record(jobs,job_id) as state:
@@ -5930,8 +6016,9 @@ def replication_job_run(source=None,replica=None,job_id=None):
                 if current!=record['identity']:raise RuntimeError('Replication denied: saved source, replica or image identity changed')
                 record['attempt']+=1;record['state']='running';record['statistics']={};record['error']=''
                 replication_job_write(state,record)
-            if record['version']==1:
-                record['version']=2;record['temporary_files']=[];replication_job_write(state,record)
+            if record['version'] in (1,2):
+                if record['version']==1:record['temporary_files']=[]
+                record['version']=3;replication_job_write(state,record)
             print('[REPLICATION] Job '+job_id+'; inspect with owo replication job '+job_id,flush=True)
             last=[time.monotonic()]
             def checkpoint(report):
@@ -5940,6 +6027,10 @@ def replication_job_run(source=None,replica=None,job_id=None):
                     print('[REPLICATION] Published '+str(report['copied_files'])+' files / '+str(report['copied_bytes']//(1024**2))+' MiB; current file copied '+str(report.get('inflight_copy_bytes',0)//(1024**2))+' MiB, verified '+str(report.get('inflight_verify_bytes',0)//(1024**2))+' MiB, compared '+str(report.get('inflight_compare_bytes',0)//(1024**2))+' MiB.',file=sys.stderr,flush=True)
             def temporary_event(action,item):
                 entries=list(record['temporary_files'])
+                if action=='lookup':
+                    matches=[entry for entry in entries if entry.get('source')==item['source'] and entry['directory']==item['directory']]
+                    if len(matches)>1:raise RuntimeError('Multiple temporary copies match this source; inspect the job')
+                    return matches[0] if matches else None
                 if action=='created':
                     if len(entries)>=64:raise RuntimeError('Too many recorded temporary files; inspect the job before continuing')
                     entries.append(item)

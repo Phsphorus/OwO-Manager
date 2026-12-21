@@ -29,6 +29,25 @@ class ReplicationJobTests(unittest.TestCase):
     def job_rows(self):
         with M['replication_jobs_locked']() as jobs:return M['replication_job_entries'](jobs)
 
+    def crash_with_partial(self):
+        (self.src/'new.txt').write_bytes(b'A'*(2*1024*1024)+b'end')
+        pid=os.fork()
+        if pid==0:
+            old_write=os.write
+            def crash(fd,data):
+                count=old_write(fd,data)
+                try:name=os.readlink('/proc/self/fd/'+str(fd))
+                except OSError:name=''
+                if '.owo-copy-' in name:os._exit(77)
+                return count
+            try:
+                with mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];entry=row['temporary_files'][0]
+        return row,self.dst.joinpath(*entry['directory'],entry['name'])
+
     def test_interrupted_copy_is_recorded_and_resumes_without_overwrite(self):
         original=M['replication_copy_tree']
         def interrupted(*args,**kwargs):
@@ -167,7 +186,8 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertEqual(self.job_rows()[0]['state'],'partial_complete')
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
-    def test_process_death_records_temporary_file_and_resume_preserves_it(self):
+    def test_process_death_resumes_matching_partial_without_rewriting_prefix(self):
+        content=b'A'*(2*1024*1024)+b'end';(self.src/'new.txt').write_bytes(content)
         pid=os.fork()
         if pid==0:
             old_write=os.write
@@ -182,15 +202,23 @@ class ReplicationJobTests(unittest.TestCase):
                     M['replication_job_run'](str(self.src),str(self.dst))
             finally:os._exit(78)
         _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
-        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],2)
+        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],3)
         self.assertEqual(len(row['temporary_files']),1)
         entry=row['temporary_files'][0];temporary=self.dst.joinpath(*entry['directory'],entry['name'])
         self.assertTrue(temporary.is_file());self.assertEqual(temporary.stat().st_ino,entry['inode'])
-        old=temporary.read_bytes()
-        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        old=temporary.read_bytes();self.assertEqual(old,content[:1024*1024])
+        old_write=os.write;written=[0]
+        def count_write(fd,data):
+            try:name=os.readlink('/proc/self/fd/'+str(fd))
+            except OSError:name=''
+            count=old_write(fd,data)
+            if '.owo-copy-' in name:written[0]+=count
+            return count
+        with mock.patch.object(os,'write',side_effect=count_write),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
         result=self.job_rows()[0];self.assertEqual(result['state'],'partial_complete')
-        self.assertEqual(result['temporary_files'],[entry]);self.assertEqual(temporary.read_bytes(),old)
-        self.assertEqual((self.dst/'new.txt').read_bytes(),b'new data')
+        self.assertEqual(result['temporary_files'],[]);self.assertFalse(temporary.exists())
+        self.assertEqual(written[0],len(content)-len(old));self.assertEqual(result['statistics']['resumed_bytes'],len(old))
+        self.assertEqual((self.dst/'new.txt').read_bytes(),content)
 
     def test_version_one_job_is_upgraded_when_resumed(self):
         import json
@@ -199,7 +227,79 @@ class ReplicationJobTests(unittest.TestCase):
         row=self.job_rows()[0];path=self.state/'replication-jobs'/row['id']/'gate.json'
         row['version']=1;row.pop('temporary_files');path.write_text(json.dumps(row))
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
-        result=self.job_rows()[0];self.assertEqual(result['version'],2);self.assertEqual(result['temporary_files'],[])
+        result=self.job_rows()[0];self.assertEqual(result['version'],3);self.assertEqual(result['temporary_files'],[])
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_changed_partial_prefix_stops_without_deleting_or_publishing(self):
+        row,temp=self.crash_with_partial();data=temp.read_bytes();temp.write_bytes(b'X'+data[1:]);changed=temp.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'prefix differs'):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(temp.read_bytes(),changed);self.assertFalse((self.dst/'new.txt').exists())
+        self.assertEqual(self.job_rows()[0]['state'],'failed')
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_replaced_temporary_file_is_never_modified(self):
+        row,temp=self.crash_with_partial();original=self.dst/'old-partial';temp.rename(original)
+        temp.write_bytes(b'unrelated user file')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'identity changed'):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(temp.read_bytes(),b'unrelated user file');self.assertTrue(original.exists())
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_hardlinked_temporary_is_not_resumed_or_removed(self):
+        row,temp=self.crash_with_partial();extra=self.dst/'additional-link';extra.hardlink_to(temp)
+        before=temp.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'identity changed'):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(temp.read_bytes(),before);self.assertEqual(extra.read_bytes(),before)
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_missing_recorded_temporary_stops_without_new_copy(self):
+        row,temp=self.crash_with_partial();temp.unlink()
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'temporary file is unavailable'):M['replication_job_run'](job_id=row['id'])
+        self.assertFalse((self.dst/'new.txt').exists());self.assertEqual(len(self.job_rows()[0]['temporary_files']),1)
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_changed_source_keeps_old_partial_and_copies_new_content(self):
+        row,temp=self.crash_with_partial();before=temp.read_bytes()
+        (self.src/'new.txt').write_bytes(b'new source contents')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(temp.read_bytes(),before)
+        self.assertEqual((self.dst/'new.txt').read_bytes(),b'new source contents')
+        self.assertEqual(len(self.job_rows()[0]['temporary_files']),1)
+
+    def test_keyboard_interrupt_keeps_partial_for_verified_resume(self):
+        content=b'A'*(2*1024*1024)+b'end';(self.src/'new.txt').write_bytes(content)
+        old_write=os.write;interrupted=[False]
+        def interrupt(fd,data):
+            count=old_write(fd,data)
+            try:name=os.readlink('/proc/self/fd/'+str(fd))
+            except OSError:name=''
+            if '.owo-copy-' in name and not interrupted[0]:interrupted[0]=True;raise KeyboardInterrupt()
+            return count
+        with mock.patch.object(os,'write',side_effect=interrupt),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0];entry=row['temporary_files'][0]
+        temp=self.dst.joinpath(*entry['directory'],entry['name']);self.assertTrue(temp.exists())
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        result=self.job_rows()[0]
+        self.assertEqual((self.dst/'new.txt').read_bytes(),content)
+        self.assertGreater(result['statistics']['resumed_bytes'],0);self.assertFalse(temp.exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_legacy_version_two_temporary_is_preserved_not_resumed(self):
+        import json
+        row,temp=self.crash_with_partial();before=temp.read_bytes()
+        row['version']=2
+        for entry in row['temporary_files']:entry.pop('source');entry.pop('owner')
+        (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        result=self.job_rows()[0]
+        self.assertEqual(result['version'],3);self.assertEqual(len(result['temporary_files']),1)
+        self.assertEqual(temp.read_bytes(),before);self.assertEqual((self.dst/'new.txt').read_bytes(),b'A'*(2*1024*1024)+b'end')
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
     def test_crash_after_publication_preserves_temporary_and_published_file(self):
