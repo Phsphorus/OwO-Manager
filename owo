@@ -4141,7 +4141,7 @@ def system_update_advisory(readiness=None,baseline=None):
             'warning':'This report is advisory and does not inspect or control every update path.'}
 
 
-def update_warning_markup(report):
+def update_warning_markup(report,preview=True):
     """Build a self-contained Qt rich-text header; no network or asset installation."""
     # Steam mark from Simple Icons (CC0-1.0); Steam is a Valve trademark.
     mark=('M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 11.999-5.373 11.999-12S18.605 0 11.979 0zM7.54 18.21l-1.473-.61c.262.543.714.999 1.314 1.25 1.297.539 2.793-.076 3.332-1.375.263-.63.264-1.319.005-1.949s-.75-1.121-1.377-1.383c-.624-.26-1.29-.249-1.878-.03l1.523.63c.956.4 1.409 1.5 1.009 2.455-.397.957-1.497 1.41-2.454 1.012H7.54zm11.415-9.303c0-1.662-1.353-3.015-3.015-3.015-1.665 0-3.015 1.353-3.015 3.015 0 1.665 1.35 3.015 3.015 3.015 1.663 0 3.015-1.35 3.015-3.015zm-5.273-.005c0-1.252 1.013-2.266 2.265-2.266 1.249 0 2.266 1.014 2.266 2.266 0 1.251-1.017 2.265-2.266 2.265-1.253 0-2.265-1.014-2.265-2.265z')
@@ -4155,22 +4155,40 @@ def update_warning_markup(report):
             '<img src="data:image/svg+xml;base64,'+image+'" width="64" height="64" alt="Compatibility issue"/>'
             '</td><td align="left"><h3>'+title+'</h3>'
             '<p>Desktop Extensions cannot currently guarantee recovery after a SteamOS update.</p>'
-            '<p>You can continue using the standard SteamOS updater.</p></td></tr></table>'
-            '<p><small>Preview only: no update is started or intercepted. Not affiliated with Valve.</small></p>'
+            '<p>You can continue using the standard SteamOS updater.</p></td></tr></table>'+
+            ('<p><small>Preview only: no update is started or intercepted. Not affiliated with Valve.</small></p>' if preview else
+             '<p><small>Continue starts the SteamOS updater. Not affiliated with Valve.</small></p>')+
             '</body></html>')
 
 
-def system_update_prompt_preview():
-    """Manual desktop preview; never intercepts or launches a SteamOS update."""
+def system_update_host_program():
+    """Use the system-owned updater, never an executable supplied via PATH."""
+    program='/usr/bin/atomupd-manager'
+    try:
+        resolved=os.path.realpath(program);info=os.stat(resolved)
+        if (not resolved.startswith('/usr/') or not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or
+                stat.S_IMODE(info.st_mode)&0o022 or not os.access(resolved,os.X_OK)):
+            raise ValueError('unsafe updater')
+        for parent in Path(resolved).parents:
+            directory=parent.stat()
+            if not stat.S_ISDIR(directory.st_mode) or directory.st_uid!=0 or stat.S_IMODE(directory.st_mode)&0o022:
+                raise ValueError('unsafe updater directory')
+    except (OSError,ValueError) as exc:
+        raise RuntimeError('SteamOS atomupd-manager is missing or unsafe; use the standard SteamOS updater') from exc
+    return resolved
+
+
+def system_update_prompt(preview=False):
+    """Run the compatibility dialog and optionally request the standard OS update."""
     dialog=shutil.which('kdialog')
     if not dialog or not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
         raise RuntimeError('A KDE desktop session and kdialog are required; use owo system-update compatibility')
     report=system_update_advisory()
     def show(message):
-        result=sp.run([dialog,'--title','Desktop Extensions — preview','--msgbox',message],capture_output=True,text=True)
+        result=sp.run([dialog,'--title','Desktop Extensions'+(' — preview' if preview else ''),'--msgbox',message],capture_output=True,text=True)
         if result.returncode not in (0,1):raise RuntimeError('Desktop dialog failed')
     def menu(message,choices):
-        args=[dialog,'--title',report['title']+' — preview','--menu',message]
+        args=[dialog,'--title',report['title']+(' — preview' if preview else ''),'--menu',message]
         for key,label in choices:args.extend([key,label])
         result=sp.run(args,capture_output=True,text=True)
         if result.returncode==1:return 'cancel'
@@ -4179,13 +4197,32 @@ def system_update_prompt_preview():
         if selected not in {key for key,_ in choices}:raise RuntimeError('Invalid desktop dialog selection')
         return selected
     actions=[(a['id'],a['label']) for a in report['actions'] if a['id']!='cancel']
-    message=update_warning_markup(report)
+    message=update_warning_markup(report,preview=preview)
     while True:
         choice=menu(message,actions)
-        if choice=='cancel':return {'decision':'cancel','preview':True,'update_started':False}
+        if choice=='cancel':return {'decision':'cancel','preview':preview,'update_started':False}
         if choice=='continue_standard':
-            show('No update was started. Open the standard SteamOS updater to continue. Desktop Extensions recovery is not guaranteed.')
-            return {'decision':'continue_standard','preview':True,'update_started':False}
+            if preview:
+                show('No update was started. Open the standard SteamOS updater to continue. Desktop Extensions recovery is not guaranteed.')
+                return {'decision':'continue_standard','preview':True,'update_started':False}
+            operation=inspect_rauc_operation()
+            if operation.get('status')=='observed' and operation.get('operation')=='installing':
+                show('A SteamOS update is already in progress. No second update was started.')
+                return {'decision':'already_in_progress','preview':False,'update_started':False}
+            try:program=system_update_host_program()
+            except RuntimeError:
+                show('The SteamOS update command is unavailable or unsafe. Use the standard SteamOS updater instead.')
+                raise
+            print('[UPDATE] Starting the standard SteamOS updater; its output and authorization prompts appear here.',file=sys.stderr,flush=True)
+            try:result=sp.run([program,'update'],check=False)
+            except OSError as exc:
+                show('The SteamOS update command could not be started. Use the standard SteamOS updater or inspect the local logs.')
+                raise RuntimeError('Could not launch the SteamOS update command') from exc
+            if result.returncode!=0:
+                show('The SteamOS update command failed (exit '+str(result.returncode)+'). Review its output and the Desktop Extensions log.')
+                raise RuntimeError('SteamOS update command failed with exit '+str(result.returncode))
+            return {'decision':'continue_standard','preview':False,'update_requested':True,'manager_exit_code':0,
+                    'note':'SteamOS determines whether an update was available and whether a reboot is required.'}
         if choice=='view_log':
             lines=[]
             for finding in report['findings']:
@@ -4202,6 +4239,31 @@ def system_update_prompt_preview():
                      '\nCandidate: '+result['candidate_version']+'\n\nNo update was installed.')
             except Exception as exc:
                 show('Update check failed ('+type(exc).__name__+'). No update was installed. Try owo self-update check '+channel+' for details.')
+
+
+def system_update_prompt_preview():
+    return system_update_prompt(preview=True)
+
+
+def system_update_install_launcher():
+    """Install a user-owned application-menu entry without replacing other files."""
+    executable=str(EXE)
+    if (not EXE.is_absolute() or EXE.is_symlink() or not EXE.is_file() or EXE.stat().st_uid!=os.getuid() or
+            any(c in executable for c in ('\\','"',chr(36),'%',chr(96),'\n','\r','\0'))):
+        raise RuntimeError('The installed OwO executable cannot be safely used in a desktop launcher')
+    if os.path.realpath(str(APPS))!=str(APPS):raise RuntimeError('Desktop application directory uses a symlink')
+    APPS.mkdir(parents=True,exist_ok=True)
+    target=APPS/'owo-system-update.desktop'
+    data=('[Desktop Entry]\nType=Application\nName=SteamOS Update (Desktop Extensions)\n'
+          'Comment=Check compatibility and start the SteamOS updater\n'
+          'Icon=system-software-update\nTerminal=true\nCategories=System;Settings;\n'
+          'X-OwO-Managed=system-update-v1\nExec="'+executable+'" system-update start\n')
+    if os.path.lexists(target):
+        if target.is_symlink() or not target.is_file() or target.stat().st_uid!=os.getuid() or target.stat().st_size>4096 or target.read_text()!=data:
+            raise RuntimeError('Update launcher already exists and differs; no file was replaced')
+        return {'result':'already_installed','path':str(target)}
+    route_write_new(target,data,'desktop')
+    return {'result':'installed','path':str(target)}
 
 
 def system_update_report_command(action,args):
@@ -6853,6 +6915,10 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
         if sys.argv[2:]==['prompt','--preview']:
             print(json.dumps(system_update_prompt_preview(),indent=2));return
+        if sys.argv[2:]==['start']:
+            print(json.dumps(system_update_prompt(preview=False),indent=2));return
+        if sys.argv[2:]==['install-launcher']:
+            print(json.dumps(system_update_install_launcher(),indent=2));return
         if len(sys.argv)>2 and sys.argv[2] in ('compatibility','log'):
             system_update_report_command(sys.argv[2],sys.argv[3:]);return
         if len(sys.argv)==4 and sys.argv[2]=='rehearsal':
@@ -6868,7 +6934,7 @@ def main():
         if len(sys.argv)==4 and sys.argv[2]=='compare':
             baseline=load_update_inspection(sys.argv[3])
             print(json.dumps(compare_update_inspections(baseline,inspect_system_update()),indent=2)); return
-        raise RuntimeError('Usage: owo system-update prompt --preview | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json')
+        raise RuntimeError('Usage: owo system-update start | install-launcher | prompt --preview | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json')
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
@@ -6962,7 +7028,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

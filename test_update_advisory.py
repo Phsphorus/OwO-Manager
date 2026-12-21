@@ -5,6 +5,7 @@ import json
 import os
 import runpy
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +139,51 @@ class UpdateAdvisoryTests(unittest.TestCase):
         report=M['system_update_advisory'](readiness())
         with mock.patch.dict(self.ns,{'system_update_advisory':lambda:report}),mock.patch.dict(os.environ,{'DISPLAY':':0'}),mock.patch.object(M['shutil'],'which',return_value='/usr/bin/kdialog'),mock.patch.object(M['sp'],'run',return_value=mock.Mock(returncode=0,stdout='unexpected')):
             with self.assertRaisesRegex(RuntimeError,'Invalid desktop dialog selection'):M['system_update_prompt_preview']()
+
+    def test_real_dialog_cancel_never_invokes_the_updater(self):
+        report=M['system_update_advisory'](readiness());host=mock.Mock(side_effect=AssertionError('updater was selected'))
+        with mock.patch.dict(self.ns,{'system_update_advisory':lambda:report,'system_update_host_program':host}),mock.patch.dict(os.environ,{'DISPLAY':':0'}),mock.patch.object(M['shutil'],'which',return_value='/usr/bin/kdialog'),mock.patch.object(M['sp'],'run',return_value=mock.Mock(returncode=1,stdout='')):
+            result=M['system_update_prompt']()
+        self.assertEqual(result['decision'],'cancel');self.assertFalse(result['update_started']);host.assert_not_called()
+
+    def test_real_dialog_does_not_start_second_update(self):
+        report=M['system_update_advisory'](readiness());host=mock.Mock(side_effect=AssertionError('started another update'))
+        replies=[mock.Mock(returncode=0,stdout='continue_standard'),mock.Mock(returncode=0,stdout='')]
+        with mock.patch.dict(self.ns,{'system_update_advisory':lambda:report,'system_update_host_program':host,'inspect_rauc_operation':lambda:{'status':'observed','operation':'installing'}}),mock.patch.dict(os.environ,{'DISPLAY':':0'}),mock.patch.object(M['shutil'],'which',return_value='/usr/bin/kdialog'),mock.patch.object(M['sp'],'run',side_effect=replies):
+            result=M['system_update_prompt']()
+        self.assertEqual(result['decision'],'already_in_progress');host.assert_not_called()
+
+    def test_update_dialog_runs_real_child_only_after_continue(self):
+        dialog=self.root/'kdialog';manager=self.root/'atomupd-manager';marker=self.root/'invoked'
+        dialog.write_text('#!/usr/bin/python3\nimport sys\nif "--menu" in sys.argv: print("continue_standard")\n')
+        manager.write_text('#!/usr/bin/python3\nimport os,sys\nopen(os.environ["OWO_TEST_MARKER"],"w").write(" ".join(sys.argv[1:]))\n')
+        dialog.chmod(0o755);manager.chmod(0o755)
+        report=M['system_update_advisory'](readiness())
+        env={'DISPLAY':':0','OWO_TEST_MARKER':str(marker)}
+        patches={'system_update_advisory':lambda:report,'system_update_host_program':lambda:str(manager),'inspect_rauc_operation':lambda:{'status':'observed','operation':'idle'}}
+        with mock.patch.dict(self.ns,patches),mock.patch.dict(os.environ,env),mock.patch.object(M['shutil'],'which',return_value=str(dialog)),mock.patch.object(sys,'argv',['owo','system-update','start']),contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()):
+            M['main']()
+        self.assertEqual(marker.read_text(),'update')
+        result=json.loads(out.getvalue());self.assertTrue(result['update_requested']);self.assertEqual(result['manager_exit_code'],0)
+
+    def test_real_dialog_reports_updater_failure(self):
+        report=M['system_update_advisory'](readiness())
+        replies=[mock.Mock(returncode=0,stdout='continue_standard'),mock.Mock(returncode=7),mock.Mock(returncode=0,stdout='')]
+        patches={'system_update_advisory':lambda:report,'system_update_host_program':lambda:'/usr/bin/atomupd-manager','inspect_rauc_operation':lambda:{'status':'observed','operation':'idle'}}
+        with mock.patch.dict(self.ns,patches),mock.patch.dict(os.environ,{'DISPLAY':':0'}),mock.patch.object(M['shutil'],'which',return_value='/usr/bin/kdialog'),mock.patch.object(M['sp'],'run',side_effect=replies) as run:
+            with self.assertRaisesRegex(RuntimeError,'exit 7'):M['system_update_prompt']()
+        self.assertEqual(run.call_args_list[1].args[0],['/usr/bin/atomupd-manager','update'])
+
+    def test_launcher_install_is_idempotent_and_preserves_collisions(self):
+        exe=self.root/'owo';exe.write_text('#!/usr/bin/python3\n');apps=self.root/'applications'
+        with mock.patch.dict(self.ns,{'EXE':exe,'APPS':apps}):
+            result=M['system_update_install_launcher']();self.assertEqual(result['result'],'installed')
+            path=Path(result['path']);text=path.read_text()
+            self.assertIn('Terminal=true',text);self.assertIn('system-update start',text)
+            self.assertEqual(M['system_update_install_launcher']()['result'],'already_installed')
+            path.write_text('unrelated')
+            with self.assertRaisesRegex(RuntimeError,'differs'):M['system_update_install_launcher']()
+            self.assertEqual(path.read_text(),'unrelated')
 
 
 if __name__=='__main__':unittest.main()
