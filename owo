@@ -3663,6 +3663,96 @@ def inspect_rauc_service():
             'exec_start_paths':paths,'exec_start_status':'observed' if paths else 'unknown'}
 
 
+def inspect_running_rauc(proc=Path('/proc')):
+    """Observe selected live arguments without exposing their values or authorizing updates."""
+    program=shutil.which('systemctl')
+    if not program:return {'status':'unavailable','reason':'systemctl is unavailable'}
+    def service_state():
+        result=sp.run([program,'show','rauc.service','--no-pager','--property=ActiveState,MainPID'],
+                      capture_output=True,text=True,timeout=5,check=False)
+        if result.returncode!=0 or len(result.stdout)>4096:raise ValueError('service state unavailable')
+        values={}
+        for line in result.stdout.splitlines():
+            key,sep,value=line.partition('=')
+            if not sep or key not in ('ActiveState','MainPID') or key in values:raise ValueError('invalid service state')
+            values[key]=value
+        if set(values)!={'ActiveState','MainPID'} or not re.fullmatch(r'[0-9]{1,12}',values['MainPID']):
+            raise ValueError('incomplete service state')
+        return values['ActiveState'],int(values['MainPID'])
+    def start_time(pid):
+        with (proc/str(pid)/'stat').open('rb') as f:raw=f.read(16385)
+        if len(raw)>16384:raise ValueError('oversized process status')
+        end=raw.rfind(b')')
+        if end<0 or not raw.startswith(str(pid).encode()+b' ('):raise ValueError('invalid process status')
+        fields=raw[end+1:].split()
+        if len(fields)<20 or not re.fullmatch(rb'[0-9]+',fields[19]):raise ValueError('invalid process start time')
+        return fields[19]
+    try:
+        active,pid=service_state()
+        if active in ('inactive','failed') and pid==0:
+            return {'status':'inactive','reason':'No running RAUC service was observed'}
+        if active!='active' or pid<=0:raise ValueError('service is transitioning')
+        started=start_time(pid)
+        fd=os.open(proc/str(pid)/'cmdline',os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:data=f.read(65537)
+        if not data or len(data)>65536 or not data.endswith(b'\0'):raise ValueError('invalid process arguments')
+        args=[item.decode('utf-8') for item in data[:-1].split(b'\0')]
+        if not args or args[0]!='/usr/bin/rauc' or not all(args):raise ValueError('unexpected process command')
+        options=[];configopts=False;i=1
+        while i<len(args):
+            arg=args[i]
+            if arg in ('--conf','-c'):
+                i+=1
+                if i>=len(args):raise ValueError('missing config argument')
+                options.append(args[i])
+            elif arg.startswith('--conf='):options.append(arg[len('--conf='):])
+            elif arg.startswith('-c') and not arg.startswith('--') and len(arg)>2:options.append(arg[2:])
+            elif arg=='--confopt':
+                i+=1
+                if i>=len(args):raise ValueError('missing config option argument')
+                configopts=True
+            elif arg.startswith('--confopt='):configopts=True
+            elif arg.startswith('--conf'):raise ValueError('unrecognized config option')
+            i+=1
+        if len(options)>1 or any(not option for option in options):raise ValueError('ambiguous config arguments')
+        if start_time(pid)!=started or service_state()!=('active',pid):raise ValueError('service process changed')
+        known=('/etc/rauc/system.conf','/run/rauc/system.conf','/usr/lib/rauc/system.conf')
+        candidate=options[0] if options and options[0] in known else None
+        return {'status':'observed','configuration_argument':'present' if options else 'not_observed',
+                'configuration_candidate':candidate,'configuration_options_argument':'present' if configopts else 'not_observed',
+                'limitations':['Arguments are a process snapshot; the executable and loaded configuration are not attested.',
+                               'Unreported values are intentionally hidden; environment, namespaces and other update paths remain unverified.']}
+    except (OSError,ValueError,UnicodeError,sp.TimeoutExpired):
+        return {'status':'unavailable','reason':'Running RAUC arguments could not be observed consistently'}
+
+
+def inspect_rauc_timer_marker(path=Path('/run/rauc/active-timers'),expected_uid=0):
+    """Observe Valve's timer list; never start, stop, remove, or repair timers."""
+    fd=None
+    try:
+        try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        except FileNotFoundError:return {'status':'not_present','warning':'Absence does not prove that all timers are running.'}
+        before=os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=expected_uid or before.st_nlink!=1 or
+                stat.S_IMODE(before.st_mode)&0o022 or before.st_size>65536):
+            raise ValueError('unsafe marker')
+        with os.fdopen(fd,'rb') as f:
+            fd=None;data=f.read(65537);after=os.fstat(f.fileno())
+        named=os.stat(path,follow_symlinks=False)
+        fingerprint=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+        if len(data)>65536 or len(data)!=before.st_size or fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named):
+            raise ValueError('marker changed')
+        lines=data.decode('utf-8').splitlines()
+        if len(lines)>1024 or len(lines)!=len(set(lines)) or any(not re.fullmatch(r'[A-Za-z0-9_.:@\\-]{1,240}\.timer',line) for line in lines):
+            raise ValueError('invalid timer list')
+        return {'status':'present','timer_count':len(lines),
+                'warning':'The list may be from an active update or incomplete cleanup; timer state is not verified.'}
+    except (OSError,ValueError,UnicodeError):
+        return {'status':'unavailable','reason':'Timer marker is unsafe, unreadable, or changed during inspection'}
+    finally:
+        if fd is not None:os.close(fd)
+
+
 def inspect_rauc_handler(root, value):
     """Collect diagnostic metadata, never execute a configured handler."""
     from pathlib import PurePosixPath
@@ -3752,6 +3842,8 @@ def inspect_system_update():
         except (ValueError,KeyError,TypeError):
             report['rauc_service']['unit_file_status']='unknown'
     report['rauc_version']=inspect_rauc_version()
+    report['running_rauc']=inspect_running_rauc()
+    report['timer_marker']=inspect_rauc_timer_marker()
     return report
 
 
@@ -3821,8 +3913,8 @@ def inspect_update_boot_identity():
 
 def system_update_readiness():
     """Connect live observations to a fail-closed readiness report, not a hook."""
-    path=inspect_system_update()
     slots=inspect_rauc_slot_status()
+    path=inspect_system_update()
     boot=inspect_update_boot_identity()
     host_recovery=adoption_host_recovery_inventory()
     reasons=[]
@@ -3830,6 +3922,16 @@ def system_update_readiness():
     except (ValueError,TypeError,KeyError): reasons.append('RAUC service, config, or handler inventory is incomplete.')
     if slots.get('status')!='observed': reasons.append('RAUC slot status is unavailable or ambiguous.')
     if boot.get('status')!='observed': reasons.append('Boot identity is unavailable.')
+    running=path.get('running_rauc',{})
+    if running.get('status')!='observed':
+        reasons.append('Running RAUC process arguments are not available for inspection.')
+    elif running.get('configuration_argument')=='present':
+        reasons.append('RAUC has an explicit configuration argument; loaded configuration and gate coverage remain unverified.')
+    marker=path.get('timer_marker',{})
+    if marker.get('status')=='present':
+        reasons.append('SteamOS timer record is present; an update may be active or timer cleanup may need review.')
+    elif marker.get('status')=='unavailable':
+        reasons.append('SteamOS timer recovery marker could not be safely inspected.')
     if host_recovery['growth'].get('status')=='pending': reasons.append('Software image growth is pending recovery.')
     if host_recovery['transactions'].get('unresolved'): reasons.append('Package transactions are pending recovery.')
     if host_recovery['replication_jobs'].get('unresolved'): reasons.append('Replication jobs are running or pending recovery.')
@@ -3928,9 +4030,28 @@ def compare_update_inspections(baseline,current):
     if old['unit']['unit_files']!=new['unit']['unit_files']: changes.append('systemd unit file identity')
     if (old['unit']['exec_paths'],old['unit']['executables'])!=(new['unit']['exec_paths'],new['unit']['executables']): changes.append('RAUC service executable identity')
     if old['configs']!=new['configs']: changes.append('RAUC configuration or handler identity')
+    live_status='not_compared'
+    previous=baseline.get('running_rauc');running=current.get('running_rauc')
+    if isinstance(previous,dict) and isinstance(running,dict) and previous.get('status')=='observed' and running.get('status')=='observed':
+        def projection(value):
+            keys=('configuration_argument','configuration_candidate','configuration_options_argument')
+            observed={key:value.get(key) for key in keys}
+            if (observed['configuration_argument'] not in ('present','not_observed') or
+                    observed['configuration_options_argument'] not in ('present','not_observed') or
+                    observed['configuration_candidate'] not in (None,'/etc/rauc/system.conf','/run/rauc/system.conf','/usr/lib/rauc/system.conf') or
+                    (observed['configuration_argument']=='not_observed' and observed['configuration_candidate'] is not None)):
+                raise RuntimeError('Comparison denied: invalid running RAUC observation')
+            return observed
+        live_old=projection(previous);live_new=projection(running)
+        if live_old!=live_new:changes.append('running RAUC configuration argument observation')
+        elif (live_old['configuration_options_argument']=='present' or
+                (live_old['configuration_argument']=='present' and live_old['configuration_candidate'] is None)):
+            live_status='argument_values_not_compared'
+        else:live_status='limited_observation_matches'
     if changes: raise RuntimeError('Comparison denied: changed '+', '.join(changes))
-    return {'comparison':'match','update_safety':'unknown',
-            'warning':'Diagnostic comparison only; does not authorize or block system updates.'}
+    return {'comparison':'match' if live_status=='limited_observation_matches' else 'partial_match',
+            'running_rauc_comparison':live_status,'update_safety':'unknown',
+            'warning':'Diagnostic comparison only; live argument values may not have been compared. It does not authorize or block system updates.'}
 
 
 def load_update_inspection(path):
@@ -4664,7 +4785,7 @@ def rehearsal_command(action):
                 'transaction':baseline['transaction'],'origin':origin,'current':current,'changes':changes,
                 'recovery_decision':'blocked', 'real_update_blocking_enabled':False,
                 'reason':'This user-owned rehearsal has no trusted staging result, target build, or privileged recovery journal.',
-                'warning':'Diagnostic only: RAUC updates are not intercepted or denied.'}
+                'warning':'Diagnostic only: the baseline does not include live process arguments, and RAUC updates are not intercepted or denied.'}
     except SimulationStateError as exc:
         raise RuntimeError('Rehearsal denied: state unavailable, locked, or unsafe') from exc
     finally:

@@ -31,9 +31,23 @@ class InspectionComparisonTests(unittest.TestCase):
     def test_matching_complete_inventory_is_not_authorization(self):
         a=snapshot()
         result=owo.compare_update_inspections(a,copy.deepcopy(a))
-        self.assertEqual(result['comparison'],'match')
+        self.assertEqual(result['comparison'],'partial_match')
         self.assertEqual(result['update_safety'],'unknown')
         self.assertIn('does not authorize',result['warning'])
+        self.assertEqual(result['running_rauc_comparison'],'not_compared')
+
+    def test_live_argument_change_is_detected_without_comparing_hidden_values(self):
+        a=snapshot();a['running_rauc']={'status':'observed','configuration_argument':'not_observed',
+                                      'configuration_candidate':None,'configuration_options_argument':'not_observed'}
+        b=copy.deepcopy(a);b['running_rauc']['configuration_argument']='present'
+        with self.assertRaisesRegex(RuntimeError,'running RAUC configuration argument'):owo.compare_update_inspections(a,b)
+        a['running_rauc']['configuration_argument']='present'
+        result=owo.compare_update_inspections(a,copy.deepcopy(a))
+        self.assertEqual(result['running_rauc_comparison'],'argument_values_not_compared')
+        self.assertEqual(result['comparison'],'partial_match')
+        a['running_rauc']['configuration_candidate']='/etc/rauc/system.conf'
+        result=owo.compare_update_inspections(a,copy.deepcopy(a))
+        self.assertEqual(result['running_rauc_comparison'],'limited_observation_matches');self.assertEqual(result['comparison'],'match')
 
     def test_changed_config_handler_service_and_version_deny(self):
         a=snapshot()
@@ -79,7 +93,7 @@ class InspectionComparisonTests(unittest.TestCase):
     def test_inactive_to_active_does_not_create_false_change(self):
         a=snapshot(); b=copy.deepcopy(a)
         b['rauc_service']['properties']['ActiveState']='active'
-        self.assertEqual(owo.compare_update_inspections(a,b)['comparison'],'match')
+        self.assertEqual(owo.compare_update_inspections(a,b)['comparison'],'partial_match')
 
     def test_baseline_reader_denies_duplicate_json_symlink_and_oversize(self):
         with tempfile.TemporaryDirectory() as directory:

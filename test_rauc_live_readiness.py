@@ -63,4 +63,22 @@ class RaucLiveReadinessTests(unittest.TestCase):
         self.assertTrue(any('Replication jobs' in reason for reason in result['reasons']))
         self.assertEqual(result['host_storage_recovery'],inventory)
 
+    def test_explicit_running_config_is_reported_as_a_blocker(self):
+        running={'status':'observed','configuration_argument':'present'}
+        overrides={'inspect_system_update':lambda:{'running_rauc':running},'inspect_rauc_slot_status':lambda:{'status':'observed'},
+                   'inspect_update_boot_identity':lambda:{'status':'observed'}}
+        with mock.patch.dict(M['system_update_readiness'].__globals__,overrides):result=M['system_update_readiness']()
+        self.assertTrue(any('explicit configuration argument' in reason for reason in result['reasons']))
+        self.assertFalse(result['real_update_blocking_enabled'])
+
+    def test_present_timer_marker_is_attention_not_proof_of_failure(self):
+        marker={'status':'present','timer_count':2}
+        running={'status':'observed','configuration_argument':'not_observed'}
+        overrides={'inspect_system_update':lambda:{'running_rauc':running,'timer_marker':marker},
+                   'inspect_rauc_slot_status':lambda:{'status':'observed'},'inspect_update_boot_identity':lambda:{'status':'observed'}}
+        with mock.patch.dict(M['system_update_readiness'].__globals__,overrides):result=M['system_update_readiness']()
+        self.assertTrue(any('update may be active' in reason for reason in result['reasons']))
+        self.assertEqual(result['update_path']['timer_marker'],marker)
+        self.assertFalse(result['real_update_blocking_enabled'])
+
 if __name__=='__main__': unittest.main()
