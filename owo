@@ -3,7 +3,7 @@
 import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
 import html, io, stat, tarfile, threading
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
 VERSION = '3.1.0'
 REPO='Phsphorus/OwO-Manager'
@@ -199,6 +199,7 @@ def isolated_guard(data):
 
 def setup_if_needed():
     # Called under the existing operation lock, before any container or package command.
+    metadata_restore_guard()
     data=settings()
     if not data.get('storage_uuid'):
         if not sys.stdin.isatty(): raise RuntimeError('Run owo install PACKAGE in a terminal to choose an offload directory first')
@@ -221,12 +222,14 @@ def setup_if_needed():
         print('[SETUP] OwO is ready.',flush=True)
 
 def setup_for_launch():
+    metadata_restore_guard()
     data=settings()
     if not data.get('storage_uuid') or (data.get('storage_mode')=='isolated' and not data.get('initialized')):
         raise RuntimeError('Complete first-run setup in a terminal with owo install PACKAGE')
     activate_storage(data); guard()
 
 def guard():
+    metadata_restore_guard()
     if ISOLATED: return isolated_guard(settings())
     if not UUID: raise RuntimeError('Storage not configured. Run owo install PACKAGE to set up OwO.')
     list(STORE.iterdir())
@@ -3242,6 +3245,7 @@ def flatpak_remotes(scope):
     return {name.strip() for name in call('flatpak','remotes',scope,'--columns=name',capture=True).splitlines()}
 
 def flatpak_command(args):
+    metadata_restore_guard()
     if not shutil.which('flatpak'): raise RuntimeError('Flatpak is not installed on the host')
     data=settings()
     if args==['setup']:
@@ -4070,6 +4074,10 @@ def system_update_advisory(readiness=None,baseline=None):
     add('EXTENSION_RECOVERY_UNVERIFIED','warning',
         'Desktop Extensions cannot currently guarantee restoration of native packages or recovery data after a SteamOS update.',
         ['owo system-update inspect','owo self-update check stable','owo self-update check nightly'])
+    if os.path.lexists(STATE/'metadata-restore.json'):
+        add('METADATA_RESTORE_UNFINISHED','error','OwO metadata restoration was interrupted or is still running.',
+            ['Resume with owo storage metadata restore-all ARCHIVE --apply',
+             'Inspect before using restore-abandon --keep-files.'])
     if error_kind:
         add('INSPECTION_FAILED','error','Compatibility inspection could not complete ('+error_kind+').',
             ['owo system-update inspect','journalctl -u rauc.service -b --no-pager'])
@@ -5834,13 +5842,7 @@ def metadata_live_paths():
             'state/snapshots.json':STATE/'snapshots.json','state/storage-growth.json':STATE/'storage-growth.json'}
 
 
-def metadata_restore_file(archive,name):
-    """Restore one explicitly selected missing user-owned file, without replacement."""
-    doc,files=metadata_load(archive)
-    if name=='system/fstab':raise RuntimeError('System fstab is root-owned and cannot be restored by this command')
-    if name not in files or not metadata_allowed(name,METADATA_FIXED_V2,doc['version']):
-        raise RuntimeError('That file was not captured in the metadata archive')
-    data=files[name]
+def metadata_restore_validate(name,data):
     try:
         if name.startswith('state/replication-jobs/'):
             replication_job_parse(data,name.split('/')[2])
@@ -5869,10 +5871,24 @@ def metadata_restore_file(archive,name):
             if '\x00' in data.decode('utf-8'):raise ValueError('invalid configuration')
     except (ValueError,UnicodeError,TypeError,RecursionError) as exc:
         raise RuntimeError('Archived file content is invalid; no file restored') from exc
+
+
+def metadata_restore_target(name):
     paths=metadata_live_paths()
-    if name.startswith('state/transactions/'):target=STATE/'transactions'/name.rsplit('/',1)[1]
-    elif name.startswith('state/replication-jobs/'):target=STATE/'replication-jobs'/name.split('/')[2]/'gate.json'
-    else:target=paths[name]
+    if name.startswith('state/transactions/'):return STATE/'transactions'/name.rsplit('/',1)[1]
+    if name.startswith('state/replication-jobs/'):return STATE/'replication-jobs'/name.split('/')[2]/'gate.json'
+    return paths[name]
+
+
+def metadata_restore_file(archive,name,_loaded=None,_locked=False):
+    """Restore one explicitly selected missing user-owned file, without replacement."""
+    if not _locked:metadata_restore_guard()
+    doc,files=metadata_load(archive) if _loaded is None else _loaded
+    if name=='system/fstab':raise RuntimeError('System fstab is root-owned and cannot be restored by this command')
+    if name not in files or not metadata_allowed(name,METADATA_FIXED_V2,doc['version']):
+        raise RuntimeError('That file was not captured in the metadata archive')
+    data=files[name];metadata_restore_validate(name,data)
+    target=metadata_restore_target(name)
     def directory_ok(path):
         if not path.is_absolute() or os.path.realpath(str(path))!=str(path):raise RuntimeError('Unsafe restore directory')
         info=path.stat()
@@ -5886,13 +5902,15 @@ def metadata_restore_file(archive,name):
         except OSError as exc:raise RuntimeError('Podman configuration directory is unavailable') from exc
     lock_fd=None;parent_fd=None;temp_fd=None;temp_name=None;temp_identity=None
     try:
-        lock_fd=os.open(STATE/'lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
-        info=os.fstat(lock_fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1:
-            raise RuntimeError('OwO operation lock is unsafe')
-        try:fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError as exc:raise RuntimeError('Another OwO operation is running') from exc
-        with replication_jobs_locked(create=True) as jobs:
+        if not _locked:
+            lock_fd=os.open(STATE/'lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+            info=os.fstat(lock_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1:
+                raise RuntimeError('OwO operation lock is unsafe')
+            try:fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError as exc:raise RuntimeError('Another OwO operation is running') from exc
+            metadata_restore_guard()
+        with (nullcontext(None) if _locked else replication_jobs_locked(create=True)) as jobs:
             if name.startswith('state/transactions/'):
                 base=STATE;parts=['transactions']
             elif name.startswith('state/replication-jobs/'):
@@ -5944,6 +5962,157 @@ def metadata_restore_file(archive,name):
         if temp_fd is not None:os.close(temp_fd)
         if parent_fd is not None:os.close(parent_fd)
         if lock_fd is not None:os.close(lock_fd)
+
+
+def metadata_restore_guard():
+    if os.path.lexists(STATE/'metadata-restore.json'):
+        raise RuntimeError('An OwO metadata restore is unfinished; resume with owo storage metadata restore-all ARCHIVE --apply or inspect and abandon with restore-abandon --keep-files')
+
+
+def metadata_restore_prepare_dir(path):
+    """Create missing user-owned private directories below a verified parent."""
+    path=Path(path)
+    if not path.is_absolute() or os.path.normpath(str(path))!=str(path) or os.path.realpath(str(path))!=str(path):
+        raise RuntimeError('Unsafe restore directory')
+    if not os.path.lexists(path):
+        metadata_restore_prepare_dir(path.parent)
+        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            try:os.mkdir(path.name,0o700,dir_fd=fd);os.fsync(fd)
+            except FileExistsError:pass
+        finally:os.close(fd)
+    st=path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)&0o022:
+        raise RuntimeError('Restore directory ownership or permissions are unsafe')
+
+
+@contextmanager
+def metadata_restore_locks():
+    metadata_restore_prepare_dir(STATE)
+    fd=os.open(STATE/'lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1:raise RuntimeError('OwO operation lock is unsafe')
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:raise RuntimeError('Another OwO operation is running') from exc
+        with replication_jobs_locked(create=True) as jobs:yield jobs
+    finally:os.close(fd)
+
+
+def metadata_restore_marker_read():
+    path=STATE/'metadata-restore.json'
+    try:
+        data=metadata_read_file(path)
+        if len(data)>4096:raise ValueError('oversized')
+        def unique(pairs):
+            result={}
+            for key,item in pairs:
+                if key in result:raise ValueError('duplicate key')
+                result[key]=item
+            return result
+        value=json.loads(data,object_pairs_hook=unique)
+        if (not isinstance(value,dict) or set(value)!={'format','version','archive_sha256','archive_hint','created'} or
+                value['format']!='owo-metadata-restore' or type(value['version']) is not int or value['version']!=1 or
+                not isinstance(value['archive_sha256'],str) or not re.fullmatch(r'[a-f0-9]{64}',value['archive_sha256']) or
+                not isinstance(value['archive_hint'],str) or not value['archive_hint'].startswith('/') or '\x00' in value['archive_hint'] or
+                os.path.normpath(value['archive_hint'])!=value['archive_hint'] or len(value['archive_hint'])>4096 or
+                not isinstance(value['created'],str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z',value['created'])):
+            raise ValueError('invalid')
+        return value
+    except (OSError,ValueError,UnicodeError,TypeError,RuntimeError) as exc:
+        raise RuntimeError('Metadata restore journal is invalid or inaccessible; inspect it before continuing') from exc
+
+
+def metadata_restore_marker_remove(expected):
+    path=STATE/'metadata-restore.json'
+    before=path.lstat()
+    if metadata_restore_marker_read()!=expected:raise RuntimeError('Metadata restore journal changed; inspect before continuing')
+    current=path.lstat()
+    if (before.st_dev,before.st_ino)!=(current.st_dev,current.st_ino):raise RuntimeError('Metadata restore journal changed; inspect before continuing')
+    os.unlink(path)
+    fd=os.open(STATE,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def metadata_restore_preflight(doc,files,jobs):
+    if 'config/config.json' not in files:raise RuntimeError('Archive has no OwO configuration; refusing restoration')
+    metadata_restore_prepare_dir(CONFIG.parent)
+    for path in (STATE,CONFIG.parent):
+        if (not path.is_dir() or path.is_symlink() or os.path.realpath(str(path))!=str(path) or
+                path.stat().st_uid!=os.getuid() or stat.S_IMODE(path.stat().st_mode)&0o022):
+            raise RuntimeError('OwO state or configuration directory is unavailable or unsafe')
+    if 'config/containers/storage.conf' in files:
+        path=METADATA_PODMAN_CONFIG.parent
+        metadata_restore_prepare_dir(path)
+        if (not path.is_dir() or path.is_symlink() or os.path.realpath(str(path))!=str(path) or
+                path.stat().st_uid!=os.getuid() or stat.S_IMODE(path.stat().st_mode)&0o022):
+            raise RuntimeError('Podman configuration directory is unavailable or unsafe')
+    for name,data in files.items():
+        if name=='system/fstab':continue
+        metadata_restore_validate(name,data)
+        target=metadata_restore_target(name)
+        if os.path.realpath(str(target.parent))!=str(target.parent):raise RuntimeError('Unsafe restore directory: '+name)
+        if os.path.lexists(target) and metadata_read_file(target)!=data:
+            raise RuntimeError('Existing metadata differs; no file will be overwritten: '+name)
+    for name in doc['absent']:
+        if name!='system/fstab' and os.path.lexists(metadata_restore_target(name)):
+            raise RuntimeError('Host metadata exists but was absent in the archive: '+name)
+    directory=transaction_dir()
+    if directory.exists():
+        if os.path.realpath(str(directory))!=str(directory):raise RuntimeError('Unsafe transaction directory')
+        with os.scandir(directory) as rows:
+            for i,row in enumerate(rows):
+                if i>=10000:raise RuntimeError('Too many transaction records')
+                if re.fullmatch(r'[a-f0-9]{16}\.json',row.name) and 'state/transactions/'+row.name not in files:
+                    raise RuntimeError('Host has transaction records not present in the archive; inspect before restoring')
+    for record in replication_job_entries(jobs):
+        if 'state/replication-jobs/'+record['id']+'/gate.json' not in files:
+            raise RuntimeError('Host has replication records not present in the archive; inspect before restoring')
+
+
+def metadata_restore_all(archive):
+    """Resume an exclusive, non-overwriting restore from one pinned archive."""
+    if (not isinstance(archive,str) or not archive.startswith('/') or os.path.normpath(archive)!=archive or
+            os.path.realpath(archive)!=archive):
+        raise RuntimeError('Choose an absolute archive path without symlink components')
+    doc,files=metadata_load(archive)
+    digest=hashlib.sha256(json.dumps(doc,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    marker={'format':'owo-metadata-restore','version':1,'archive_sha256':digest,'archive_hint':archive,
+            'created':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}
+    path=STATE/'metadata-restore.json';restored=[];present=[]
+    with metadata_restore_locks() as jobs:
+        if os.path.lexists(path):
+            marker=metadata_restore_marker_read()
+            if marker['archive_sha256']!=digest:
+                raise RuntimeError('A different metadata archive is required to resume the unfinished restore')
+        metadata_restore_preflight(doc,files,jobs)
+        if not os.path.lexists(path):save_system_update_log(str(path),marker,kind='manifest')
+        names=sorted(name for name in files if name!='system/fstab' and name!='config/config.json')+['config/config.json']
+        for name in names:
+            result=metadata_restore_file(archive,name,_loaded=(doc,files),_locked=True)
+            (restored if result['modified'] else present).append(name)
+            if result['modified']:print('[RECOVERY] Restored '+name,file=sys.stderr,flush=True)
+        metadata_restore_preflight(doc,files,jobs)
+        metadata_restore_marker_remove(marker)
+    return {'result':'restored','restored':restored,'already_present':present,
+            'skipped':['system/fstab'] if 'system/fstab' in files else [],
+            'warning':'User metadata restored without replacement. Root mount configuration, software image consistency, and archive authenticity require separate verification.'}
+
+
+def metadata_restore_abandon():
+    with metadata_restore_locks():
+        marker=metadata_restore_marker_read();metadata_restore_marker_remove(marker)
+    return {'result':'abandoned','files_removed':False,
+            'warning':'Restored files were kept and may represent a partial archive; inspect them before using OwO.'}
+
+
+def metadata_restore_status():
+    if not os.path.lexists(STATE/'metadata-restore.json'):return {'result':'no_unfinished_restore'}
+    marker=metadata_restore_marker_read()
+    return {'result':'unfinished','archive_hint':marker['archive_hint'],'archive_sha256':marker['archive_sha256'],
+            'created':marker['created'],
+            'next_step':'Run owo storage metadata restore-all ARCHIVE --apply with the same archive; an identical copy at another path is accepted.'}
 
 
 def metadata_compare_archive(path,loaded=None):
@@ -7000,6 +7169,11 @@ def replication_job_command(action,job_id=None,temp_name=None):
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
+    if os.path.lexists(STATE/'metadata-restore.json'):
+        allowed=(sys.argv[1:2] in (['system-update'],['self-update'],['logs'],['version'],['help'],['--help'],['-h']) or
+                 sys.argv[1:]==['doctor'] or
+                 (sys.argv[1:3]==['storage','metadata'] and len(sys.argv)>3 and sys.argv[3] in ('inspect','compare','restore-all','restore-abandon','restore-status')))
+        if not allowed:metadata_restore_guard()
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='storage' and len(sys.argv)>2 and sys.argv[2]=='metadata':
         if len(sys.argv)==5 and sys.argv[3]=='export': metadata_export(sys.argv[4]); return
@@ -7009,7 +7183,13 @@ def main():
         if len(sys.argv)==6 and sys.argv[3]=='unpack': metadata_unpack(sys.argv[4],sys.argv[5]); return
         if len(sys.argv)==7 and sys.argv[3]=='restore-file' and sys.argv[6]=='--apply':
             print(json.dumps(metadata_restore_file(sys.argv[4],sys.argv[5]),indent=2));return
-        raise RuntimeError('Usage: owo storage metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | plan FILE IMAGE')
+        if len(sys.argv)==6 and sys.argv[3]=='restore-all' and sys.argv[5]=='--apply':
+            print(json.dumps(metadata_restore_all(sys.argv[4]),indent=2));return
+        if len(sys.argv)==5 and sys.argv[3]=='restore-abandon' and sys.argv[4]=='--keep-files':
+            print(json.dumps(metadata_restore_abandon(),indent=2));return
+        if sys.argv[3:]==['restore-status']:
+            print(json.dumps(metadata_restore_status(),indent=2));return
+        raise RuntimeError('Usage: owo storage metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE')
     if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','inspect']:
         if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
@@ -7163,7 +7343,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

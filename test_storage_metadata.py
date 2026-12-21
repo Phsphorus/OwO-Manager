@@ -1,9 +1,12 @@
 import contextlib
+import base64
 import fcntl
+import hashlib
 import io
 import json
 import os
 import runpy
+import shutil
 import sys
 import tempfile
 import unittest
@@ -144,6 +147,160 @@ class MetadataBackupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'appeared'):M['metadata_restore_file'](str(self.out),'state/exports.json')
         self.assertEqual(target.read_bytes(),b'newer')
         self.assertEqual(list(self.state.glob('.owo-restore-*')),[])
+
+    def prepare_full_archive(self):
+        transaction=self.state/'transactions'/('a'*16+'.json')
+        transaction.write_text(json.dumps({'schema':1,'id':'a'*16,'state':'pending'}))
+        self.create_replication_record();self.export()
+        return M['metadata_load'](self.out)[1]
+
+    def test_full_restore_recovers_all_missing_user_files(self):
+        archived=self.prepare_full_archive()
+        shutil.rmtree(self.state);shutil.rmtree(self.config);shutil.rmtree(self.podman.parent)
+        result=M['metadata_restore_all'](str(self.out))
+        self.assertEqual(result['result'],'restored')
+        for name in archived:
+            if name=='system/fstab':continue
+            self.assertEqual(M['metadata_restore_target'](name).read_bytes(),archived[name])
+        self.assertFalse((self.state/'metadata-restore.json').exists())
+        self.assertEqual(M['replication_job_observe']('c'*16)['state'],'failed')
+
+    def test_full_restore_never_writes_captured_root_fstab(self):
+        actual=Path('/etc/fstab')
+        if not actual.is_file() or actual.is_symlink() or actual.stat().st_uid!=0:self.skipTest('root-owned fstab unavailable')
+        before=actual.read_bytes()
+        with mock.patch.dict(self.ns,{'METADATA_FSTAB':actual}):
+            self.prepare_full_archive();(self.state/'exports.json').unlink()
+            result=M['metadata_restore_all'](str(self.out))
+        self.assertIn('system/fstab',result['skipped']);self.assertEqual(actual.read_bytes(),before)
+
+    def test_full_restore_conflict_prevents_any_file_restoration(self):
+        self.prepare_full_archive();(self.config/'config.json').unlink()
+        (self.state/'exports.json').write_text('{"packages":["newer"]}')
+        with self.assertRaisesRegex(RuntimeError,'differs'):M['metadata_restore_all'](str(self.out))
+        self.assertFalse((self.config/'config.json').exists())
+        self.assertFalse((self.state/'metadata-restore.json').exists())
+        self.assertEqual((self.state/'exports.json').read_text(),'{"packages":["newer"]}')
+
+    def test_interrupted_full_restore_blocks_use_then_resumes(self):
+        archived=self.prepare_full_archive();(self.config/'config.json').unlink();(self.state/'exports.json').unlink()
+        original=M['metadata_restore_file'];calls=[0]
+        def interrupt(*args,**kwargs):
+            result=original(*args,**kwargs);calls[0]+=1
+            if calls[0]==1:raise RuntimeError('injected interruption')
+            return result
+        with mock.patch.dict(self.ns,{'metadata_restore_file':interrupt}):
+            with self.assertRaisesRegex(RuntimeError,'injected interruption'):M['metadata_restore_all'](str(self.out))
+        self.assertTrue((self.state/'metadata-restore.json').exists())
+        with mock.patch.object(sys,'argv',['owo','install','example']):
+            with self.assertRaisesRegex(RuntimeError,'restore is unfinished'):M['main']()
+        report=M['system_update_advisory']({'update_path':{},'host_storage_recovery':{}})
+        self.assertIn('METADATA_RESTORE_UNFINISHED',[item['code'] for item in report['findings']])
+        result=M['metadata_restore_all'](str(self.out));self.assertEqual(result['result'],'restored')
+        self.assertFalse((self.state/'metadata-restore.json').exists())
+        self.assertEqual((self.config/'config.json').read_bytes(),archived['config/config.json'])
+        self.assertEqual((self.state/'exports.json').read_bytes(),archived['state/exports.json'])
+
+    def test_full_restore_can_resume_from_identical_archive_at_new_path(self):
+        self.prepare_full_archive();(self.state/'exports.json').unlink()
+        original=M['metadata_restore_file']
+        def interrupt(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[1]=='state/exports.json':raise RuntimeError('interrupted')
+            return result
+        with mock.patch.dict(self.ns,{'metadata_restore_file':interrupt}):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):M['metadata_restore_all'](str(self.out))
+        status=M['metadata_restore_status']();self.assertEqual(status['result'],'unfinished')
+        self.assertEqual(status['archive_hint'],str(self.out))
+        moved=self.root/'moved.owo-meta';shutil.copyfile(self.out,moved);self.out.unlink()
+        self.assertEqual(M['metadata_restore_all'](str(moved))['result'],'restored')
+        self.assertEqual(M['metadata_restore_status']()['result'],'no_unfinished_restore')
+
+    def test_full_restore_refuses_newer_uncaptured_transaction(self):
+        self.prepare_full_archive();(self.state/'exports.json').unlink()
+        newer=self.state/'transactions'/('b'*16+'.json');newer.write_text('{}')
+        with self.assertRaisesRegex(RuntimeError,'not present in the archive'):M['metadata_restore_all'](str(self.out))
+        self.assertFalse((self.state/'exports.json').exists())
+        self.assertFalse((self.state/'metadata-restore.json').exists())
+
+    def test_full_restore_checks_for_new_transaction_again_before_completion(self):
+        self.prepare_full_archive();(self.state/'exports.json').unlink();original=M['metadata_restore_file']
+        newer=self.state/'transactions'/('b'*16+'.json')
+        def race(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[1]=='config/config.json':newer.write_text('{}')
+            return result
+        with mock.patch.dict(self.ns,{'metadata_restore_file':race}):
+            with self.assertRaisesRegex(RuntimeError,'not present in the archive'):M['metadata_restore_all'](str(self.out))
+        self.assertTrue((self.state/'metadata-restore.json').exists())
+        self.assertEqual(newer.read_text(),'{}')
+
+    def test_full_restore_refuses_busy_operation_lock_before_writing(self):
+        self.prepare_full_archive();target=self.state/'exports.json';target.unlink()
+        with (self.state/'lock').open('r+') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError,'operation is running'):M['metadata_restore_all'](str(self.out))
+        self.assertFalse(target.exists());self.assertFalse((self.state/'metadata-restore.json').exists())
+
+    def test_status_and_abandon_cli_are_available_during_restore(self):
+        self.prepare_full_archive();(self.state/'exports.json').unlink()
+        original=M['metadata_restore_file']
+        def interrupt(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[1]=='state/exports.json':raise RuntimeError('interrupted')
+            return result
+        with mock.patch.dict(self.ns,{'metadata_restore_file':interrupt}):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):M['metadata_restore_all'](str(self.out))
+        with mock.patch.object(sys,'argv',['owo','storage','metadata','restore-status']),contextlib.redirect_stdout(io.StringIO()) as out:M['main']()
+        self.assertEqual(json.loads(out.getvalue())['result'],'unfinished')
+        with mock.patch.object(sys,'argv',['owo','storage','metadata','restore-abandon','--keep-files']),contextlib.redirect_stdout(io.StringIO()) as out:M['main']()
+        self.assertEqual(json.loads(out.getvalue())['result'],'abandoned')
+        self.assertTrue((self.state/'exports.json').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_full_restore_resumes_after_process_crash(self):
+        archived=self.prepare_full_archive();(self.state/'exports.json').unlink();pid=os.fork()
+        if pid==0:
+            original=os.link
+            def crash(source,destination,*args,**kwargs):
+                result=original(source,destination,*args,**kwargs)
+                if destination=='exports.json':os._exit(77)
+                return result
+            try:
+                with mock.patch.object(os,'link',side_effect=crash):M['metadata_restore_all'](str(self.out))
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        self.assertTrue((self.state/'metadata-restore.json').exists())
+        self.assertEqual(M['metadata_restore_all'](str(self.out))['result'],'restored')
+        self.assertEqual((self.state/'exports.json').read_bytes(),archived['state/exports.json'])
+        self.assertFalse((self.state/'metadata-restore.json').exists())
+
+    def test_full_restore_rejects_different_archive_and_abandon_keeps_files(self):
+        self.prepare_full_archive();(self.state/'exports.json').unlink()
+        original=M['metadata_restore_file']
+        def interrupt(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[1]=='state/exports.json':raise RuntimeError('interrupted')
+            return result
+        with mock.patch.dict(self.ns,{'metadata_restore_file':interrupt}):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):M['metadata_restore_all'](str(self.out))
+        altered=self.root/'different.owo-meta';doc=json.loads(self.out.read_text())
+        content=b'{"packages":["other"]}';doc['files']['state/exports.json']={'data':base64.b64encode(content).decode(),'sha256':hashlib.sha256(content).hexdigest()}
+        altered.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(RuntimeError,'different metadata archive'):M['metadata_restore_all'](str(altered))
+        saved=(self.state/'exports.json').read_bytes()
+        result=M['metadata_restore_abandon']();self.assertEqual(result['result'],'abandoned')
+        self.assertEqual((self.state/'exports.json').read_bytes(),saved)
+        self.assertFalse((self.state/'metadata-restore.json').exists())
+
+    def test_full_restore_cli_requires_apply(self):
+        self.prepare_full_archive();(self.state/'exports.json').unlink()
+        argv=['owo','storage','metadata','restore-all',str(self.out)]
+        with mock.patch.object(sys,'argv',argv):
+            with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+        self.assertFalse((self.state/'exports.json').exists())
+        with mock.patch.object(sys,'argv',argv+['--apply']),contextlib.redirect_stdout(io.StringIO()) as out:M['main']()
+        self.assertEqual(json.loads(out.getvalue())['result'],'restored')
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
     def test_restore_after_crash_immediately_after_publication_is_idempotent(self):
