@@ -420,6 +420,86 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertFalse((self.dst/'snapshots/other.img').exists());self.assertFalse((self.dst/'new.txt').exists())
         self.assertFalse((self.dst/'Software.img').exists())
 
+    def test_snapshot_can_copy_from_mount_without_active_image(self):
+        active=self.root/'active.img';active.write_bytes(b'live image')
+        self.inventory['active_software_image'].update(backing_uuid='elsewhere',backing_mountpoint=str(self.root),backing_file=str(active))
+        (self.src/'offline.img').write_bytes(b'prepared offline snapshot')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='offline.img',destination='staged.img')
+        self.assertEqual((self.dst/'staged.img').read_bytes(),b'prepared offline snapshot')
+        self.assertEqual(active.read_bytes(),b'live image')
+        self.assertEqual(self.job_rows()[0]['state'],'partial_complete')
+
+    @unittest.skipUnless(Path('/dev/shm').is_dir() and os.access('/dev/shm',os.W_OK) and os.stat('/dev/shm').st_dev!=os.stat('/tmp').st_dev and os.statvfs('/dev/shm').f_bavail*os.statvfs('/dev/shm').f_frsize>2*1024**3+1024**2,'requires a second writable test filesystem with reserve')
+    def test_snapshot_job_transfers_across_real_distinct_filesystems(self):
+        def mm(path):
+            dev=os.stat(path).st_dev
+            return str(os.major(dev))+':'+str(os.minor(dev))
+        with tempfile.TemporaryDirectory(dir='/tmp') as source,tempfile.TemporaryDirectory(dir='/dev/shm') as replica:
+            Path(source,'offline.img').write_bytes(b'prepared snapshot')
+            active=self.root/'active.img';active.write_bytes(b'live image')
+            inventory={'source':{'mountpoint':source,'mode':'ro','device':mm(source),'uuid':'external'},
+                       'replica':{'mountpoint':replica,'mode':'rw','device':mm(replica),'uuid':'replica'},
+                       'active_software_image':{'status':'observed','backing_uuid':'elsewhere',
+                                                'backing_mountpoint':str(self.root),'backing_file':str(active)}}
+            with mock.patch.dict(self.ns,{'replication_inspect':lambda a,b:inventory}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                M['replication_job_run'](source,replica,selection='offline.img',destination='new.img')
+            self.assertEqual(Path(replica,'new.img').read_bytes(),b'prepared snapshot')
+            self.assertEqual(active.read_bytes(),b'live image')
+            self.assertEqual(self.job_rows()[0]['state'],'partial_complete')
+
+    def test_snapshot_still_rejects_live_image_alias_when_active_elsewhere(self):
+        active=self.root/'active.img';active.write_bytes(b'live image')
+        (self.src/'alias.img').hardlink_to(active)
+        self.inventory['active_software_image'].update(backing_uuid='elsewhere',backing_mountpoint=str(self.root),backing_file=str(active))
+        with self.assertRaisesRegex(RuntimeError,'active software image'):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='alias.img')
+        self.assertEqual(self.job_rows(),[]);self.assertFalse((self.dst/'alias.img').exists())
+
+    @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
+    def test_snapshot_from_external_source_resumes_after_process_crash(self):
+        active=self.root/'active.img';active.write_bytes(b'live image')
+        self.inventory['active_software_image'].update(backing_uuid='elsewhere',backing_mountpoint=str(self.root),backing_file=str(active))
+        content=b'E'*(2*1024*1024)+b'end';(self.src/'offline.img').write_bytes(content)
+        pid=os.fork()
+        if pid==0:
+            old_write=os.write
+            def crash(fd,data):
+                count=old_write(fd,data)
+                try:name=os.readlink('/proc/self/fd/'+str(fd))
+                except OSError:name=''
+                if '.owo-copy-' in name:os._exit(77)
+                return count
+            try:
+                with mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='offline.img',destination='staged.img')
+            finally:os._exit(78)
+        _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
+        row=self.job_rows()[0];self.assertEqual(row['state'],'running')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual((self.dst/'staged.img').read_bytes(),content)
+        self.assertEqual(self.job_rows()[0]['state'],'partial_complete')
+        self.assertEqual(active.read_bytes(),b'live image')
+
+    def test_bulk_copy_still_requires_source_to_contain_active_image(self):
+        self.inventory['active_software_image'].update(backing_uuid='elsewhere',backing_mountpoint=str(self.root))
+        with self.assertRaisesRegex(RuntimeError,'active software image'):
+            M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(self.job_rows(),[]);self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_snapshot_reports_failure_if_active_image_inode_changes_during_copy(self):
+        (self.src/'offline.img').write_bytes(b'snapshot')
+        replacement=self.root/'replacement';replacement.write_bytes(b'replacement')
+        original=M['replication_copy_tree']
+        def swapped(*args,**kwargs):
+            original(*args,**kwargs)
+            os.replace(replacement,self.image)
+        with mock.patch.dict(self.ns,{'replication_copy_tree':swapped}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'mount or image identity changed'):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='offline.img')
+        self.assertEqual(self.job_rows()[0]['state'],'failed')
+        self.assertEqual((self.dst/'offline.img').read_bytes(),b'snapshot')
+
     def test_snapshot_can_stage_at_new_path_without_replacing_existing_image(self):
         (self.src/'snapshots').mkdir();(self.src/'snapshots/software.img').write_bytes(b'new snapshot')
         (self.dst/'snapshots').mkdir();(self.dst/'snapshots/software.img').write_bytes(b'old replica')

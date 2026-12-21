@@ -6059,9 +6059,10 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
     if before['source']['mode'] not in ('ro','rw') or before['replica']['mode']!='rw':
         raise RuntimeError('Replication denied: source mount mode must be known and replica mounted read/write; no mounts were changed')
     image=before['active_software_image']
-    if (image.get('status')!='observed' or image.get('backing_uuid')!=before['source']['uuid'] or
-            image.get('backing_mountpoint')!=source):
-        raise RuntimeError('Replication denied: active software image is not verified on the source')
+    if (image.get('status')!='observed' or
+            (selection is None and (image.get('backing_uuid')!=before['source']['uuid'] or
+                                    image.get('backing_mountpoint')!=source))):
+        raise RuntimeError('Replication denied: active software image could not be verified for this copy')
     if replication_nested_mounts((source,replica)):
         raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
     sfd=None;dfd=None
@@ -6076,15 +6077,18 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
         if not match_device(sfd,before['source']['device']) or not match_device(dfd,before['replica']['device']):
             raise RuntimeError('Replication denied: open filesystems do not match the observed devices')
         image_stat=os.stat(image['backing_file'],follow_symlinks=False)
-        if not stat.S_ISREG(image_stat.st_mode) or image_stat.st_dev!=os.fstat(sfd).st_dev:
+        if not stat.S_ISREG(image_stat.st_mode) or (selection is None and image_stat.st_dev!=os.fstat(sfd).st_dev):
             raise RuntimeError('Replication denied: cannot identify the active image inode')
         print('[REPLICATION] Copying missing regular files and comparing existing files; existing files are not replaced.',file=sys.stderr,flush=True)
         print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
         with progress('Copy and verify new replica files'):
             replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report,progress_hook=progress_hook,temporary_hook=temporary_hook,selection=selection,destination=destination)
         after=replication_inspect(source,replica)
+        active_after=os.stat(image['backing_file'],follow_symlinks=False)
         if (after['source']!=before['source'] or after['replica']!=before['replica'] or
-                after['active_software_image']!=image or replication_nested_mounts((source,replica))):
+                after['active_software_image']!=image or not stat.S_ISREG(active_after.st_mode) or
+                (image_stat.st_dev,image_stat.st_ino)!=(active_after.st_dev,active_after.st_ino) or
+                replication_nested_mounts((source,replica))):
             raise RuntimeError('Replication stopped: mount or image identity changed; review the partial copy')
         if not defer_output:print(json.dumps(replication_copy_result(report,selection),indent=2))
         return report
@@ -6567,9 +6571,10 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
             if identity['source']['mode'] not in ('ro','rw') or identity['replica']['mode']!='rw':
                 raise RuntimeError('Replication denied: source mount mode must be known and replica mounted read/write; no mounts were changed')
             image=observed['active_software_image']
-            if (image.get('status')!='observed' or image.get('backing_uuid')!=observed['source']['uuid'] or
-                    image.get('backing_mountpoint')!=source):
-                raise RuntimeError('Replication denied: active software image is not verified on the source')
+            if (image.get('status')!='observed' or
+                    (not parts and (image.get('backing_uuid')!=observed['source']['uuid'] or
+                                    image.get('backing_mountpoint')!=source))):
+                raise RuntimeError('Replication denied: active software image could not be verified for this copy')
             if replication_nested_mounts((source,replica)):
                 raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
             if parts:
