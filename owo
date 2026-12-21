@@ -3726,8 +3726,8 @@ def inspect_running_rauc(proc=Path('/proc')):
         return {'status':'unavailable','reason':'Running RAUC arguments could not be observed consistently'}
 
 
-def inspect_rauc_timer_marker(path=Path('/run/rauc/active-timers'),expected_uid=0):
-    """Observe Valve's timer list; never start, stop, remove, or repair timers."""
+def read_rauc_timer_marker(path=Path('/run/rauc/active-timers'),expected_uid=0):
+    """Read a bounded, stable timer marker without modifying it."""
     fd=None
     try:
         try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
@@ -3745,12 +3745,58 @@ def inspect_rauc_timer_marker(path=Path('/run/rauc/active-timers'),expected_uid=
         lines=data.decode('utf-8').splitlines()
         if len(lines)>1024 or len(lines)!=len(set(lines)) or any(not re.fullmatch(r'[A-Za-z0-9_.:@\\-]{1,240}\.timer',line) for line in lines):
             raise ValueError('invalid timer list')
-        return {'status':'present','timer_count':len(lines),
+        return {'status':'present','timer_count':len(lines),'_names':lines,'_identity':fingerprint(after),
                 'warning':'The list may be from an active update or incomplete cleanup; timer state is not verified.'}
     except (OSError,ValueError,UnicodeError):
         return {'status':'unavailable','reason':'Timer marker is unsafe, unreadable, or changed during inspection'}
     finally:
         if fd is not None:os.close(fd)
+
+
+def inspect_rauc_timer_marker(path=Path('/run/rauc/active-timers'),expected_uid=0):
+    """Summarize Valve's timer list without disclosing individual unit names."""
+    value=read_rauc_timer_marker(path,expected_uid)
+    return {key:item for key,item in value.items() if not key.startswith('_')}
+
+
+def inspect_rauc_timers(path=Path('/run/rauc/active-timers'),expected_uid=0):
+    """Read recorded timer states for diagnosis; never change a unit or marker."""
+    first=read_rauc_timer_marker(path,expected_uid)
+    if first['status']!='present':
+        return {'status':first['status'],'timers':[],
+                'warning':'No timer recovery is performed; absence or unavailability does not prove timers are running.'}
+    names=first['_names']
+    if len(names)>128:
+        return {'status':'unavailable','timers':[],'warning':'Too many recorded timers for a bounded inspection.'}
+    rows=[]
+    if names:
+        program=shutil.which('systemctl')
+        if not program:return {'status':'unavailable','timers':[],'warning':'systemctl is unavailable; no timer state was changed.'}
+        try:
+            result=sp.run([program,'show','--no-pager','--all','--property=Id,LoadState,ActiveState','--',*names],
+                          capture_output=True,text=True,timeout=15,check=False)
+            if result.returncode!=0 or len(result.stdout)>65536:raise ValueError('timer status unavailable')
+            blocks=re.split(r'\n\s*\n',result.stdout.strip()) if result.stdout.strip() else []
+            seen=set()
+            for block in blocks:
+                fields={}
+                for line in block.splitlines():
+                    key,sep,value=line.partition('=')
+                    if not sep or key not in ('Id','LoadState','ActiveState') or key in fields:raise ValueError('invalid timer status')
+                    fields[key]=value
+                if (set(fields)!={'Id','LoadState','ActiveState'} or fields['Id'] not in names or fields['Id'] in seen or
+                        not re.fullmatch(r'[a-z][a-z0-9-]{0,31}',fields['LoadState']) or
+                        not re.fullmatch(r'[a-z][a-z0-9-]{0,31}',fields['ActiveState'])):
+                    raise ValueError('ambiguous timer status')
+                seen.add(fields['Id']);rows.append({'unit':fields['Id'],'load':fields['LoadState'],'active':fields['ActiveState']})
+            if seen!=set(names):raise ValueError('incomplete timer status')
+        except (OSError,ValueError,UnicodeError,sp.TimeoutExpired):
+            return {'status':'unavailable','timers':[],'warning':'Timer states could not be safely observed; no timer state was changed.'}
+    after=read_rauc_timer_marker(path,expected_uid)
+    if after.get('status')!='present' or after.get('_identity')!=first['_identity'] or after.get('_names')!=names:
+        return {'status':'unavailable','timers':[],'warning':'Timer marker changed during inspection; no timer state was changed.'}
+    return {'status':'observed','timers':sorted(rows,key=lambda row:row['unit']),
+            'warning':'The marker may describe an active update; states can change. This does not establish update idleness or authorize starting timers.'}
 
 
 def inspect_rauc_handler(root, value):
@@ -3899,6 +3945,22 @@ def inspect_rauc_slot_status():
         return {'status':'unavailable','reason':'RAUC returned incomplete, ambiguous, or invalid slot data'}
 
 
+def inspect_rauc_operation():
+    """Read RAUC's global operation over D-Bus; a snapshot is not an update lock."""
+    program=shutil.which('busctl')
+    if not program:return {'status':'unavailable','reason':'busctl is unavailable'}
+    try:
+        result=sp.run([program,'--system','--no-pager','get-property','de.pengutronix.rauc','/',
+                       'de.pengutronix.rauc.Installer','Operation'],capture_output=True,text=True,timeout=10,check=False)
+        if result.returncode!=0 or len(result.stdout)>128:raise ValueError('operation unavailable')
+        match=re.fullmatch(r'\s*s\s+"(idle|installing)"\s*',result.stdout)
+        if not match:raise ValueError('unknown operation')
+        return {'status':'observed','operation':match.group(1),
+                'warning':'Momentary RAUC observation only; does not fence updates or establish overall update safety.'}
+    except (OSError,ValueError,UnicodeError,sp.TimeoutExpired):
+        return {'status':'unavailable','reason':'RAUC operation could not be observed'}
+
+
 def inspect_update_boot_identity():
     """Collect current boot identity without changing the host."""
     try:
@@ -3915,6 +3977,7 @@ def system_update_readiness():
     """Connect live observations to a fail-closed readiness report, not a hook."""
     slots=inspect_rauc_slot_status()
     path=inspect_system_update()
+    path['rauc_operation']=inspect_rauc_operation()
     boot=inspect_update_boot_identity()
     host_recovery=adoption_host_recovery_inventory()
     reasons=[]
@@ -3922,6 +3985,9 @@ def system_update_readiness():
     except (ValueError,TypeError,KeyError): reasons.append('RAUC service, config, or handler inventory is incomplete.')
     if slots.get('status')!='observed': reasons.append('RAUC slot status is unavailable or ambiguous.')
     if boot.get('status')!='observed': reasons.append('Boot identity is unavailable.')
+    operation=path['rauc_operation']
+    if operation.get('status')!='observed':reasons.append('RAUC operation state is unavailable.')
+    elif operation.get('operation')=='installing':reasons.append('RAUC reports an installation in progress.')
     running=path.get('running_rauc',{})
     if running.get('status')!='observed':
         reasons.append('Running RAUC process arguments are not available for inspection.')
@@ -6362,10 +6428,12 @@ def main():
             system_update_self_test(); return
         if sys.argv[2:]==['inspect']:
             print(json.dumps(inspect_system_update(),indent=2)); return
+        if sys.argv[2:]==['timers']:
+            print(json.dumps(inspect_rauc_timers(),indent=2)); return
         if len(sys.argv)==4 and sys.argv[2]=='compare':
             baseline=load_update_inspection(sys.argv[3])
             print(json.dumps(compare_update_inspections(baseline,inspect_system_update()),indent=2)); return
-        raise RuntimeError('Usage: owo system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json')
+        raise RuntimeError('Usage: owo system-update rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json')
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
@@ -6450,7 +6518,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

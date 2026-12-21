@@ -2,6 +2,9 @@ import runpy
 import os
 import shutil
 import subprocess
+import sys
+import io
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -117,6 +120,46 @@ class RaucTimerMarkerTests(unittest.TestCase):
             return original(path,*args,**kwargs)
         with mock.patch.object(M['os'],'stat',side_effect=disappear):result=self.inspect()
         self.assertEqual(result['status'],'unavailable')
+
+    def test_timer_diagnostics_reports_states_without_mutating_units(self):
+        self.path.write_text('one.timer\ntwo.timer\n')
+        output='Id=one.timer\nLoadState=loaded\nActiveState=inactive\n\nId=two.timer\nLoadState=loaded\nActiveState=active\n'
+        response=SimpleNamespace(returncode=0,stdout=output)
+        with mock.patch.object(M['shutil'],'which',return_value='/usr/bin/systemctl'),mock.patch.object(M['sp'],'run',return_value=response) as run:
+            result=M['inspect_rauc_timers'](self.path,os.getuid())
+        self.assertEqual(result['status'],'observed')
+        self.assertEqual(result['timers'],[{'unit':'one.timer','load':'loaded','active':'inactive'},
+                                           {'unit':'two.timer','load':'loaded','active':'active'}])
+        self.assertEqual(run.call_args.args[0],['/usr/bin/systemctl','show','--no-pager','--all',
+                         '--property=Id,LoadState,ActiveState','--','one.timer','two.timer'])
+        self.assertEqual(self.path.read_text(),'one.timer\ntwo.timer\n')
+        self.assertIn('does not establish',result['warning'])
+
+    def test_timer_diagnostics_refuses_marker_changes_and_ambiguous_status(self):
+        self.path.write_text('one.timer\n')
+        def change(*args,**kwargs):
+            self.path.write_text('two.timer\n')
+            return SimpleNamespace(returncode=0,stdout='Id=one.timer\nLoadState=loaded\nActiveState=active\n')
+        with mock.patch.object(M['shutil'],'which',return_value='/usr/bin/systemctl'),mock.patch.object(M['sp'],'run',side_effect=change):
+            result=M['inspect_rauc_timers'](self.path,os.getuid())
+        self.assertEqual(result['status'],'unavailable');self.assertEqual(result['timers'],[])
+        self.path.write_text('one.timer\n')
+        response=SimpleNamespace(returncode=0,stdout='Id=other.timer\nLoadState=loaded\nActiveState=active\n')
+        with mock.patch.object(M['shutil'],'which',return_value='/usr/bin/systemctl'),mock.patch.object(M['sp'],'run',return_value=response):
+            self.assertEqual(M['inspect_rauc_timers'](self.path,os.getuid())['status'],'unavailable')
+
+    def test_timer_diagnostics_with_missing_or_empty_marker_does_not_invoke_systemctl(self):
+        with mock.patch.object(M['sp'],'run',side_effect=AssertionError('unexpected subprocess')):
+            self.assertEqual(M['inspect_rauc_timers'](self.path,os.getuid())['status'],'not_present')
+            self.path.touch()
+            result=M['inspect_rauc_timers'](self.path,os.getuid())
+        self.assertEqual(result['status'],'observed');self.assertEqual(result['timers'],[])
+
+    def test_timer_command_dispatches_only_to_diagnostics(self):
+        fn=mock.Mock(return_value={'status':'not_present','timers':[]})
+        with mock.patch.object(sys,'argv',['owo','system-update','timers']),mock.patch.dict(M['main'].__globals__,{'inspect_rauc_timers':fn}),contextlib.redirect_stdout(io.StringIO()) as output:
+            M['main']()
+        fn.assert_called_once_with();self.assertIn('not_present',output.getvalue())
 
 
 if __name__=='__main__':unittest.main()

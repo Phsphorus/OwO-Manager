@@ -81,4 +81,33 @@ class RaucLiveReadinessTests(unittest.TestCase):
         self.assertEqual(result['update_path']['timer_marker'],marker)
         self.assertFalse(result['real_update_blocking_enabled'])
 
+    def test_operation_query_only_reads_fixed_rauc_property(self):
+        for value in ('idle','installing'):
+            response=mock.Mock(returncode=0,stdout='s "'+value+'"\n')
+            with mock.patch.object(M['shutil'],'which',return_value='/usr/bin/busctl'),mock.patch.object(M['sp'],'run',return_value=response) as run:
+                result=M['inspect_rauc_operation']()
+            self.assertEqual(result['status'],'observed');self.assertEqual(result['operation'],value)
+            self.assertEqual(run.call_args.args[0],['/usr/bin/busctl','--system','--no-pager','get-property',
+                             'de.pengutronix.rauc','/','de.pengutronix.rauc.Installer','Operation'])
+            self.assertIn('does not fence',result['warning'])
+
+    def test_operation_unavailable_or_unknown_never_means_idle(self):
+        with mock.patch.object(M['shutil'],'which',return_value=None):
+            self.assertEqual(M['inspect_rauc_operation']()['status'],'unavailable')
+        with mock.patch.object(M['shutil'],'which',return_value='/usr/bin/busctl'):
+            for response in (mock.Mock(returncode=1,stdout='s "idle"'),mock.Mock(returncode=0,stdout='s "unknown"'),
+                             mock.Mock(returncode=0,stdout='s "idle"\ns "installing"')):
+                with mock.patch.object(M['sp'],'run',return_value=response):
+                    self.assertEqual(M['inspect_rauc_operation']()['status'],'unavailable')
+            with mock.patch.object(M['sp'],'run',side_effect=subprocess.TimeoutExpired('busctl',10)):
+                self.assertEqual(M['inspect_rauc_operation']()['status'],'unavailable')
+
+    def test_installing_operation_is_reported_without_enforcement_claim(self):
+        overrides={'inspect_system_update':lambda:{},'inspect_rauc_slot_status':lambda:{'status':'observed'},
+                   'inspect_update_boot_identity':lambda:{'status':'observed'},
+                   'inspect_rauc_operation':lambda:{'status':'observed','operation':'installing'}}
+        with mock.patch.dict(M['system_update_readiness'].__globals__,overrides):result=M['system_update_readiness']()
+        self.assertTrue(any('installation in progress' in reason for reason in result['reasons']))
+        self.assertFalse(result['real_update_blocking_enabled'])
+
 if __name__=='__main__': unittest.main()
