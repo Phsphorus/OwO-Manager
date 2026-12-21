@@ -709,7 +709,7 @@ def install_archives(data,files):
     finally: cleanup_stage(d)
 
 
-AUR_KEYSERVER='hkps://keys.openpgp.org'
+AUR_KEYSERVERS=('hkps://keys.openpgp.org','hkps://keyserver.ubuntu.com')
 AUR_GPG_MAX=4*1024*1024
 
 
@@ -782,19 +782,37 @@ def aur_review_import_key(stage_dir,fingerprint):
     if not sys.stdin.isatty(): raise RuntimeError('Signing-key review requires an interactive terminal')
     if not re.fullmatch(r'[0-9A-F]{40}|[0-9A-F]{64}',fingerprint):
         raise RuntimeError('Invalid signing-key fingerprint')
-    keyhome=stage_dir+'/key-review-'+os.urandom(8).hex()
-    box('mkdir','-m','0700','--',keyhome)
-    prefix=['gpg','--no-options','--homedir',keyhome,'--batch','--no-tty']
-    print('[AUR] Fetching the declared public key into an isolated temporary keyring from '+AUR_KEYSERVER,flush=True)
-    aur_container_command(prefix+['--keyserver',AUR_KEYSERVER,'--recv-keys',fingerprint])
-    listing=aur_container_command(prefix+['--with-colons','--fingerprint','--list-keys',fingerprint])
-    if aur_primary_fingerprint(listing)!=fingerprint:
-        raise RuntimeError('Downloaded primary-key fingerprint differs from the reviewed recipe')
+    prefix=None;source=None; failures=[]
+    for server in AUR_KEYSERVERS:
+        keyhome=stage_dir+'/key-review-'+os.urandom(8).hex()
+        box('mkdir','-m','0700','--',keyhome)
+        trial=['gpg','--no-options','--homedir',keyhome,'--batch','--no-tty']
+        print('[AUR] Fetching the declared public key into an isolated temporary keyring from '+server,flush=True)
+        try:
+            aur_container_command(trial+['--keyserver',server,'--recv-keys',fingerprint])
+        except RuntimeError as exc:
+            failures.append(server+' (fetch): '+str(exc))
+            print('[AUR] Key fetch failed; trying the next configured source if available.',file=sys.stderr,flush=True)
+            continue
+        try:
+            listing=aur_container_command(trial+['--with-colons','--fingerprint','--list-keys',fingerprint])
+        except RuntimeError as exc:
+            failures.append(server+' (listing): '+str(exc))
+            print('[AUR] Fetched key could not be listed; trying the next configured source if available.',file=sys.stderr,flush=True)
+            continue
+        # A fingerprint mismatch is not an availability error: stop immediately.
+        if aur_primary_fingerprint(listing)!=fingerprint:
+            raise RuntimeError('Downloaded primary-key fingerprint differs from the reviewed recipe')
+        prefix=trial;source=server
+        break
+    if prefix is None:
+        raise RuntimeError('Could not fetch and list the declared signing key from configured sources: '+'; '.join(failures))
     exported=aur_container_command(prefix+['--export-options','export-minimal','--export',fingerprint])
     if not exported: raise RuntimeError('Downloaded public key is empty')
     shown=aur_container_command(['gpg','--batch','--no-tty','--with-colons','--import-options','show-only','--dry-run','--import'],input_bytes=exported)
     if aur_primary_fingerprint(shown)!=fingerprint:
         raise RuntimeError('Exported public key differs from the reviewed fingerprint')
+    print('[AUR] Key source: '+source,flush=True)
     print('[AUR] Recipe-declared primary fingerprint: '+fingerprint,flush=True)
     print('[AUR] Independently verify this fingerprint with the software publisher. A keyserver or recipe alone does not establish identity.',flush=True)
     print("[AUR] Import goes to the build user's GPG keyring, which may be shared with the host.",flush=True)

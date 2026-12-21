@@ -49,6 +49,25 @@ class AurKeyReviewTests(unittest.TestCase):
         self.assertEqual(calls[4].args[0],['gpg','--batch','--no-tty','--import'])
         self.assertEqual(calls[4].kwargs['input_bytes'],b'public-key')
         self.assertIn('Independently verify',output.getvalue());box.assert_called_once()
+    def test_keyserver_fallback_uses_fresh_keyring_and_still_requires_review(self):
+        responses=[b'',RuntimeError('No public key'),b'',listing(),b'public-key',listing(),b'',listing()]
+        with patch.object(m,'box') as box,patch.object(m,'aur_container_command',side_effect=responses) as cmd,patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input',return_value='y') as approve,contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()) as err:
+            m.aur_review_import_key('/stage',FPR)
+        calls=cmd.call_args_list
+        self.assertEqual(box.call_count,2);approve.assert_called_once()
+        self.assertIn(m.AUR_KEYSERVERS[0],calls[0].args[0])
+        self.assertIn(m.AUR_KEYSERVERS[1],calls[2].args[0])
+        self.assertNotEqual(calls[0].args[0][3],calls[2].args[0][3])
+        self.assertEqual(calls[6].args[0],['gpg','--batch','--no-tty','--import'])
+        self.assertIn('could not be listed',err.getvalue().lower())
+        self.assertIn(m.AUR_KEYSERVERS[1],out.getvalue())
+
+    def test_all_failed_key_sources_do_not_prompt_or_import(self):
+        with patch.object(m,'box'),patch.object(m,'aur_container_command',side_effect=RuntimeError('offline')) as cmd,patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input') as approve,contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'configured sources'):m.aur_review_import_key('/stage',FPR)
+        self.assertEqual(cmd.call_count,len(m.AUR_KEYSERVERS));approve.assert_not_called()
+        self.assertFalse(any('--import' in c.args[0] for c in cmd.call_args_list))
+
     def test_decline_or_wrong_fingerprint_never_imports_to_user_keyring(self):
         for answers,response,expected_calls in [('n',listing(),4),('y',listing('A'*40),2)]:
             with self.subTest(answers=answers),patch.object(m,'box'),patch.object(m,'aur_container_command',side_effect=[b'',response,b'key',listing()]) as cmd,patch.object(m.sys.stdin,'isatty',return_value=True),patch('builtins.input',return_value=answers),contextlib.redirect_stdout(io.StringIO()):
