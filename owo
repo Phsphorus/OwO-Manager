@@ -4735,10 +4735,201 @@ def storage_adoption_inspect(candidate):
         raise RuntimeError('Adoption inspection could not verify the selected path and mount') from exc
 
 
+
+
+# A portable copy of host-side OwO metadata. It is not a full storage backup.
+METADATA_FIXED={'config/config.json','config/storage.conf','state/exports.json',
+                'state/environments.json','state/snapshots.json','state/storage-growth.json'}
+METADATA_LIMIT=64*1024*1024
+METADATA_FILE_LIMIT=16*1024*1024
+
+def metadata_allowed(name):
+    return (name in METADATA_FIXED or
+            isinstance(name,str) and bool(re.fullmatch(r'state/transactions/[a-f0-9]{16}\.json',name)))
+
+
+def metadata_read_file(path):
+    fd=None
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            fd=None
+            before=os.fstat(f.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_uid!=os.getuid() or before.st_size>METADATA_FILE_LIMIT:
+                raise RuntimeError('Metadata file is unsafe or too large: '+str(path))
+            data=f.read(METADATA_FILE_LIMIT+1)
+            after=os.fstat(f.fileno())
+        named=os.stat(path,follow_symlinks=False)
+        fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if (len(data)>METADATA_FILE_LIMIT or len(data)!=before.st_size or
+                fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named)):
+            raise RuntimeError('Metadata changed during backup: '+str(path))
+        return data
+    finally:
+        if fd is not None: os.close(fd)
+
+
+def metadata_validate(document):
+    if (not isinstance(document,dict) or set(document)!={'format','version','files','absent'} or
+            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version']!=1 or
+            not isinstance(document['files'],dict) or not isinstance(document['absent'],list)):
+        raise RuntimeError('Invalid OwO metadata archive')
+    files=document['files']; absent=document['absent']
+    if len(files)>10006 or len(absent)>len(METADATA_FIXED) or len(set(absent))!=len(absent):
+        raise RuntimeError('Invalid OwO metadata inventory')
+    if not all(isinstance(x,str) and x in METADATA_FIXED for x in absent): raise RuntimeError('Invalid absent metadata entry')
+    if set(absent)| (set(files)&METADATA_FIXED)!=METADATA_FIXED or set(absent)&set(files):
+        raise RuntimeError('Incomplete or contradictory metadata inventory')
+    result={}; total=0
+    for name,item in files.items():
+        if (not isinstance(name,str) or not metadata_allowed(name) or not isinstance(item,dict) or
+                set(item)!={'sha256','data'} or not isinstance(item['sha256'],str) or
+                not re.fullmatch(r'[0-9a-f]{64}',item['sha256']) or not isinstance(item['data'],str)):
+            raise RuntimeError('Invalid metadata file entry')
+        try: data=base64.b64decode(item['data'],validate=True)
+        except (ValueError,TypeError) as exc: raise RuntimeError('Invalid metadata encoding') from exc
+        total+=len(data)
+        if len(data)>METADATA_FILE_LIMIT or total>METADATA_LIMIT or hashlib.sha256(data).hexdigest()!=item['sha256']:
+            raise RuntimeError('Metadata archive integrity check failed')
+        result[name]=data
+    return result
+
+
+def metadata_load(path):
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            if k in result: raise ValueError('duplicate key')
+            result[k]=v
+        return result
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode): raise ValueError('not regular')
+            raw=f.read((METADATA_LIMIT*4//3)+4*1024*1024+1)
+        if len(raw)>(METADATA_LIMIT*4//3)+4*1024*1024: raise ValueError('too large')
+        doc=json.loads(raw,object_pairs_hook=unique)
+        files=metadata_validate(doc)
+        return doc,files
+    except (OSError,ValueError,TypeError,UnicodeError) as exc:
+        raise RuntimeError('Cannot read valid OwO metadata archive') from exc
+
+
+def metadata_export(destination):
+    """Copy bounded host metadata under OwO's lock; never copy software data."""
+    out=Path(destination)
+    if not out.is_absolute() or os.path.normpath(str(out))!=str(out) or out.name in ('','.'):
+        raise RuntimeError('Use an absolute normalized metadata output path')
+    if not out.parent.is_dir() or os.path.realpath(str(out.parent))!=str(out.parent):
+        raise RuntimeError('Metadata output directory must exist and contain no symlink components')
+    if os.path.lexists(out): raise RuntimeError('Metadata output already exists; refusing to overwrite')
+    for directory in (STATE,CONFIG.parent):
+        if directory.is_symlink() or not directory.is_dir() or os.path.realpath(str(directory))!=str(directory):
+            raise RuntimeError('OwO metadata directory is missing or uses symlinks')
+    lock_fd=None; temp=None
+    try:
+        lock_fd=os.open(STATE/'lock',os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        lockinfo=os.fstat(lock_fd)
+        if not stat.S_ISREG(lockinfo.st_mode) or lockinfo.st_uid!=os.getuid() or lockinfo.st_nlink!=1:
+            raise RuntimeError('OwO operation lock is unsafe')
+        fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        paths={'config/config.json':CONFIG,'config/storage.conf':CONFIG.parent/'storage.conf',
+               'state/exports.json':STATE/'exports.json','state/environments.json':STATE/'environments.json',
+               'state/snapshots.json':STATE/'snapshots.json','state/storage-growth.json':STATE/'storage-growth.json'}
+        directory=transaction_dir()
+        if directory.exists():
+            with os.scandir(directory) as entries:
+                for index,entry in enumerate(entries):
+                    if index>=10000: raise RuntimeError('Too many transaction entries to back up')
+                    if not entry.name.endswith('.json') or not TX_ID.fullmatch(entry.name[:-5]): continue
+                    if not entry.is_file(follow_symlinks=False): raise RuntimeError('Unsafe transaction metadata')
+                    paths['state/transactions/'+entry.name]=Path(entry.path)
+        files={}; absent=[]; total=0
+        for name,path in sorted(paths.items()):
+            if not os.path.lexists(path):
+                if name in METADATA_FIXED: absent.append(name)
+                else: raise RuntimeError('Transaction metadata disappeared during backup')
+                continue
+            data=metadata_read_file(path);total+=len(data)
+            if total>METADATA_LIMIT: raise RuntimeError('OwO host metadata exceeds backup size limit')
+            files[name]={'sha256':hashlib.sha256(data).hexdigest(),'data':base64.b64encode(data).decode('ascii')}
+        if 'config/config.json' not in files:
+            raise RuntimeError('OwO configuration is missing; refusing to create an incomplete metadata backup')
+        document={'format':'owo-host-metadata','version':1,'files':files,'absent':absent}
+        metadata_validate(document)
+        encoded=(json.dumps(document,sort_keys=True,separators=(',',':'))+'\n').encode()
+        tfd,temp=tempfile.mkstemp(prefix='.owo-metadata-',dir=out.parent)
+        with os.fdopen(tfd,'wb') as f:
+            os.fchmod(f.fileno(),0o600);f.write(encoded);f.flush();os.fsync(f.fileno())
+        try: os.link(temp,out,follow_symlinks=False)
+        except FileExistsError as exc: raise RuntimeError('Metadata output appeared during backup') from exc
+        except OSError as exc: raise RuntimeError('Metadata destination must support atomic hard links') from exc
+        parent_fd=os.open(out.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+        try: os.fsync(parent_fd)
+        finally: os.close(parent_fd)
+        print(json.dumps({'result':'exported','file':str(out),'files':len(files),'absent':absent,
+             'warning':'Contains potentially sensitive paths and package data; no software image, app data, system mounts, root helper, or automatic restore is included.'},indent=2))
+    except (BlockingIOError,FileNotFoundError) as exc:
+        raise RuntimeError('OwO operation lock or metadata unavailable; retry after operations finish') from exc
+    finally:
+        if lock_fd is not None: os.close(lock_fd)
+        if temp is not None:
+            try: os.unlink(temp)
+            except FileNotFoundError: pass
+
+
+def metadata_inspect(path):
+    doc,files=metadata_load(path)
+    print(json.dumps({'format':doc['format'],'version':doc['version'],
+                      'files':sorted(files),'absent':doc['absent'],
+                      'integrity':'checksums_match',
+                      'warning':'Checksums do not prove authenticity, consistency with an image, or readiness to restore.'},indent=2))
+
+
+
+
+def metadata_unpack(path,destination):
+    """Restore validated files only into a new, user-selected staging directory."""
+    doc,files=metadata_load(path)
+    out=Path(destination)
+    if (not out.is_absolute() or os.path.normpath(str(out))!=str(out) or
+            not out.parent.is_dir() or os.path.realpath(str(out.parent))!=str(out.parent)):
+        raise RuntimeError('Choose an absolute staging path with an existing, non-symlinked parent')
+    if os.path.lexists(out): raise RuntimeError('Staging path already exists; refusing to overwrite')
+    # Never merge untrusted archives into active OwO configuration or state.
+    os.mkdir(out,0o700)
+    root=None; dirs={}
+    try:
+        root=os.open(out,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        for name in ('config','state'):
+            os.mkdir(name,0o700,dir_fd=root)
+            dirs[name]=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root)
+        if any(name.startswith('state/transactions/') for name in files):
+            os.mkdir('transactions',0o700,dir_fd=dirs['state'])
+            dirs['state/transactions']=os.open('transactions',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state'])
+        for name,data in sorted(files.items()):
+            parent,leaf=name.rsplit('/',1)
+            fd=os.open(leaf,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=dirs[parent])
+            with os.fdopen(fd,'wb') as f:
+                os.fchmod(f.fileno(),0o600);f.write(data);f.flush();os.fsync(f.fileno())
+        for fd in dirs.values(): os.fsync(fd)
+        os.fsync(root)
+    finally:
+        for fd in dirs.values(): os.close(fd)
+        if root is not None: os.close(root)
+    print(json.dumps({'result':'unpacked_to_staging','directory':str(out),'files':len(files),'absent':doc['absent'],
+                      'warning':'Files were not installed; do not overwrite live OwO state without verifying compatibility and recovery.'},indent=2))
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
+    if len(sys.argv)>1 and sys.argv[1]=='storage' and len(sys.argv)>2 and sys.argv[2]=='metadata':
+        if len(sys.argv)==5 and sys.argv[3]=='export': metadata_export(sys.argv[4]); return
+        if len(sys.argv)==5 and sys.argv[3]=='inspect': metadata_inspect(sys.argv[4]); return
+        if len(sys.argv)==6 and sys.argv[3]=='unpack': metadata_unpack(sys.argv[4],sys.argv[5]); return
+        raise RuntimeError('Usage: owo storage metadata export|inspect FILE | unpack FILE NEW_DIRECTORY')
     if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','inspect']:
         if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
@@ -4841,7 +5032,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect FILE | unpack FILE NEW_DIRECTORY | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
