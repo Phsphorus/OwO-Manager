@@ -4536,13 +4536,69 @@ def replication_inspect(source,replica):
             'warning':'Diagnostic information only: no files copied, deleted, registered or switched.'}
 
 
+
+
+def replication_nested_mounts(roots,source=Path('/proc/self/mountinfo')):
+    """Reject nested mounts before a dry run, including same-device bind mounts."""
+    try:
+        with source.open('rb') as f: raw=f.read(4*1024*1024+1)
+        if not raw or len(raw)>4*1024*1024: raise ValueError('mount table unavailable')
+        nested=[]
+        for line in raw.decode('utf-8').splitlines():
+            left,separator,right=line.partition(' - ')
+            fields=left.split()
+            if not separator or len(fields)<6 or len(right.split())<3:
+                raise ValueError('invalid mount record')
+            encoded=fields[4]
+            if re.search(r'\\(?!040|011|012|134)',encoded): raise ValueError('invalid mount escape')
+            target=re.sub(r'\\(040|011|012|134)',lambda m: {'040':' ','011':'\t','012':'\n','134':'\\'}[m.group(1)],encoded)
+            if any(target.startswith(root+'/') for root in roots): nested.append(target)
+        return sorted(set(nested))
+    except (OSError,UnicodeError,ValueError) as exc:
+        raise RuntimeError('Comparison denied: mount table is unavailable or invalid') from exc
+
+
+def replication_compare(source,replica):
+    """Read-only, advisory rsync checksum comparison; never sync or delete."""
+    program=shutil.which('rsync')
+    if not program: raise RuntimeError('Comparison unavailable: rsync is not installed on the host')
+    before=replication_inspect(source,replica)
+    if before['source']['mode']!='rw': raise RuntimeError('Comparison denied: proposed source is not writable')
+    image=before['active_software_image']
+    if (image.get('status')!='observed' or image.get('backing_uuid')!=before['source']['uuid'] or
+            image.get('backing_mountpoint')!=source):
+        raise RuntimeError('Comparison denied: the active software image is not verified on the source')
+    try: relative=Path(image['backing_file']).relative_to(source).as_posix()
+    except (KeyError,TypeError,ValueError) as exc: raise RuntimeError('Comparison denied: image path is outside the source') from exc
+    if not relative or relative.startswith('/') or any(c in relative for c in '*?[]\\\n\r'):
+        raise RuntimeError('Comparison denied: image path cannot be safely excluded from rsync')
+    roots=(source,replica)
+    nested=replication_nested_mounts(roots)
+    if nested: raise RuntimeError('Comparison denied: nested mounts exist beneath a selected filesystem: '+', '.join(nested[:10]))
+    print('[REPLICATION] Dry run: checksum comparison only; no files will be copied or deleted.',file=sys.stderr,flush=True)
+    print('[REPLICATION] Excluding active image path: '+relative,file=sys.stderr,flush=True)
+    print('[REPLICATION] Live files can change while scanning; results do not authorize failover.',file=sys.stderr,flush=True)
+    argv=[program,'--dry-run','--recursive','--links','--checksum','--delete',
+          '--one-file-system','--itemize-changes','--out-format=%i %n%L',
+          '--exclude=/'+relative,'--',source+'/',replica+'/']
+    result=sp.run(argv,check=False)
+    if result.returncode!=0: raise RuntimeError('Comparison failed (rsync exit '+str(result.returncode)+'); results are incomplete')
+    after=replication_inspect(source,replica)
+    if (after['source']!=before['source'] or after['replica']!=before['replica'] or
+            after['active_software_image']!=image or replication_nested_mounts(roots)):
+        raise RuntimeError('Comparison invalid: a mount or the active image changed during the scan')
+    print('[REPLICATION] Comparison finished. No changes were applied; image contents were not compared.',file=sys.stderr,flush=True)
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
     if len(sys.argv)>1 and sys.argv[1]=='doctor': doctor(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
-        if len(sys.argv)!=5 or sys.argv[2]!='inspect': raise RuntimeError('Usage: owo replication inspect SOURCE_MOUNT REPLICA_MOUNT')
-        print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2)); return
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT')
+        if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
+        else: replication_compare(sys.argv[3],sys.argv[4])
+        return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
         if len(sys.argv)==4 and sys.argv[2]=='rehearsal':
@@ -4637,7 +4693,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

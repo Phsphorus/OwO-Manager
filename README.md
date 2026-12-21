@@ -4,7 +4,8 @@ A SteamOS package manager that installs Arch packages and external Linux softwar
 
 **Development notice:** `main` is now the 3.0.0 development line, not a stable release. The last working 2.6.4 nightly checkpoint is [`4a3497d6def3`](https://github.com/Phsphorus/OwO-Manager/commit/4a3497d6def351659462b6db057d3068c1ee68d5), verified on the original SteamOS installation for Flatpak setup and both storage destinations. It was not a fully regression-tested stable release. See [the 3.0 plan](OWO_3.md).
 
-The nightly build includes `owo replication inspect SOURCE_MOUNT REPLICA_MOUNT`, a read-only inventory of two mounted filesystems and the active software image when detectable. It does not register disks, copy or delete files, switch mounts, or enable failover. See [replication design and status](docs/REPLICATION.md).
+The nightly build includes `owo replication inspect SOURCE_MOUNT REPLICA_MOUNT`, a read-only inventory of two mounted filesystems and the active software image when detectable. It does not register disks, copy or delete files, switch mounts, or enable failover. See [replication design and status](docs/REPLICATION.md). `owo replication compare SOURCE_MOUNT REPLICA_MOUNT` uses host rsync in mandatory dry-run/checksum mode to report prospective differences and deletions, excluding the identified active software-image path. It copies and deletes nothing. It rejects nested mounts and rechecks identities afterward. It can take many hours and produce a large list; live files may change, special files and metadata are not fully compared, and its output cannot authorize a real sync or failover. The comparison requires host rsync.
+
 
 ## Install
 
