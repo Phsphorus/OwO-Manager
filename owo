@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
-import io, stat, tarfile, threading
+import html, io, stat, tarfile, threading
 from contextlib import contextmanager, ExitStack
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
 VERSION = '3.1.0'
@@ -4141,6 +4141,26 @@ def system_update_advisory(readiness=None,baseline=None):
             'warning':'This report is advisory and does not inspect or control every update path.'}
 
 
+def update_warning_markup(report):
+    """Build a self-contained Qt rich-text header; no network or asset installation."""
+    # Steam mark from Simple Icons (CC0-1.0); Steam is a Valve trademark.
+    mark=('M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 11.999-5.373 11.999-12S18.605 0 11.979 0zM7.54 18.21l-1.473-.61c.262.543.714.999 1.314 1.25 1.297.539 2.793-.076 3.332-1.375.263-.63.264-1.319.005-1.949s-.75-1.121-1.377-1.383c-.624-.26-1.29-.249-1.878-.03l1.523.63c.956.4 1.409 1.5 1.009 2.455-.397.957-1.497 1.41-2.454 1.012H7.54zm11.415-9.303c0-1.662-1.353-3.015-3.015-3.015-1.665 0-3.015 1.353-3.015 3.015 0 1.665 1.35 3.015 3.015 3.015 1.663 0 3.015-1.35 3.015-3.015zm-5.273-.005c0-1.252 1.013-2.266 2.265-2.266 1.249 0 2.266 1.014 2.266 2.266 0 1.251-1.017 2.265-2.266 2.265-1.253 0-2.265-1.014-2.265-2.265z')
+    color='#ef6464' if report['severity']=='error' else '#f1b84b'
+    svg=('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32">'
+         '<path fill="#dce8f2" transform="translate(4 4)" d="'+mark+'"/>'
+         '<path d="M5 27L27 5" stroke="#202a35" stroke-width="4.5" stroke-linecap="round"/>'
+         '<path d="M5 27L27 5" stroke="'+color+'" stroke-width="2.5" stroke-linecap="round"/></svg>')
+    image=base64.b64encode(svg.encode()).decode()
+    title=html.escape(report['title'])
+    return ('<html><body><table cellspacing="12"><tr><td valign="middle">'
+            '<img src="data:image/svg+xml;base64,'+image+'" width="64" height="64" alt="Compatibility issue"/>'
+            '</td><td align="left"><h3>'+title+'</h3>'
+            '<p>Desktop Extensions cannot currently guarantee recovery after a SteamOS update.</p>'
+            '<p>You can continue using the standard SteamOS updater.</p></td></tr></table>'
+            '<p><small>Preview only: no update is started or intercepted. Not affiliated with Valve.</small></p>'
+            '</body></html>')
+
+
 def system_update_prompt_preview():
     """Manual desktop preview; never intercepts or launches a SteamOS update."""
     dialog=shutil.which('kdialog')
@@ -4159,8 +4179,8 @@ def system_update_prompt_preview():
         selected=result.stdout.strip()
         if selected not in {key for key,_ in choices}:raise RuntimeError('Invalid desktop dialog selection')
         return selected
-    actions=[(a['id'],a['label']) for a in report['actions']]
-    message=report['message']+'\n\nPreview only: this dialog does not start or intercept a SteamOS update.'
+    actions=[(a['id'],a['label']) for a in report['actions'] if a['id']!='cancel']
+    message=update_warning_markup(report)
     while True:
         choice=menu(message,actions)
         if choice=='cancel':return {'decision':'cancel','preview':True,'update_started':False}
@@ -4175,7 +4195,7 @@ def system_update_prompt_preview():
             show('\n'.join(lines)+'\n\nTo save a private copy, run owo system-update log --save /absolute/path/report.json')
         elif choice=='check_updates':
             channel=menu('Select an update channel. Checking does not install anything.',
-                         [('stable','Stable'),('nightly','Nightly'),('cancel','Cancel')])
+                         [('stable','Stable'),('nightly','Nightly')])
             if channel=='cancel':continue
             try:
                 result=check_manager_update(channel)

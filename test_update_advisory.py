@@ -1,8 +1,10 @@
+import base64
 import contextlib
 import io
 import json
 import os
 import runpy
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,7 +101,18 @@ class UpdateAdvisoryTests(unittest.TestCase):
         self.assertEqual(result,{'decision':'continue_standard','preview':True,'update_started':False})
         self.assertEqual(run.call_count,2)
         self.assertTrue(all(call.args[0][0]=='/usr/bin/kdialog' for call in run.call_args_list))
+        self.assertNotIn('Cancel',run.call_args_list[0].args[0])
         self.assertIn('No update was started',run.call_args.args[0][-1])
+
+    def test_desktop_header_contains_crossed_steam_mark_and_safe_text(self):
+        report=M['system_update_advisory'](readiness())
+        markup=M['update_warning_markup'](report)
+        data=re.search(r'data:image/svg\+xml;base64,([^" ]+)',markup).group(1)
+        svg=base64.b64decode(data).decode()
+        self.assertIn('M5 27L27 5',svg)
+        self.assertIn('Preview only',markup)
+        report['title']='<unsafe>'
+        self.assertIn('&lt;unsafe&gt;',M['update_warning_markup'](report))
 
     def test_desktop_error_log_then_cancel(self):
         state=readiness();state['host_storage_recovery']['transactions']['unresolved']=[{'id':'b'*16,'state':'failed'}]
