@@ -113,6 +113,26 @@ class CopyMissingTests(unittest.TestCase):
         self.assertFalse((self.dst/'new/file.txt').exists())
         self.assertEqual((self.dst/'existing.txt').read_bytes(),b'do not overwrite')
 
+    def test_synthetic_self_test_isolated_and_cleans_up(self):
+        mm=str(os.major(self.src.stat().st_dev))+':'+str(os.minor(self.src.stat().st_dev))
+        row={'mode':'rw','device':mm,'filesystem':'testfs'}
+        ns=M['replication_self_test'].__globals__
+        original=sorted(p.name for p in self.src.iterdir())
+        with mock.patch.dict(ns,{'replication_mount_observation':lambda p:row}), contextlib.redirect_stdout(io.StringIO()) as out:
+            M['replication_self_test'](str(self.src))
+        result=json.loads(out.getvalue())
+        self.assertEqual(result['result'],'passed')
+        self.assertFalse(result['replication_ready']);self.assertFalse(result['failover_ready'])
+        self.assertEqual(sorted(p.name for p in self.src.iterdir()),original)
+        self.assertEqual((self.src/'new/file.txt').read_bytes(),b'new contents')
+
+    def test_synthetic_self_test_rejects_readonly_without_creating_files(self):
+        ns=M['replication_self_test'].__globals__
+        before=sorted(p.name for p in self.src.iterdir())
+        with mock.patch.dict(ns,{'replication_mount_observation':lambda p:{'mode':'ro'}}):
+            with self.assertRaisesRegex(RuntimeError,'writable'):M['replication_self_test'](str(self.src))
+        self.assertEqual(sorted(p.name for p in self.src.iterdir()),before)
+
     def test_replica_readonly_denied_before_copy(self):
         inv={'source':{'mode':'rw'},'replica':{'mode':'ro'},'active_software_image':{'status':'observed'}}
         ns=M['replication_copy_missing'].__globals__
