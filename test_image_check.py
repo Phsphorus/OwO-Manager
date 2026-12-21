@@ -18,6 +18,7 @@ class ImageCheckTests(unittest.TestCase):
         self.root=Path(self.tmp.name);self.image=self.root/'image.img';self.image.write_bytes(b'synthetic image')
         self.sysblock=self.root/'sysblock';self.sysblock.mkdir()
         self.loops=self.root/'loops.json';self.loops.write_text('{"loopdevices":[]}')
+        self.root_loops=self.root/'root-loops.json';self.root_loops.write_text('{"loopdevices":[]}')
         self.marker=self.root/'ran';self.tools={}
         scripts={
             'losetup':'import os,sys\nsys.stdout.write(open(os.environ["OWO_TEST_LOOPS"]).read())\n',
@@ -36,7 +37,7 @@ class ImageCheckTests(unittest.TestCase):
         for name,source in scripts.items():
             path=self.root/name;path.write_text('#!/usr/bin/python3\n'+source);path.chmod(0o755);self.tools[name]=str(path)
         self.ns=M['image_check'].__globals__
-        self.env={'OWO_TEST_LOOPS':str(self.loops),'OWO_TEST_MARKER':str(self.marker),'OWO_TEST_IMAGE':str(self.image),'OWO_TEST_SYSBLOCK':str(self.sysblock)}
+        self.env={'OWO_TEST_LOOPS':str(self.loops),'OWO_TEST_ROOT_LOOPS':str(self.root_loops),'OWO_TEST_MARKER':str(self.marker),'OWO_TEST_IMAGE':str(self.image),'OWO_TEST_SYSBLOCK':str(self.sysblock)}
 
     def run_check(self,extra=None):
         env=dict(self.env,**(extra or {}))
@@ -63,12 +64,65 @@ class ImageCheckTests(unittest.TestCase):
 
     def test_incomplete_loop_observation_denies_check(self):
         loop=self.sysblock/'loop1'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/some/image\n')
-        with self.assertRaisesRegex(RuntimeError,'reliably inspect'):self.run_check()
+        with self.assertRaisesRegex(RuntimeError,'sysfs lists 1 attached loop device.*losetup identified 0'):self.run_check()
         self.assertFalse(self.marker.exists())
 
     def test_unconfigured_loop_with_empty_backing_is_ignored(self):
         loop=self.sysblock/'loop2'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_bytes(b'')
         self.assertEqual(self.run_check()['result'],'clean')
+
+    def test_unrelated_attached_loop_does_not_block_check(self):
+        loop=self.sysblock/'loop2'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/other/file\n')
+        self.loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop2','back-ino':12345,'back-maj:min':'999:999'}]}))
+        self.assertEqual(self.run_check()['result'],'clean')
+
+    def test_missing_backing_identity_names_loop_device(self):
+        loop=self.sysblock/'loop2'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/other/file\n')
+        self.loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop2','back-ino':None,'back-maj:min':None}]}))
+        with self.assertRaisesRegex(RuntimeError,'complete backing identity for /dev/loop2'):self.run_check()
+        self.assertFalse(self.marker.exists())
+
+    def test_privileged_fallback_reads_missing_backing_identity(self):
+        loop=self.sysblock/'loop0'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/other/image\n')
+        self.loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':None,'back-maj:min':None}]}))
+        self.root_loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':12345,'back-maj:min':'999:999'}]}))
+        sudo=self.root/'sudo';sudo.write_text('#!/usr/bin/python3\nimport os,sys\nassert sys.argv[1:3]==["-n","--"]\nsys.stdout.write(open(os.environ["OWO_TEST_ROOT_LOOPS"]).read())\n');sudo.chmod(0o755)
+        def trusted(path):return str(sudo) if path.endswith('/sudo') else self.tools['losetup']
+        with mock.patch.dict(self.ns,{'image_check_system_program':trusted}):result=self.run_check()
+        self.assertEqual(result['result'],'clean');self.assertEqual(self.marker.read_text(),'called')
+
+    def test_privileged_fallback_still_rejects_attached_image(self):
+        loop=self.sysblock/'loop0'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/same/image\n')
+        self.loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':None,'back-maj:min':None}]}))
+        st=self.image.stat();device=str(os.major(st.st_dev))+':'+str(os.minor(st.st_dev))
+        self.root_loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':st.st_ino,'back-maj:min':device}]}))
+        sudo=self.root/'sudo';sudo.write_text('#!/usr/bin/python3\nimport os,sys\nsys.stdout.write(open(os.environ["OWO_TEST_ROOT_LOOPS"]).read())\n');sudo.chmod(0o755)
+        def trusted(path):return str(sudo) if path.endswith('/sudo') else self.tools['losetup']
+        with mock.patch.dict(self.ns,{'image_check_system_program':trusted}):
+            with self.assertRaisesRegex(RuntimeError,'attached to /dev/loop0'):self.run_check()
+        self.assertFalse(self.marker.exists())
+
+    def test_noninteractive_missing_sudo_authorization_stops_before_fsck(self):
+        loop=self.sysblock/'loop0'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/other/image\n')
+        self.loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':None,'back-maj:min':None}]}))
+        sudo=self.root/'sudo';sudo.write_text('#!/usr/bin/python3\nimport sys\nsys.exit(1)\n');sudo.chmod(0o755)
+        def trusted(path):return str(sudo) if path.endswith('/sudo') else self.tools['losetup']
+        with mock.patch.dict(self.ns,{'image_check_system_program':trusted}),mock.patch.object(sys,'stdin',io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'sudo -v'):self.run_check()
+        self.assertFalse(self.marker.exists())
+
+    def test_interactive_loop_authorization_retries_without_elevating_fsck(self):
+        loop=self.sysblock/'loop0'/'loop';loop.mkdir(parents=True);(loop/'backing_file').write_text('/other/image\n')
+        self.loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':None,'back-maj:min':None}]}))
+        self.root_loops.write_text(json.dumps({'loopdevices':[{'name':'/dev/loop0','back-ino':12345,'back-maj:min':'999:999'}]}))
+        auth=self.root/'authorized';sudo=self.root/'sudo'
+        sudo.write_text('#!/usr/bin/python3\nimport os,sys\np=os.environ["OWO_TEST_AUTH"]\nif sys.argv[1:]==["-v"]: open(p,"w").write("yes");sys.exit(0)\nif not os.path.exists(p): sys.exit(1)\nsys.stdout.write(open(os.environ["OWO_TEST_ROOT_LOOPS"]).read())\n');sudo.chmod(0o755)
+        def trusted(path):return str(sudo) if path.endswith('/sudo') else self.tools['losetup']
+        class Tty(io.StringIO):
+            def isatty(self):return True
+        with mock.patch.dict(self.ns,{'image_check_system_program':trusted}),mock.patch.dict(os.environ,{'OWO_TEST_AUTH':str(auth)}),mock.patch.object(sys,'stdin',Tty()):
+            result=self.run_check()
+        self.assertEqual(result['result'],'clean');self.assertTrue(auth.exists());self.assertTrue(self.marker.exists())
 
     def test_external_change_discards_check_result(self):
         with self.assertRaisesRegex(RuntimeError,'changed during filesystem check'):self.run_check({'OWO_TEST_MUTATE':'1'})

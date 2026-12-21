@@ -5524,6 +5524,20 @@ def image_manifest_command(action,image,manifest):
 
 IMAGE_SYS_BLOCK=Path('/sys/block')
 
+def image_check_system_program(path):
+    """Allow privileged inventory only through immutable system-owned programs."""
+    try:
+        resolved=os.path.realpath(path);info=os.stat(resolved)
+        if (not resolved.startswith('/usr/') or not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or
+                stat.S_IMODE(info.st_mode)&0o022 or not os.access(resolved,os.X_OK)):
+            return None
+        for parent in Path(resolved).parents:
+            item=parent.stat()
+            if not stat.S_ISDIR(item.st_mode) or item.st_uid!=0 or stat.S_IMODE(item.st_mode)&0o022:return None
+        return resolved
+    except OSError:return None
+
+
 def image_check_loops(image_stat):
     """Cross-check sysfs and losetup before checking a detached image."""
     program=shutil.which('losetup')
@@ -5541,27 +5555,48 @@ def image_check_loops(image_stat):
                 if not raw:continue
                 if len(raw)>8192:raise ValueError('invalid loop backing information')
                 names.add('/dev/'+entry.name)
-        result=sp.run([program,'--list','--json','--output','NAME,BACK-INO,BACK-MAJ:MIN'],
-                      capture_output=True,text=True,timeout=15,check=False)
-        if result.returncode!=0 or len(result.stdout)>4*1024*1024:raise ValueError('losetup failed')
-        value=json.loads(result.stdout);rows=value.get('loopdevices') if isinstance(value,dict) else None
-        if not isinstance(rows,list):raise ValueError('invalid loop list')
-        listed=set();matches=[]
-        for row in rows:
-            if not isinstance(row,dict):raise ValueError('invalid loop row')
-            name=row.get('name');inode=row.get('back-ino');device=row.get('back-maj:min')
-            if (not isinstance(name,str) or not re.fullmatch(r'/dev/loop[0-9]+',name) or name in listed or
-                    type(inode) not in (int,str) or not str(inode).isdigit() or int(inode)<=0 or
-                    not isinstance(device,str) or not re.fullmatch(r'[0-9]+:[0-9]+',device)):
-                raise ValueError('incomplete loop identity')
-            listed.add(name)
-            if int(inode)==image_stat.st_ino and device==str(os.major(image_stat.st_dev))+':'+str(os.minor(image_stat.st_dev)):
-                matches.append(name)
-        if listed!=names:raise ValueError('loop observations differ')
-        if matches:raise RuntimeError('Image check denied: image is attached to '+', '.join(matches)+'; detach it before checking')
+        arguments=['--list','--json','--output','NAME,BACK-INO,BACK-MAJ:MIN']
+        def inspect(command):
+            result=sp.run(command+arguments,capture_output=True,text=True,timeout=15,check=False,stdin=sp.DEVNULL)
+            if result.returncode!=0 or len(result.stdout)>4*1024*1024:raise ValueError('losetup failed')
+            value=json.loads(result.stdout);rows=value.get('loopdevices') if isinstance(value,dict) else None
+            if not isinstance(rows,list):raise ValueError('invalid loop list')
+            listed=set();matches=[]
+            for row in rows:
+                if not isinstance(row,dict):raise ValueError('invalid loop row')
+                name=row.get('name');inode=row.get('back-ino');device=row.get('back-maj:min')
+                if not isinstance(name,str) or not re.fullmatch(r'/dev/loop[0-9]+',name) or name in listed:
+                    raise ValueError('invalid or duplicate loop device name')
+                if (type(inode) not in (int,str) or not str(inode).isdigit() or int(inode)<=0 or
+                        not isinstance(device,str) or not re.fullmatch(r'[0-9]+:[0-9]+',device)):
+                    raise ValueError('losetup did not expose a complete backing identity for '+name)
+                listed.add(name)
+                if int(inode)==image_stat.st_ino and device==str(os.major(image_stat.st_dev))+':'+str(os.minor(image_stat.st_dev)):
+                    matches.append(name)
+            if listed!=names:
+                raise ValueError('sysfs lists '+str(len(names))+' attached loop device(s), but losetup identified '+str(len(listed)))
+            if matches:raise RuntimeError('Image check denied: image is attached to '+', '.join(matches)+'; detach it before checking')
+        try:inspect([program])
+        except (ValueError,OSError,UnicodeError,sp.TimeoutExpired) as original:
+            sudo=image_check_system_program('/usr/bin/sudo')
+            trusted=image_check_system_program('/usr/bin/losetup') or image_check_system_program('/usr/sbin/losetup')
+            if not sudo or not trusted:raise original
+            privileged=[sudo,'-n','--',trusted]
+            try:inspect(privileged)
+            except ValueError as privileged_error:
+                if str(privileged_error)!='losetup failed':raise privileged_error
+                if not sys.stdin.isatty():
+                    raise ValueError(str(original)+'; run sudo -v in a terminal and retry') from privileged_error
+                print('[STORAGE] Administrator authorization is needed to inspect loop devices; no changes will be made.',file=sys.stderr,flush=True)
+                auth=sp.run([sudo,'-v'],check=False)
+                if auth.returncode!=0:raise RuntimeError('Administrator authorization for loop inspection was not granted')
+                inspect(privileged)
     except RuntimeError:raise
-    except (OSError,ValueError,TypeError,UnicodeError,sp.TimeoutExpired) as exc:
-        raise RuntimeError('Cannot reliably inspect loop devices; image check cannot be trusted') from exc
+    except ValueError as exc:
+        reason=str(exc) if len(str(exc))<180 else 'invalid loop information'
+        raise RuntimeError('Cannot reliably inspect loop devices ('+reason+'); image check cannot be trusted') from exc
+    except (OSError,TypeError,UnicodeError,sp.TimeoutExpired) as exc:
+        raise RuntimeError('Cannot reliably inspect loop devices (inventory unavailable); image check cannot be trusted') from exc
 
 
 def image_check(image):
