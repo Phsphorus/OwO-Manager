@@ -263,6 +263,52 @@ class CopyMissingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'writable'):M['replication_self_test'](str(self.src))
         self.assertEqual(sorted(p.name for p in self.src.iterdir()),before)
 
+    @unittest.skipUnless(Path('/dev/shm').is_dir() and os.access('/dev/shm',os.W_OK) and os.stat('/dev/shm').st_dev!=os.stat('/tmp').st_dev,'requires two writable test filesystems')
+    def test_two_filesystem_synthetic_copy_and_cleanup(self):
+        def observation(p):
+            device=os.stat(p).st_dev
+            return {'mode':'rw','device':str(os.major(device))+':'+str(os.minor(device)),
+                    'uuid':'test-'+str(device),'filesystem':'testfs'}
+        ns=M['replication_self_test'].__globals__
+        with tempfile.TemporaryDirectory(dir='/tmp') as source,tempfile.TemporaryDirectory(dir='/dev/shm') as replica:
+            with mock.patch.dict(ns,{'replication_mount_observation':observation}),contextlib.redirect_stdout(io.StringIO()) as out:
+                M['replication_self_test'](source,replica)
+            result=json.loads(out.getvalue())
+            self.assertEqual(result['result'],'passed')
+            self.assertEqual(result['partial_resume_test'],'passed')
+            self.assertEqual(result['replica_filesystem'],'testfs')
+            self.assertEqual(list(Path(source).iterdir()),[]);self.assertEqual(list(Path(replica).iterdir()),[])
+
+    @unittest.skipUnless(Path('/dev/shm').is_dir() and os.access('/dev/shm',os.W_OK) and os.stat('/dev/shm').st_dev!=os.stat('/tmp').st_dev,'requires two writable test filesystems')
+    def test_two_filesystem_failure_cleans_owned_test_files(self):
+        def observation(p):
+            device=os.stat(p).st_dev
+            return {'mode':'rw','device':str(os.major(device))+':'+str(os.minor(device)),
+                    'uuid':'test-'+str(device),'filesystem':'testfs'}
+        ns=M['replication_self_test'].__globals__
+        with tempfile.TemporaryDirectory(dir='/tmp') as source,tempfile.TemporaryDirectory(dir='/dev/shm') as replica:
+            with mock.patch.dict(ns,{'replication_mount_observation':observation,'replication_copy_tree':mock.Mock(side_effect=RuntimeError('injected failure'))}):
+                with self.assertRaisesRegex(RuntimeError,'injected failure'):M['replication_self_test'](source,replica)
+            self.assertEqual(list(Path(source).iterdir()),[]);self.assertEqual(list(Path(replica).iterdir()),[])
+
+    def test_two_filesystem_self_test_rejects_same_or_readonly_mount(self):
+        ns=M['replication_self_test'].__globals__
+        row={'mode':'rw','device':'1:1','uuid':'same','filesystem':'testfs'}
+        with mock.patch.dict(ns,{'replication_mount_observation':lambda p:row}):
+            with self.assertRaisesRegex(RuntimeError,'distinct'):M['replication_self_test'](str(self.src),str(self.dst))
+        with mock.patch.dict(ns,{'replication_mount_observation':lambda p:dict(row,mode='ro') if p==str(self.dst) else row}):
+            with self.assertRaisesRegex(RuntimeError,'writable'):M['replication_self_test'](str(self.src),str(self.dst))
+
+    def test_synthetic_self_test_refuses_changed_mount_and_cleans_up(self):
+        device=self.src.stat().st_dev
+        row={'mode':'rw','device':str(os.major(device))+':'+str(os.minor(device)),'filesystem':'testfs'}
+        before=sorted(p.name for p in self.src.iterdir())
+        ns=M['replication_self_test'].__globals__
+        inspect=mock.Mock(side_effect=[row,dict(row,mode='ro')])
+        with mock.patch.dict(ns,{'replication_mount_observation':inspect}):
+            with self.assertRaisesRegex(RuntimeError,'mount observation changed'):M['replication_self_test'](str(self.src))
+        self.assertEqual(sorted(p.name for p in self.src.iterdir()),before)
+
     def test_replica_readonly_denied_before_copy(self):
         inv={'source':{'mode':'rw'},'replica':{'mode':'ro'},'active_software_image':{'status':'observed'}}
         ns=M['replication_copy_missing'].__globals__

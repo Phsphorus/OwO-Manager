@@ -6098,32 +6098,54 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
 
 
 
-def replication_self_test(mountpoint):
-    """Exercise copy primitives on tiny synthetic files on a chosen mounted filesystem."""
+def replication_self_test(mountpoint,replica_mountpoint=None):
+    """Exercise copy primitives using synthetic files on one or two mounts."""
     observed=replication_mount_observation(mountpoint)
     if observed['mode']!='rw': raise RuntimeError('Replication self-test requires a writable mount; no mounts were changed')
+    replica_observed=None
+    if replica_mountpoint is not None:
+        replica_observed=replication_mount_observation(replica_mountpoint)
+        if replica_observed['mode']!='rw':raise RuntimeError('Replication self-test requires two writable mounts; no mounts were changed')
+        if (observed['device']==replica_observed['device'] or observed['uuid']==replica_observed['uuid'] or
+                Path(mountpoint) in Path(replica_mountpoint).parents or Path(replica_mountpoint) in Path(mountpoint).parents):
+            raise RuntimeError('Replication self-test requires distinct, non-nested filesystems')
     flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
-    mount_fd=os.open(mountpoint,flags); root_fd=None; src_fd=None; dst_fd=None
+    mount_fd=os.open(mountpoint,flags); replica_mount_fd=None; root_fd=None; replica_root_fd=None; src_fd=None; dst_fd=None
     name='.owo-replication-test-'+secrets.token_hex(8)
-    created_files=[]; created_dirs=[]; root_identity=None; root_created=False; leftover=False; success=False; resume_identity=None; selected_identity=[None]
+    created_files=[]; created_dirs=[]; root_identity=None; replica_root_identity=None; root_created=False; replica_root_created=False; leftover=False; success=False; resume_identity=None; selected_identity=[None]
     try:
         info=os.fstat(mount_fd)
         if str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))!=observed['device']:
             raise RuntimeError('Replication self-test denied: selected mount changed')
         expected_mount=replication_fd_mount_id(mount_fd)
+        if replica_observed is not None:
+            replica_mount_fd=os.open(replica_mountpoint,flags)
+            info=os.fstat(replica_mount_fd)
+            if str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))!=replica_observed['device']:
+                raise RuntimeError('Replication self-test denied: replica mount changed')
+            replica_expected_mount=replication_fd_mount_id(replica_mount_fd)
+            if replica_expected_mount==expected_mount:raise RuntimeError('Replication self-test requires distinct filesystem mounts')
         os.mkdir(name,0o700,dir_fd=mount_fd);root_created=True
         root_fd=os.open(name,flags,dir_fd=mount_fd)
         info=os.fstat(root_fd); root_identity=(info.st_dev,info.st_ino)
         if info.st_uid!=os.getuid() or replication_fd_mount_id(root_fd)!=expected_mount:
             raise RuntimeError('Replication self-test denied: temporary directory is unsafe')
-        def make_dir(label):
-            os.mkdir(label,0o700,dir_fd=root_fd)
-            fd=os.open(label,flags,dir_fd=root_fd)
-            value=os.fstat(fd);created_dirs.append((label,(value.st_dev,value.st_ino)))
-            if replication_fd_mount_id(fd)!=expected_mount:
+        if replica_observed is not None:
+            os.mkdir(name,0o700,dir_fd=replica_mount_fd);replica_root_created=True
+            replica_root_fd=os.open(name,flags,dir_fd=replica_mount_fd)
+            info=os.fstat(replica_root_fd);replica_root_identity=(info.st_dev,info.st_ino)
+            if info.st_uid!=os.getuid() or replication_fd_mount_id(replica_root_fd)!=replica_expected_mount:
+                raise RuntimeError('Replication self-test denied: replica temporary directory is unsafe')
+        def make_dir(parent,label,expected):
+            os.mkdir(label,0o700,dir_fd=parent)
+            fd=os.open(label,flags,dir_fd=parent)
+            value=os.fstat(fd);created_dirs.append((parent,label,(value.st_dev,value.st_ino)))
+            if replication_fd_mount_id(fd)!=expected:
                 os.close(fd);raise RuntimeError('Replication self-test denied: nested mount detected')
             return fd
-        src_fd=make_dir('source');dst_fd=make_dir('replica')
+        src_fd=make_dir(root_fd,'source',expected_mount)
+        dst_fd=make_dir(replica_root_fd if replica_root_fd is not None else root_fd,'replica',
+                        replica_expected_mount if replica_root_fd is not None else expected_mount)
         def create(fd,label,data):
             file_fd=os.open(label,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=fd)
             try:
@@ -6214,6 +6236,9 @@ def replication_self_test(mountpoint):
             try:os.stat(unexpected_name,dir_fd=dst_fd,follow_symlinks=False)
             except FileNotFoundError:pass
             else:raise RuntimeError('Replication self-test failed: unexpected destination file')
+        if (replication_mount_observation(mountpoint)!=observed or
+                (replica_observed is not None and replication_mount_observation(replica_mountpoint)!=replica_observed)):
+            raise RuntimeError('Replication self-test failed: mount observation changed during test')
         success=True
     finally:
         if dst_fd is not None and selected_identity[0] is not None:
@@ -6240,15 +6265,23 @@ def replication_self_test(mountpoint):
             except OSError: leftover=True
         if src_fd is not None:os.close(src_fd)
         if dst_fd is not None:os.close(dst_fd)
-        if root_fd is not None:
-            for label,identity in reversed(created_dirs):
-                try:
-                    value=os.stat(label,dir_fd=root_fd,follow_symlinks=False)
-                    if (value.st_dev,value.st_ino)==identity:os.rmdir(label,dir_fd=root_fd)
-                    else:leftover=True
-                except FileNotFoundError:pass
-                except OSError:leftover=True
-            os.close(root_fd)
+        for parent,label,identity in reversed(created_dirs):
+            try:
+                value=os.stat(label,dir_fd=parent,follow_symlinks=False)
+                if (value.st_dev,value.st_ino)==identity:os.rmdir(label,dir_fd=parent)
+                else:leftover=True
+            except FileNotFoundError:pass
+            except OSError:leftover=True
+        if replica_root_fd is not None:os.close(replica_root_fd)
+        if root_fd is not None:os.close(root_fd)
+        if replica_root_created and replica_root_identity is None:leftover=True
+        if replica_root_identity is not None:
+            try:
+                value=os.stat(name,dir_fd=replica_mount_fd,follow_symlinks=False)
+                if (value.st_dev,value.st_ino)==replica_root_identity:os.rmdir(name,dir_fd=replica_mount_fd)
+                else:leftover=True
+            except FileNotFoundError:pass
+            except OSError:leftover=True
         if root_created and root_identity is None: leftover=True
         if root_identity is not None:
             try:
@@ -6257,11 +6290,17 @@ def replication_self_test(mountpoint):
                 else:leftover=True
             except FileNotFoundError:pass
             except OSError:leftover=True
+        if replica_mount_fd is not None:os.close(replica_mount_fd)
         os.close(mount_fd)
-        if leftover: print('[REPLICATION] Self-test could not remove every temporary item; inspect '+str(Path(mountpoint)/name),file=sys.stderr)
+        if leftover:
+            locations=[str(Path(mountpoint)/name)]
+            if replica_mountpoint is not None:locations.append(str(Path(replica_mountpoint)/name))
+            print('[REPLICATION] Self-test could not remove every temporary item; inspect '+', '.join(locations),file=sys.stderr)
     if success:
         print(json.dumps({'result':'passed' if not leftover else 'passed_with_temporary_files_remaining',
                           'filesystem':observed['filesystem'],'temporary_directory':str(Path(mountpoint)/name) if leftover else None,
+                          'replica_filesystem':replica_observed['filesystem'] if replica_observed else None,
+                          'replica_temporary_directory':str(Path(replica_mountpoint)/name) if leftover and replica_mountpoint else None,
                           'partial_resume_test':'passed','snapshot_scope_test':'passed','replication_ready':False,'failover_ready':False,
                           'warning':'Synthetic file test only; no existing user files or software images were copied.'},indent=2))
 
@@ -6654,7 +6693,7 @@ def main():
         if len(sys.argv)!=6: raise RuntimeError('Usage: owo storage adopt compare-images IMAGE1 IMAGE2')
         print(json.dumps(adoption_compare_images(sys.argv[4],sys.argv[5]),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
-        if len(sys.argv)==4 and sys.argv[2]=='self-test': replication_self_test(sys.argv[3]); return
+        if len(sys.argv) in (4,5) and sys.argv[2]=='self-test': replication_self_test(*sys.argv[3:]); return
         if sys.argv[2:]==['jobs']: replication_job_command('jobs'); return
         if len(sys.argv)==4 and sys.argv[2]=='job': replication_job_command('job',sys.argv[3]); return
         if len(sys.argv)==5 and sys.argv[2]=='resume' and sys.argv[4]=='--apply': replication_job_run(job_id=sys.argv[3]); return
@@ -6666,7 +6705,7 @@ def main():
             replication_job_run(source=sys.argv[3],replica=sys.argv[4],selection=sys.argv[5]); return
         if len(sys.argv)==9 and sys.argv[2]=='copy-snapshot' and sys.argv[6]=='--to' and sys.argv[8]=='--apply':
             replication_job_run(source=sys.argv[3],replica=sys.argv[4],selection=sys.argv[5],destination=sys.argv[7]); return
-        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
         else: replication_compare(sys.argv[3],sys.argv[4])
         return
@@ -6783,7 +6822,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
