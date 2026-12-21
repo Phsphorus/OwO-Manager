@@ -5522,6 +5522,101 @@ def image_manifest_command(action,image,manifest):
             'warning':'Byte comparison only. A manifest is not authenticated and cannot prove quiescence, filesystem integrity, or authority. External writes and other namespaces may not be detected.'}
 
 
+IMAGE_SYS_BLOCK=Path('/sys/block')
+
+def image_check_loops(image_stat):
+    """Cross-check sysfs and losetup before checking a detached image."""
+    program=shutil.which('losetup')
+    if not program:raise RuntimeError('Image check requires losetup to inspect attached loop devices')
+    try:
+        names=set()
+        with os.scandir(IMAGE_SYS_BLOCK) as entries:
+            for count,entry in enumerate(entries):
+                if count>=100000:raise ValueError('too many devices')
+                if not re.fullmatch(r'loop[0-9]+',entry.name):continue
+                backing=Path(entry.path)/'loop/backing_file'
+                try:
+                    with backing.open('rb') as stream:raw=stream.read(8193)
+                except FileNotFoundError:continue
+                if not raw:continue
+                if len(raw)>8192:raise ValueError('invalid loop backing information')
+                names.add('/dev/'+entry.name)
+        result=sp.run([program,'--list','--json','--output','NAME,BACK-INO,BACK-MAJ:MIN'],
+                      capture_output=True,text=True,timeout=15,check=False)
+        if result.returncode!=0 or len(result.stdout)>4*1024*1024:raise ValueError('losetup failed')
+        value=json.loads(result.stdout);rows=value.get('loopdevices') if isinstance(value,dict) else None
+        if not isinstance(rows,list):raise ValueError('invalid loop list')
+        listed=set();matches=[]
+        for row in rows:
+            if not isinstance(row,dict):raise ValueError('invalid loop row')
+            name=row.get('name');inode=row.get('back-ino');device=row.get('back-maj:min')
+            if (not isinstance(name,str) or not re.fullmatch(r'/dev/loop[0-9]+',name) or name in listed or
+                    type(inode) not in (int,str) or not str(inode).isdigit() or int(inode)<=0 or
+                    not isinstance(device,str) or not re.fullmatch(r'[0-9]+:[0-9]+',device)):
+                raise ValueError('incomplete loop identity')
+            listed.add(name)
+            if int(inode)==image_stat.st_ino and device==str(os.major(image_stat.st_dev))+':'+str(os.minor(image_stat.st_dev)):
+                matches.append(name)
+        if listed!=names:raise ValueError('loop observations differ')
+        if matches:raise RuntimeError('Image check denied: image is attached to '+', '.join(matches)+'; detach it before checking')
+    except RuntimeError:raise
+    except (OSError,ValueError,TypeError,UnicodeError,sp.TimeoutExpired) as exc:
+        raise RuntimeError('Cannot reliably inspect loop devices; image check cannot be trusted') from exc
+
+
+def image_check(image):
+    """Check an offline ext4 image with e2fsck's non-writing mode."""
+    image_manifest_path(image)
+    fsck=shutil.which('e2fsck');blkid=shutil.which('blkid')
+    if not fsck or not blkid:raise RuntimeError('Image check requires host e2fsck and blkid')
+    fd=None;process=None
+    try:
+        fd=os.open(image,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        before=os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):raise RuntimeError('Image check accepts a regular image file only')
+        mount_id=replication_fd_mount_id(fd)
+        image_check_loops(before)
+        path='/proc/self/fd/'+str(fd)
+        probe=sp.run([blkid,'-p','-o','export','--',path],pass_fds=(fd,),capture_output=True,text=True,timeout=15,check=False)
+        if probe.returncode!=0 or len(probe.stdout)>65536:raise RuntimeError('Cannot identify the selected image filesystem')
+        fields={}
+        for line in probe.stdout.splitlines():
+            key,sep,value=line.partition('=')
+            if not sep or not re.fullmatch(r'[A-Z0-9_]+',key) or key in fields:raise RuntimeError('Unexpected filesystem probe output')
+            fields[key]=value
+        if fields.get('TYPE')!='ext4':raise RuntimeError('Image check supports ext4 images only')
+        uuid=fields.get('UUID')
+        if uuid is not None and not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',uuid):raise RuntimeError('Unexpected filesystem UUID')
+        # Recheck immediately before execution; no lock can fence unrelated programs.
+        image_check_loops(before)
+        print('[STORAGE] Checking the detached ext4 image read-only; no repairs will be made.',file=sys.stderr,flush=True)
+        with progress('Check image filesystem'):
+            process=sp.Popen([fsck,'-f','-n',path],pass_fds=(fd,),stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT)
+            while True:
+                chunk=process.stdout.read(4096)
+                if not chunk:break
+                print(chunk.decode('utf-8',errors='replace'),end='',file=sys.stderr,flush=True)
+            rc=process.wait();process=None
+        after=os.fstat(fd);named=os.stat(image,follow_symlinks=False)
+        fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if (fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named) or
+                replication_fd_mount_id(fd)!=mount_id or os.path.realpath(image)!=image):
+            raise RuntimeError('Image or mount changed during filesystem check; result discarded')
+        image_check_loops(before)
+        status='clean' if rc==0 else 'issues_found' if rc>0 and rc&4 and not rc&(8|16|32|128) else 'check_failed'
+        return {'result':status,'filesystem':'ext4','filesystem_uuid':uuid,'e2fsck_exit_code':rc,
+                'image':image,'repairs_made':False,
+                'warning':'Read-only check only; journal replay and repairs are not performed. Loop checks are observations, not a lock; external writes or other storage mechanisms may evade detection. This does not select an authoritative image or activate it.'}
+    except (OSError,sp.TimeoutExpired,UnicodeError) as exc:
+        raise RuntimeError('Could not complete the image filesystem check') from exc
+    finally:
+        if process is not None:
+            process.terminate()
+            try:process.wait(timeout=5)
+            except sp.TimeoutExpired:process.kill();process.wait()
+        if fd is not None:os.close(fd)
+
+
 def adoption_host_recovery_inventory():
     """Report local journal status without writing, locking, retrying or repairing."""
     result={'growth':{'status':'unavailable'},'transactions':{'status':'unavailable'},
@@ -7200,6 +7295,11 @@ def main():
         if len(sys.argv)!=6 or sys.argv[3] not in ('create','verify'):
             raise RuntimeError('Usage: owo storage image-manifest create|verify IMAGE MANIFEST')
         print(json.dumps(image_manifest_command(sys.argv[3],sys.argv[4],sys.argv[5]),indent=2));return
+    if len(sys.argv)>2 and sys.argv[1:3]==['storage','image-check']:
+        if len(sys.argv)!=4:raise RuntimeError('Usage: owo storage image-check IMAGE')
+        report=image_check(sys.argv[3]);print(json.dumps(report,indent=2))
+        if report['result']!='clean':raise RuntimeError('Image filesystem check did not pass; review the output')
+        return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
         if len(sys.argv) in (4,5) and sys.argv[2]=='self-test': replication_self_test(*sys.argv[3:]); return
         if sys.argv[2:]==['jobs']: replication_job_command('jobs'); return
@@ -7343,7 +7443,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
