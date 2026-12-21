@@ -202,7 +202,7 @@ class ReplicationJobTests(unittest.TestCase):
                     M['replication_job_run'](str(self.src),str(self.dst))
             finally:os._exit(78)
         _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
-        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],4)
+        row=self.job_rows()[0];self.assertEqual(row['state'],'running');self.assertEqual(row['version'],5)
         self.assertEqual(len(row['temporary_files']),1)
         entry=row['temporary_files'][0];temporary=self.dst.joinpath(*entry['directory'],entry['name'])
         self.assertTrue(temporary.is_file());self.assertEqual(temporary.stat().st_ino,entry['inode'])
@@ -227,7 +227,7 @@ class ReplicationJobTests(unittest.TestCase):
         row=self.job_rows()[0];path=self.state/'replication-jobs'/row['id']/'gate.json'
         row['version']=1;row.pop('temporary_files');row.pop('scope');path.write_text(json.dumps(row))
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
-        result=self.job_rows()[0];self.assertEqual(result['version'],4);self.assertEqual(result['temporary_files'],[])
+        result=self.job_rows()[0];self.assertEqual(result['version'],5);self.assertEqual(result['temporary_files'],[])
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
     def test_changed_partial_prefix_stops_without_deleting_or_publishing(self):
@@ -298,7 +298,7 @@ class ReplicationJobTests(unittest.TestCase):
         (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
         result=self.job_rows()[0]
-        self.assertEqual(result['version'],4);self.assertEqual(len(result['temporary_files']),1)
+        self.assertEqual(result['version'],5);self.assertEqual(len(result['temporary_files']),1)
         self.assertEqual(temp.read_bytes(),before);self.assertEqual((self.dst/'new.txt').read_bytes(),b'A'*(2*1024*1024)+b'end')
 
     @unittest.skipUnless(hasattr(os,'fork'),'requires POSIX fork')
@@ -373,10 +373,30 @@ class ReplicationJobTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
             M['replication_job_run'](str(self.src),str(self.dst),selection='snapshots/software.img')
         result=self.job_rows()[0]
-        self.assertEqual(result['scope'],{'kind':'snapshot','path':['snapshots','software.img']})
+        self.assertEqual(result['scope'],{'kind':'snapshot','path':['snapshots','software.img'],'destination':['snapshots','software.img']})
         self.assertEqual((self.dst/'snapshots/software.img').read_bytes(),data)
         self.assertFalse((self.dst/'snapshots/other.img').exists());self.assertFalse((self.dst/'new.txt').exists())
         self.assertFalse((self.dst/'Software.img').exists())
+
+    def test_snapshot_can_stage_at_new_path_without_replacing_existing_image(self):
+        (self.src/'snapshots').mkdir();(self.src/'snapshots/software.img').write_bytes(b'new snapshot')
+        (self.dst/'snapshots').mkdir();(self.dst/'snapshots/software.img').write_bytes(b'old replica')
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst),selection='snapshots/software.img',destination='.owo-staging/new.img')
+        row=self.job_rows()[0]
+        self.assertEqual(row['scope']['destination'],['.owo-staging','new.img'])
+        self.assertEqual((self.dst/'.owo-staging/new.img').read_bytes(),b'new snapshot')
+        self.assertEqual((self.dst/'snapshots/software.img').read_bytes(),b'old replica')
+        self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_snapshot_destination_rejects_traversal_symlinks_and_existing_file(self):
+        (self.src/'snapshot.img').write_bytes(b'data')
+        outside=self.root/'outside';outside.mkdir();(self.dst/'alias').symlink_to(outside,target_is_directory=True)
+        for destination in ('../outside/new.img','/tmp/other','alias/new.img','existing.txt'):
+            with self.subTest(destination=destination),self.assertRaises(RuntimeError):
+                M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',destination=destination)
+        self.assertEqual(self.job_rows(),[]);self.assertEqual(list(outside.iterdir()),[])
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'keep this')
 
     def test_snapshot_rejects_active_image_aliases_and_existing_destination(self):
         (self.src/'alias.img').hardlink_to(self.image)
@@ -402,13 +422,14 @@ class ReplicationJobTests(unittest.TestCase):
                 return count
             try:
                 with mock.patch.object(os,'write',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
-                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',destination='.owo-staging/staged.img')
             finally:os._exit(78)
         _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
         row=self.job_rows()[0];self.assertEqual(row['scope']['kind'],'snapshot')
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
         result=self.job_rows()[0]
-        self.assertEqual((self.dst/'snapshot.img').read_bytes(),content)
+        self.assertEqual((self.dst/'.owo-staging/staged.img').read_bytes(),content)
+        self.assertFalse((self.dst/'snapshot.img').exists())
         self.assertGreater(result['statistics']['resumed_bytes'],0)
         self.assertFalse((self.dst/'new.txt').exists())
 
@@ -420,14 +441,14 @@ class ReplicationJobTests(unittest.TestCase):
             old_link=os.link
             def crash(source,destination,*args,**kwargs):
                 result=old_link(source,destination,*args,**kwargs)
-                if destination=='snapshot.img':os._exit(77)
+                if destination=='staged.img':os._exit(77)
                 return result
             try:
                 with mock.patch.object(os,'link',side_effect=crash),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
-                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+                    M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img',destination='.stage/staged.img')
             finally:os._exit(78)
         _,status=os.waitpid(pid,0);self.assertEqual(os.waitstatus_to_exitcode(status),77)
-        row=self.job_rows()[0];published=self.dst/'snapshot.img';inode=published.stat().st_ino
+        row=self.job_rows()[0];published=self.dst/'.stage/staged.img';inode=published.stat().st_ino
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
         result=self.job_rows()[0]
         self.assertEqual(result['state'],'partial_complete');self.assertEqual(published.stat().st_ino,inode)
@@ -459,5 +480,16 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertNotIn('snapshot_copy_complete',output.getvalue())
         self.assertEqual((self.dst/'snapshot.img').read_bytes(),b'known data')
         self.assertEqual(self.job_rows()[0]['state'],'failed')
+
+    def test_version_four_snapshot_resumes_at_original_path(self):
+        import json
+        (self.src/'snapshot.img').write_bytes(b'known data')
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst),selection='snapshot.img')
+        row=self.job_rows()[0];row['version']=4;row['scope'].pop('destination')
+        (self.state/'replication-jobs'/row['id']/'gate.json').write_text(json.dumps(row))
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual((self.dst/'snapshot.img').read_bytes(),b'known data')
+        self.assertEqual(self.job_rows()[0]['scope']['destination'],['snapshot.img'])
 
 if __name__=='__main__':unittest.main()

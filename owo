@@ -5380,13 +5380,14 @@ def replication_dest_directory(root_fd,parts,mount_id):
 
 
 
-def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,source_id,replica_id,report=None,progress_hook=None):
+def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,source_id,replica_id,report=None,progress_hook=None,destination_name=None):
     """Compare regular files by checksum while verifying their open identities."""
     fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
     sfd=None;dfd=None
     try:
         flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK
-        sfd=os.open(name,flags,dir_fd=src_dir);dfd=os.open(name,flags,dir_fd=dst_dir)
+        dname=name if destination_name is None else destination_name
+        sfd=os.open(name,flags,dir_fd=src_dir);dfd=os.open(dname,flags,dir_fd=dst_dir)
         src=os.fstat(sfd);dst=os.fstat(dfd)
         if (not stat.S_ISREG(src.st_mode) or not stat.S_ISREG(dst.st_mode) or
                 fingerprint(source_stat)!=fingerprint(src) or fingerprint(target_stat)!=fingerprint(dst) or
@@ -5409,7 +5410,7 @@ def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,so
             matches=digest(sfd,src.st_size)==digest(dfd,dst.st_size)
         src_after=os.fstat(sfd);dst_after=os.fstat(dfd)
         named_src=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
-        named_dst=os.stat(name,dir_fd=dst_dir,follow_symlinks=False)
+        named_dst=os.stat(dname,dir_fd=dst_dir,follow_symlinks=False)
         if (fingerprint(src)!=fingerprint(src_after) or fingerprint(src_after)!=fingerprint(named_src) or
                 fingerprint(dst)!=fingerprint(dst_after) or fingerprint(dst_after)!=fingerprint(named_dst)):
             raise RuntimeError('Replication stopped: an existing file changed during verification')
@@ -5419,7 +5420,7 @@ def replication_compare_existing(src_dir,dst_dir,name,source_stat,target_stat,so
         if dfd is not None:os.close(dfd)
 
 
-def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3,announce_conflicts=True,progress_hook=None,temporary_hook=None,selection=None):
+def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3,announce_conflicts=True,progress_hook=None,temporary_hook=None,selection=None,destination=None):
     """Copy new regular files only. Descriptor-based; no existing file is replaced."""
     source_id=replication_fd_mount_id(source_fd); replica_id=replication_fd_mount_id(replica_fd)
     fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
@@ -5438,12 +5439,14 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
             if tuple(selection[:len(parts)])!=parts or len(parts)>=len(selection):
                 dirs[:]=[];continue
             if len(parts)<len(selection)-1:
-                dirs[:]=[name for name in dirs if name==selection[len(parts)]];files=[]
+                dirs[:]=[name for name in dirs if name==selection[len(parts)]];continue
             else:
                 dirs[:]=[];files=[name for name in files if name==selection[-1]]
-        target=replication_dest_directory(replica_fd,parts,replica_id)
+        target_parts=tuple(destination[:-1]) if selection is not None and destination is not None else parts
+        target=replication_dest_directory(replica_fd,target_parts,replica_id)
         try:
             for name in files:
+                target_name=destination[-1] if selection is not None and destination is not None else name
                 if progress_hook is not None:
                     report.update(inflight_total_bytes=0,inflight_copy_bytes=0,inflight_verify_bytes=0,inflight_compare_bytes=0)
                 if name in ('.','..') or '/' in name or '\x00' in name:
@@ -5456,13 +5459,13 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                 if (st.st_dev,st.st_ino)==image_identity:
                     if selection is not None:raise RuntimeError('Snapshot copy denied: selected file is the active software image')
                     report['active_image_skipped']+=1;continue
-                try: dest_stat=os.stat(name,dir_fd=target,follow_symlinks=False)
+                try: dest_stat=os.stat(target_name,dir_fd=target,follow_symlinks=False)
                 except FileNotFoundError: pass
                 else:
                     if selection is not None:
                         source_info={'name':name,'device':st.st_dev,'inode':st.st_ino,'size':st.st_size,
                                      'mtime_ns':st.st_mtime_ns,'ctime_ns':st.st_ctime_ns}
-                        known=temporary_hook('lookup',{'directory':list(parts),'source':source_info}) if temporary_hook is not None else None
+                        known=temporary_hook('lookup',{'directory':list(target_parts),'source':source_info}) if temporary_hook is not None else None
                         if known is not None and stat.S_ISREG(dest_stat.st_mode):
                             try:temp_stat=os.stat(known['name'],dir_fd=target,follow_symlinks=False)
                             except FileNotFoundError:temp_stat=None
@@ -5470,7 +5473,7 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                                     temp_stat.st_uid==known['owner'] and
                                     (temp_stat.st_dev,temp_stat.st_ino)==(known['device'],known['inode']) and
                                     (dest_stat.st_dev,dest_stat.st_ino)==(known['device'],known['inode']) and
-                                    replication_compare_existing(src_dir,target,name,st,dest_stat,source_id,replica_id,report,progress_hook)):
+                                    replication_compare_existing(src_dir,target,name,st,dest_stat,source_id,replica_id,report,progress_hook,destination_name=target_name)):
                                 report['existing_matching']+=1;continue
                         raise RuntimeError('Snapshot copy denied: destination already exists; inspect the job and preserve it')
                     if not stat.S_ISREG(dest_stat.st_mode):
@@ -5494,7 +5497,7 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                     source_info={'name':name,'device':before.st_dev,'inode':before.st_ino,'size':before.st_size,
                                  'mtime_ns':before.st_mtime_ns,'ctime_ns':before.st_ctime_ns}
                     if temporary_hook is not None:
-                        temporary_record=temporary_hook('lookup',{'directory':list(parts),'source':source_info})
+                        temporary_record=temporary_hook('lookup',{'directory':list(target_parts),'source':source_info})
                     digest=hashlib.sha256(); copied=0
                     if temporary_record is not None:
                         temporary=temporary_record['name']
@@ -5536,7 +5539,7 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                         created_here=True
                         if temporary_hook is not None:
                             info=os.fstat(tfd)
-                            temporary_record={'directory':list(parts),'name':temporary,'device':info.st_dev,'inode':info.st_ino,
+                            temporary_record={'directory':list(target_parts),'name':temporary,'device':info.st_dev,'inode':info.st_ino,
                                               'owner':info.st_uid,'source':source_info}
                             os.fsync(target)
                             temporary_hook('created',temporary_record);journaled=True
@@ -5577,12 +5580,12 @@ def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_fre
                             replication_fd_mount_id(target)!=replica_id):
                         raise RuntimeError('Replication stopped: source, temporary file or mount changed during verification')
                     try:
-                        os.link('/proc/self/fd/'+str(tfd),name,dst_dir_fd=target,follow_symlinks=True)
+                        os.link('/proc/self/fd/'+str(tfd),target_name,dst_dir_fd=target,follow_symlinks=True)
                     except FileExistsError:
                         if selection is not None:raise RuntimeError('Snapshot copy stopped: destination appeared during copying; inspect the job')
                         report['existing_skipped_unverified']+=1
                     else:
-                        published=os.stat(name,dir_fd=target,follow_symlinks=False);current=os.fstat(tfd)
+                        published=os.stat(target_name,dir_fd=target,follow_symlinks=False);current=os.fstat(tfd)
                         source_after_publish=os.fstat(sfd);source_name_after_publish=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
                         content_id=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
                         if (not stat.S_ISREG(published.st_mode) or content_id(temp_after)!=content_id(current) or
@@ -5626,7 +5629,7 @@ def replication_copy_result(report,selection):
                        'Existing differences were preserved; unsupported entries and the live image were skipped. Checks do not cover all metadata or establish a consistent snapshot.')}
 
 
-def replication_copy_missing(source,replica,expected=None,progress_hook=None,temporary_hook=None,selection=None,defer_output=False):
+def replication_copy_missing(source,replica,expected=None,progress_hook=None,temporary_hook=None,selection=None,destination=None,defer_output=False):
     """Perform an explicitly requested, non-overwriting partial bulk copy."""
     before=replication_inspect(source,replica)
     if expected is not None and replication_job_identity(before)!=expected:
@@ -5656,7 +5659,7 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
         print('[REPLICATION] Copying missing regular files and comparing existing files; existing files are not replaced.',file=sys.stderr,flush=True)
         print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
         with progress('Copy and verify new replica files'):
-            replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report,progress_hook=progress_hook,temporary_hook=temporary_hook,selection=selection)
+            replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report,progress_hook=progress_hook,temporary_hook=temporary_hook,selection=selection,destination=destination)
         after=replication_inspect(source,replica)
         if (after['source']!=before['source'] or after['replica']!=before['replica'] or
                 after['active_software_image']!=image or replication_nested_mounts((source,replica))):
@@ -5778,22 +5781,23 @@ def replication_self_test(mountpoint):
         selected={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'existing_matching':0,'existing_differing':0,
                   'active_image_skipped':0,'unsupported_skipped':0}
         replication_copy_tree(src_fd,dst_fd,(image.st_dev,image.st_ino),selected,minimum_free=0,announce_conflicts=False,
-                              temporary_hook=selected_event,selection=['selected.test'])
-        selected_fd=os.open('selected.test',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dst_fd)
+                              temporary_hook=selected_event,selection=['selected.test'],destination=['staged.test'])
+        selected_fd=os.open('staged.test',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dst_fd)
         try:
             value=os.fstat(selected_fd)
             if ((value.st_dev,value.st_ino)!=selected_identity[0] or os.read(selected_fd,1024)!=b'selected snapshot' or
                     selected['copied_files']!=1):raise RuntimeError('Replication self-test failed: selected snapshot copy')
         finally:os.close(selected_fd)
-        try:os.stat('excluded.test',dir_fd=dst_fd,follow_symlinks=False)
-        except FileNotFoundError:pass
-        else:raise RuntimeError('Replication self-test failed: copied an unselected file')
+        for unexpected_name in ('excluded.test','selected.test'):
+            try:os.stat(unexpected_name,dir_fd=dst_fd,follow_symlinks=False)
+            except FileNotFoundError:pass
+            else:raise RuntimeError('Replication self-test failed: unexpected destination file')
         success=True
     finally:
         if dst_fd is not None and selected_identity[0] is not None:
             try:
-                info=os.stat('selected.test',dir_fd=dst_fd,follow_symlinks=False)
-                if (info.st_dev,info.st_ino)==selected_identity[0]:created_files.append((dst_fd,'selected.test',selected_identity[0]))
+                info=os.stat('staged.test',dir_fd=dst_fd,follow_symlinks=False)
+                if (info.st_dev,info.st_ino)==selected_identity[0]:created_files.append((dst_fd,'staged.test',selected_identity[0]))
                 else:leftover=True
             except FileNotFoundError:pass
             except OSError:leftover=True
@@ -5911,8 +5915,8 @@ def replication_job_parse(data,job_id):
     try:
         value=json.loads(data,object_pairs_hook=unique)
         keys={'version','id','state','attempt','identity','statistics','error','updated'}
-        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2,3,4) or
-                set(value)!=(keys if value['version']==1 else keys|({'temporary_files','scope'} if value['version']==4 else {'temporary_files'})) or
+        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2,3,4,5) or
+                set(value)!=(keys if value['version']==1 else keys|({'temporary_files','scope'} if value['version']>=4 else {'temporary_files'})) or
                 value['id']!=job_id or value['state'] not in ('running','failed','partial_complete','abandoned') or
                 type(value['attempt']) is not int or not 1<=value['attempt']<=10000 or
                 not isinstance(value['identity'],dict) or set(value['identity'])!={'source','replica','active_software_image'} or
@@ -5924,14 +5928,21 @@ def replication_job_parse(data,job_id):
             mount=value['identity'][key].get('mountpoint')
             if not isinstance(mount,str) or not mount.startswith('/') or os.path.normpath(mount)!=mount:
                 raise ValueError('invalid mountpoint')
-        if value['version']==4:
+        if value['version']>=4:
             scope=value['scope']
-            if (not isinstance(scope,dict) or set(scope)!={'kind','path'} or scope['kind'] not in ('tree','snapshot') or
+            scope_keys={'kind','path','destination'} if value['version']>=5 else {'kind','path'}
+            if (not isinstance(scope,dict) or set(scope)!=scope_keys or scope['kind'] not in ('tree','snapshot') or
                     not isinstance(scope['path'],list) or len(scope['path'])>256 or
                     not all(isinstance(part,str) and part not in ('','.','..') and '/' not in part and '\x00' not in part for part in scope['path']) or
                     (scope['kind']=='tree' and scope['path']) or (scope['kind']=='snapshot' and not scope['path'])):
                 raise ValueError('invalid copy scope')
-        if value['version'] in (2,3,4):
+            if value['version']>=5:
+                dest=scope['destination']
+                if (not isinstance(dest,list) or len(dest)>256 or
+                        not all(isinstance(part,str) and part not in ('','.','..') and '/' not in part and '\x00' not in part for part in dest) or
+                        (scope['kind']=='tree' and dest) or (scope['kind']=='snapshot' and not dest)):
+                    raise ValueError('invalid copy destination')
+        if value['version'] in (2,3,4,5):
             temp=value['temporary_files']
             if not isinstance(temp,list) or len(temp)>64:raise ValueError('invalid temporary file inventory')
             seen=set()
@@ -6051,7 +6062,16 @@ def replication_job_entries(jobs):
     return sorted(result,key=lambda row:(row['updated'],row['id']))
 
 
-def replication_job_run(source=None,replica=None,job_id=None,selection=None):
+def replication_relative_parts(value):
+    if (not isinstance(value,str) or not value or value.startswith('/') or '\x00' in value or
+            os.path.normpath(value)!=value or len(value)>4096):
+        raise RuntimeError('Snapshot copy requires normalized relative file paths')
+    parts=Path(value).parts
+    if not parts or len(parts)>256 or any(part in ('','.','..') for part in parts):raise RuntimeError('Invalid snapshot path')
+    return parts
+
+
+def replication_job_run(source=None,replica=None,job_id=None,selection=None,destination=None):
     with replication_jobs_locked(create=job_id is None) as jobs:
         growth=load_growth_record()
         if growth and growth['state']=='pending':
@@ -6059,12 +6079,11 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None):
         records=replication_job_entries(jobs)
         if job_id is None:
             if selection is not None:
-                if (not isinstance(selection,str) or not selection or selection.startswith('/') or '\x00' in selection or
-                        os.path.normpath(selection)!=selection or len(selection)>4096):
-                    raise RuntimeError('Snapshot copy requires a normalized relative file path')
-                parts=Path(selection).parts
-                if not parts or any(part in ('','.','..') for part in parts):raise RuntimeError('Invalid snapshot path')
-            else:parts=()
+                parts=replication_relative_parts(selection)
+                dest_parts=replication_relative_parts(destination) if destination is not None else parts
+            else:
+                if destination is not None:raise RuntimeError('A snapshot source is required for a destination')
+                parts=();dest_parts=()
             unresolved=[row['id'] for row in records if row['state'] in ('running','failed')]
             if unresolved:raise RuntimeError('Unresolved replication job(s): '+', '.join(unresolved)+'; inspect or resume before starting another')
             observed=replication_inspect(source,replica)
@@ -6078,22 +6097,22 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None):
             if replication_nested_mounts((source,replica)):
                 raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
             if parts:
-                candidate=Path(source).joinpath(*parts);destination=Path(replica).joinpath(*parts)
+                candidate=Path(source).joinpath(*parts);target_path=Path(replica).joinpath(*dest_parts)
                 try:
-                    if os.path.realpath(candidate)!=str(candidate) or os.path.realpath(destination.parent)!=str(destination.parent):
+                    if os.path.realpath(candidate)!=str(candidate) or os.path.realpath(target_path.parent)!=str(target_path.parent):
                         raise ValueError('symlink path')
                     info=candidate.lstat();active=os.stat(image['backing_file'],follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):raise ValueError('not regular')
                     if (info.st_dev,info.st_ino)==(active.st_dev,active.st_ino):
                         raise RuntimeError('Snapshot copy denied: selected file is the active software image')
-                    if os.path.lexists(destination):raise RuntimeError('Snapshot copy denied: destination already exists')
+                    if os.path.lexists(target_path):raise RuntimeError('Snapshot copy denied: destination already exists')
                 except (OSError,ValueError) as exc:
                     raise RuntimeError('Snapshot copy denied: selected path is unavailable or unsafe') from exc
             job_id=secrets.token_hex(8)
             with replication_job_record(jobs,job_id,create=True) as state:
-                record={'version':4,'id':job_id,'state':'running','attempt':1,'identity':identity,
+                record={'version':5,'id':job_id,'state':'running','attempt':1,'identity':identity,
                         'statistics':{},'error':'','updated':'','temporary_files':[],
-                        'scope':{'kind':'snapshot' if parts else 'tree','path':list(parts)}}
+                        'scope':{'kind':'snapshot' if parts else 'tree','path':list(parts),'destination':list(dest_parts)}}
                 replication_job_write(state,record)
         with replication_job_record(jobs,job_id) as state:
             record=replication_job_read(state,job_id)
@@ -6104,9 +6123,11 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None):
                 if current!=record['identity']:raise RuntimeError('Replication denied: saved source, replica or image identity changed')
                 record['attempt']+=1;record['state']='running';record['statistics']={};record['error']=''
                 replication_job_write(state,record)
-            if record['version'] in (1,2,3):
+            if record['version'] in (1,2,3,4):
                 if record['version']==1:record['temporary_files']=[]
-                record['version']=4;record['scope']={'kind':'tree','path':[]};replication_job_write(state,record)
+                if record['version']<4:record['scope']={'kind':'tree','path':[]}
+                record['scope']['destination']=list(record['scope']['path'])
+                record['version']=5;replication_job_write(state,record)
             print('[REPLICATION] Job '+job_id+'; inspect with owo replication job '+job_id,flush=True)
             last=[time.monotonic()]
             def checkpoint(report):
@@ -6134,6 +6155,7 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None):
                 options={'expected':record['identity'],'progress_hook':checkpoint,'temporary_hook':temporary_event,'defer_output':True}
                 if record['scope']['kind']=='snapshot':
                     options['selection']=record['scope']['path']
+                    options['destination']=record['scope']['destination']
                     print('[REPLICATION] Copying only the selected snapshot; consistency and authority are not verified.',file=sys.stderr,flush=True)
                 result=replication_copy_missing(source,replica,**options)
                 record['statistics']=dict(result);record['state']='partial_complete';record['error']=''
@@ -6203,7 +6225,9 @@ def main():
             replication_job_run(source=sys.argv[3],replica=sys.argv[4]); return
         if len(sys.argv)==7 and sys.argv[2]=='copy-snapshot' and sys.argv[6]=='--apply':
             replication_job_run(source=sys.argv[3],replica=sys.argv[4],selection=sys.argv[5]); return
-        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
+        if len(sys.argv)==9 and sys.argv[2]=='copy-snapshot' and sys.argv[6]=='--to' and sys.argv[8]=='--apply':
+            replication_job_run(source=sys.argv[3],replica=sys.argv[4],selection=sys.argv[5],destination=sys.argv[7]); return
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
         else: replication_compare(sys.argv[3],sys.argv[4])
         return
@@ -6305,7 +6329,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

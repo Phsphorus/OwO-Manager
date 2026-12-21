@@ -211,6 +211,17 @@ class CopyMissingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
         fn.assert_not_called()
 
+    def test_snapshot_command_passes_explicit_destination_and_requires_apply(self):
+        import sys
+        ns=M['main'].__globals__;fn=mock.Mock()
+        argv=['owo','replication','copy-snapshot','/source','/replica','snap/input.img','--to','stage/output.img','--apply']
+        with mock.patch.object(sys,'argv',argv),mock.patch.dict(ns,{'replication_job_run':fn}):M['main']()
+        fn.assert_called_once_with(source='/source',replica='/replica',selection='snap/input.img',destination='stage/output.img')
+        fn.reset_mock()
+        with mock.patch.object(sys,'argv',argv[:-1]),mock.patch.dict(ns,{'replication_job_run':fn}):
+            with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+        fn.assert_not_called()
+
     def test_no_space_does_not_publish_or_modify_existing_files(self):
         with self.assertRaisesRegex(RuntimeError,'insufficient replica space'):
             M['replication_copy_tree'](self.sfd,self.dfd,self.identity,self.report,minimum_free=10**30)
