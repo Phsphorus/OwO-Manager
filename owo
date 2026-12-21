@@ -4581,8 +4581,26 @@ def replication_compare(source,replica):
     argv=[program,'--dry-run','--recursive','--links','--checksum','--delete',
           '--one-file-system','--itemize-changes','--out-format=%i %n%L',
           '--exclude=/'+relative,'--',source+'/',replica+'/']
-    result=sp.run(argv,check=False)
-    if result.returncode!=0: raise RuntimeError('Comparison failed (rsync exit '+str(result.returncode)+'); results are incomplete')
+    # Prefix every stdout line: rsync otherwise prints '*deleting' in a dry run.
+    # Stream rather than buffering a potentially huge inventory in memory.
+    process=sp.Popen(argv,stdout=sp.PIPE,text=True,errors='backslashreplace',bufsize=1)
+    try:
+        for line in process.stdout:
+            if line.startswith('*deleting'):
+                print('PREVIEW: WOULD DELETE '+line[len('*deleting'):].lstrip(),end='')
+            else:
+                print('PREVIEW: WOULD CHANGE '+line,end='')
+        code=process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try: process.wait(timeout=5)
+            except sp.TimeoutExpired:
+                process.kill(); process.wait()
+        raise
+    finally:
+        process.stdout.close()
+    if code!=0: raise RuntimeError('Comparison failed (rsync exit '+str(code)+'); results are incomplete')
     after=replication_inspect(source,replica)
     if (after['source']!=before['source'] or after['replica']!=before['replica'] or
             after['active_software_image']!=image or replication_nested_mounts(roots)):

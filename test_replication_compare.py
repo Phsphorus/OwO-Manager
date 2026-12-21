@@ -15,15 +15,21 @@ INVENTORY={'source':{'uuid':'A','mode':'rw'},'replica':{'uuid':'B','mode':'ro'},
 
 class ComparisonTests(unittest.TestCase):
     def run_compare(self,inventory=None,nested=(),exit_code=0,after=None):
-        fake_run=mock.Mock(return_value=mock.Mock(returncode=exit_code))
+        child=mock.Mock()
+        child.stdout=io.StringIO('*deleting   old/file.txt\n>f+++++++++ new/file.txt\n')
+        child.wait.return_value=exit_code
+        fake_run=mock.Mock(return_value=child)
         inspect=mock.Mock(side_effect=[inventory or INVENTORY,after or inventory or INVENTORY])
         ns=M['replication_compare'].__globals__
-        with mock.patch.dict(ns,{'replication_inspect':inspect,'replication_nested_mounts':lambda roots:list(nested)}), mock.patch.object(M['shutil'],'which',return_value='/usr/bin/rsync'), mock.patch.object(M['sp'],'run',fake_run), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.dict(ns,{'replication_inspect':inspect,'replication_nested_mounts':lambda roots:list(nested)}), mock.patch.object(M['shutil'],'which',return_value='/usr/bin/rsync'), mock.patch.object(M['sp'],'Popen',fake_run), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
             M['replication_compare'](SRC,DST)
+        fake_run.output=output.getvalue()
         return fake_run
 
     def test_command_is_always_dry_run_and_excludes_active_image(self):
         run=self.run_compare(); args=run.call_args.args[0]
+        self.assertIn('PREVIEW: WOULD DELETE old/file.txt',run.output)
+        self.assertIn('PREVIEW: WOULD CHANGE >f+++++++++ new/file.txt',run.output)
         self.assertIn('--dry-run',args);self.assertIn('--checksum',args)
         self.assertIn('--delete',args);self.assertIn('--one-file-system',args)
         self.assertIn('--exclude=/db/Software/Software/Linux/Software.img',args)
