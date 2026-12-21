@@ -4610,6 +4610,85 @@ def replication_compare(source,replica):
 
 
 
+
+def adoption_probe_image(candidate):
+    """Probe a regular file read-only by fd; a signature is not integrity proof."""
+    program=shutil.which('blkid')
+    if not program: return {'status':'unavailable','reason':'Host blkid is not installed'}
+    fd=None
+    try:
+        fd=os.open(candidate,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK)
+        before=os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode): raise ValueError('not regular')
+        try:
+            result=sp.run([program,'-p','-o','export','--','/proc/self/fd/'+str(fd)],
+                          pass_fds=(fd,),capture_output=True,text=True,timeout=15,check=False)
+        except (OSError,sp.TimeoutExpired,UnicodeError):
+            return {'status':'unavailable','reason':'Filesystem probe failed or timed out'}
+        after=os.fstat(fd)
+        named=os.stat(candidate,follow_symlinks=False)
+        signature=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if signature(before)!=signature(after) or signature(after)!=signature(named):
+            return {'status':'unavailable','reason':'Image changed during the read-only probe'}
+        if result.returncode==2: return {'status':'unrecognized','reason':'No filesystem signature recognized'}
+        if result.returncode!=0 or len(result.stdout)>65536:
+            return {'status':'unavailable','reason':'Filesystem probe returned an error'}
+        fields={}
+        for line in result.stdout.splitlines():
+            key,sep,value=line.partition('=')
+            if not sep or not re.fullmatch(r'[A-Z0-9_]+',key) or key in fields:
+                raise ValueError('invalid probe output')
+            fields[key]=value
+        fs=fields.get('TYPE'); uuid=fields.get('UUID')
+        if not isinstance(fs,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',fs):
+            raise ValueError('missing filesystem type')
+        if uuid is not None and not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',uuid):
+            raise ValueError('invalid filesystem UUID')
+        return {'status':'observed','filesystem':fs,'uuid':uuid,
+                'limitations':['Signature only; does not prove filesystem integrity or identify the authoritative copy.',
+                               'A live copy may be inconsistent even when the signature is readable.']}
+    except (OSError,ValueError,TypeError):
+        return {'status':'unavailable','reason':'Image cannot be safely opened or probe output is invalid'}
+    finally:
+        if fd is not None: os.close(fd)
+
+
+def adoption_host_recovery_inventory():
+    """Report local journal status without writing, locking, retrying or repairing."""
+    result={'growth':{'status':'unavailable'},'transactions':{'status':'unavailable'},
+            'limitations':['Only visible host-side records are inspected; absence does not prove a consistent copy.',
+                           'Transaction state may change while this report is generated.']}
+    try:
+        if STATE.is_symlink() or (STATE.exists() and not STATE.is_dir()): raise ValueError('unsafe state')
+        if not STATE.exists():
+            result['growth']={'status':'state_directory_missing'}
+            result['transactions']={'status':'state_directory_missing'}
+            return result
+        if not os.path.lexists(growth_record_path()): result['growth']={'status':'not_present'}
+        else:
+            record=load_growth_record()
+            result['growth']={'status':record['state']}
+        directory=transaction_dir()
+        if not os.path.lexists(directory): result['transactions']={'status':'not_present'}
+        elif directory.is_symlink() or not directory.is_dir(): raise ValueError('unsafe transaction directory')
+        else:
+            records=[]
+            with os.scandir(directory) as entries:
+                for index,entry in enumerate(entries):
+                    if index>=10000: raise ValueError('too many transaction entries')
+                    if not entry.name.endswith('.json') or not TX_ID.fullmatch(entry.name[:-5]): continue
+                    if not entry.is_file(follow_symlinks=False): raise ValueError('unsafe transaction file')
+                    record=read_transaction(entry.name[:-5])
+                    if record['state']=='pending' or (record['state']=='failed' and not record.get('resolution')):
+                        records.append({'id':record['id'],'state':record['state']})
+            result['transactions']={'status':'observed','unresolved':sorted(records,key=lambda row:row['id'])}
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError):
+        # Never interpret missing, inaccessible, or invalid records as a clean state.
+        result['transactions']={'status':'unavailable'}
+        if result['growth']['status']=='unavailable': result['growth']={'status':'unavailable'}
+    return result
+
+
 def storage_adoption_inspect(candidate):
     """Observe a user-selected storage directory or image, without adopting it."""
     if (not isinstance(candidate,str) or not candidate.startswith('/') or '\x00' in candidate or
@@ -4631,7 +4710,15 @@ def storage_adoption_inspect(candidate):
         if not isinstance(row.get('maj:min'),str) or not re.fullmatch(r'[0-9]+:[0-9]+',row['maj:min']):
             raise ValueError('device number is unavailable')
         config=settings()
+        image_probe=adoption_probe_image(candidate) if kind=='file' else {'status':'not_probed','reason':'Select a specific image file to inspect its signature'}
+        if image_probe.get('status')=='observed':
+            observed_uuid=image_probe.get('uuid'); configured_uuid=config.get('storage_uuid')
+            image_probe['matches_configured_uuid']=(observed_uuid==configured_uuid) if observed_uuid and configured_uuid else None
+        recovery=adoption_host_recovery_inventory()
+        attention=(recovery['growth'].get('status')=='pending' or bool(recovery['transactions'].get('unresolved')))
         return {'operation':'read_only_adoption_inspection','selected':candidate,'kind':kind,
+                'image_signature':image_probe,'host_recovery':recovery,
+                'recovery_assessment':'attention_required' if attention else 'unknown',
                 'size_bytes':info.st_size if kind=='file' else None,
                 'backing_mount':{'mountpoint':target,'filesystem':row.get('fstype'),
                                  'uuid':row.get('uuid'),'source':row.get('source'),
