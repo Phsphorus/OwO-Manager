@@ -23,7 +23,8 @@ class ReplicationJobTests(unittest.TestCase):
              'active_software_image':{'status':'observed','backing_uuid':'source','backing_mountpoint':str(self.src),'backing_file':str(self.image)}}
         self.ns=M['replication_job_run'].__globals__
         self.patch=mock.patch.dict(self.ns,{'STATE':self.state,'replication_inspect':lambda a,b:self.inventory,
-                                             'replication_nested_mounts':lambda roots:[]})
+                                             'replication_nested_mounts':lambda roots:[],
+                                             'replication_update_guard':lambda:None})
         self.patch.start();self.addCleanup(self.patch.stop)
 
     def job_rows(self):
@@ -90,6 +91,30 @@ class ReplicationJobTests(unittest.TestCase):
         with M['replication_jobs_locked'](create=True):
             with self.assertRaisesRegex(RuntimeError,'another copy job'):M['replication_job_run'](str(self.src),str(self.dst))
         self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_update_guard_denial_prevents_job_and_copy(self):
+        with mock.patch.dict(self.ns,{'replication_update_guard':mock.Mock(side_effect=RuntimeError('update state unavailable'))}):
+            with self.assertRaisesRegex(RuntimeError,'update state unavailable'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(self.job_rows(),[]);self.assertFalse((self.dst/'new.txt').exists())
+
+    def test_update_start_during_copy_stops_and_preserves_resumable_partial(self):
+        content=b'A'*(2*1024*1024)+b'end';(self.src/'new.txt').write_bytes(content)
+        guard=mock.Mock(side_effect=[None,RuntimeError('update started')])
+        with mock.patch.dict(self.ns,{'replication_update_guard':guard,'progress':lambda label:contextlib.nullcontext()}),mock.patch.object(M['time'],'monotonic',side_effect=[0,6]),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'update started'):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0];self.assertEqual(row['state'],'failed');self.assertEqual(len(row['temporary_files']),1)
+        self.assertFalse((self.dst/'new.txt').exists())
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual((self.dst/'new.txt').read_bytes(),content)
+        self.assertGreater(self.job_rows()[0]['statistics']['resumed_bytes'],0)
+
+    def test_update_detected_after_copy_never_reports_success(self):
+        guard=mock.Mock(side_effect=[None,RuntimeError('update started after copy')])
+        with mock.patch.dict(self.ns,{'replication_update_guard':guard,'progress':lambda label:contextlib.nullcontext()}),mock.patch.object(M['time'],'monotonic',return_value=0),contextlib.redirect_stdout(io.StringIO()) as output,contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'update started after copy'):M['replication_job_run'](str(self.src),str(self.dst))
+        self.assertEqual(guard.call_count,2);self.assertEqual(self.job_rows()[0]['state'],'failed')
+        self.assertEqual((self.dst/'new.txt').read_bytes(),b'new data')
+        self.assertNotIn('partial_bulk_copy_complete',output.getvalue())
 
     def test_job_can_be_observed_without_taking_active_copy_lock(self):
         with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
@@ -491,5 +516,20 @@ class ReplicationJobTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):M['replication_job_run'](job_id=row['id'])
         self.assertEqual((self.dst/'snapshot.img').read_bytes(),b'known data')
         self.assertEqual(self.job_rows()[0]['scope']['destination'],['snapshot.img'])
+
+
+class ReplicationUpdateGuardTests(unittest.TestCase):
+    def test_idle_and_absent_marker_allow_copy_but_unknown_or_busy_deny(self):
+        guard=M['replication_update_guard'];ns=guard.__globals__
+        cases=[({'status':'unavailable'},{'status':'not_present'},'operation state is unavailable'),
+               ({'status':'observed','operation':'installing'},{'status':'not_present'},'installation in progress'),
+               ({'status':'observed','operation':'idle'},{'status':'present'},'timer recovery marker is present'),
+               ({'status':'observed','operation':'idle'},{'status':'unavailable'},'could not be checked')]
+        for operation,marker,message in cases:
+            with self.subTest(operation=operation,marker=marker),mock.patch.dict(ns,{'inspect_rauc_operation':lambda:operation,'inspect_rauc_timer_marker':lambda:marker}):
+                with self.assertRaisesRegex(RuntimeError,message):guard()
+        with mock.patch.dict(ns,{'inspect_rauc_operation':lambda:{'status':'observed','operation':'idle'},
+                                 'inspect_rauc_timer_marker':lambda:{'status':'not_present'}}):
+            self.assertIsNone(guard())
 
 if __name__=='__main__':unittest.main()

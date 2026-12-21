@@ -30,6 +30,20 @@ class UpdateTests(unittest.TestCase):
         self.release['assets'][0]['digest']='sha256:'+'0'*64
         with patch.object(m,'fetch',side_effect=self.fake): self.assertFalse(m.update_manager())
         self.assertEqual(m.EXE.read_bytes(),self.old)
+    def test_check_only_validates_stable_without_writing_or_installing(self):
+        with patch.object(m,'fetch',side_effect=self.fake),patch.object(m,'atomic_bytes',side_effect=AssertionError('unexpected write')):
+            result=m.check_manager_update('stable')
+        self.assertEqual(result['status'],'available');self.assertFalse(result['installed'])
+        self.assertEqual(m.EXE.read_bytes(),self.old);self.assertFalse(m.STATE.exists())
+    def test_check_only_rejects_bad_digest_without_changes(self):
+        self.release['assets'][0]['digest']='sha256:'+'0'*64
+        with patch.object(m,'fetch',side_effect=self.fake):
+            with self.assertRaisesRegex(RuntimeError,'SHA-256 mismatch'):m.check_manager_update('stable')
+        self.assertEqual(m.EXE.read_bytes(),self.old);self.assertFalse(m.STATE.exists())
+    def test_update_check_does_not_write_operation_log(self):
+        with patch.object(m.sys,'argv',['owo','self-update','check','nightly']),patch.object(m,'main',return_value=None),patch.object(m,'operation_event') as event:
+            m.logged_main()
+        event.assert_not_called()
     def test_no_downgrade(self):
         self.release['tag_name']='v2.2.0'
         with patch.object(m,'fetch',side_effect=self.fake) as f: self.assertFalse(m.update_manager()); self.assertEqual(f.call_count,1)

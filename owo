@@ -3407,6 +3407,25 @@ def update_manager(manual=False):
             return False
 
 
+def fetch_nightly_candidate():
+    """Fetch and validate a pinned nightly without installing it."""
+    api='https://api.github.com/repos/'+REPO
+    ref=json.loads(fetch(api+'/git/ref/heads/main',MAX_ASSET))
+    commit=ref['object']['sha']
+    if ref['ref']!='refs/heads/main' or ref['object']['type']!='commit' or not re.fullmatch(r'[a-f0-9]{40}',commit):
+        raise RuntimeError('Invalid nightly commit reference')
+    obj=json.loads(fetch(api+'/contents/owo?ref='+commit,MAX_ASSET))
+    if obj['type']!='file' or obj['path']!='owo' or obj['encoding']!='base64' or not 0<obj['size']<=MAX_ASSET:
+        raise RuntimeError('Unexpected nightly executable metadata')
+    content=base64.b64decode(''.join(obj['content'].split()),validate=True)
+    blob=hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
+    if len(content)!=obj['size'] or blob!=obj['sha']:
+        raise RuntimeError('Nightly Git blob mismatch')
+    identity=manager_identity(content);version=identity['version']
+    if semver(version)<semver(VERSION):raise RuntimeError('Nightly version downgrade')
+    return commit,version,content
+
+
 def nightly_update():
     if Path(__file__).resolve()!=EXE or EXE.is_symlink() or not EXE.is_file():
         raise RuntimeError('Nightly updates require the installed ~/.local/bin/owo executable')
@@ -3414,32 +3433,49 @@ def nightly_update():
     with (STATE/'lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise RuntimeError('Another OwO operation is running')
-        api='https://api.github.com/repos/'+REPO
-        ref=json.loads(fetch(api+'/git/ref/heads/main',MAX_ASSET))
-        commit=ref['object']['sha']
-        if ref['ref']!='refs/heads/main' or ref['object']['type']!='commit' or not re.fullmatch(r'[a-f0-9]{40}',commit):
-            raise RuntimeError('Invalid nightly commit reference')
-        obj=json.loads(fetch(api+'/contents/owo?ref='+commit,MAX_ASSET))
-        if obj['type']!='file' or obj['path']!='owo' or obj['encoding']!='base64' or not 0<obj['size']<=MAX_ASSET:
-            raise RuntimeError('Unexpected nightly executable metadata')
-        content=base64.b64decode(''.join(obj['content'].split()),validate=True)
-        blob=hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
-        if len(content)!=obj['size'] or blob!=obj['sha']:
-            raise RuntimeError('Nightly Git blob mismatch')
-        tree=ast.parse(content,filename='owo')
-        def literal(name):
-            vals=[n.value.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id==name for t in n.targets) and isinstance(n.value,ast.Constant)]
-            if len(vals)!=1: raise RuntimeError('Invalid nightly '+name)
-            return vals[0]
-        version=literal('VERSION')
-        if literal('REPO')!=REPO or semver(version)<semver(VERSION):
-            raise RuntimeError('Nightly repository mismatch or version downgrade')
-        validate_asset(content,version,'sha256:'+hashlib.sha256(content).hexdigest())
+        commit,version,content=fetch_nightly_candidate()
         if EXE.read_bytes()==content:
             print('OwO nightly already current: '+commit[:12]); return False
         install_manager_content(content)
         operation_event('self-update','nightly-installed',commit=commit,target_version=version)
         print(f'[OWO] Nightly {VERSION} -> {version} ({commit[:12]})'); return True
+
+
+def check_manager_update(channel):
+    """Check a candidate without changing the executable, settings or update stamp."""
+    if channel not in ('stable','nightly'):raise RuntimeError('Choose stable or nightly')
+    if Path(__file__).resolve()!=EXE or EXE.is_symlink() or not EXE.is_file():
+        raise RuntimeError('Update checks require the installed ~/.local/bin/owo executable')
+    installed=metadata_read_file(EXE)
+    installed_identity=manager_identity(installed)
+    commit=None
+    if channel=='nightly':
+        commit,version,content=fetch_nightly_candidate()
+    else:
+        release=json.loads(fetch('https://api.github.com/repos/'+REPO+'/releases/latest',MAX_ASSET))
+        tag=release['tag_name']
+        if not isinstance(tag,str):raise RuntimeError('Invalid stable release tag')
+        version=tag.removeprefix('v')
+        if tag!='v'+version or release.get('draft') or release.get('prerelease'):
+            raise RuntimeError('Not a stable versioned release')
+        semver(version)
+        assets=[a for a in release['assets'] if a.get('name')=='owo' and a.get('state')=='uploaded']
+        if len(assets)!=1:raise RuntimeError('Expected exactly one release asset named owo')
+        asset=assets[0];url='https://github.com/'+REPO+'/releases/download/'+tag+'/owo'
+        if asset.get('browser_download_url')!=url or type(asset.get('size')) is not int or not 0<asset['size']<=MAX_ASSET:
+            raise RuntimeError('Unexpected release asset')
+        content=fetch(url,MAX_ASSET)
+        if len(content)!=asset['size']:raise RuntimeError('Release asset size mismatch')
+        validate_asset(content,version,asset.get('digest'))
+        manager_identity(content)
+    if metadata_read_file(EXE)!=installed:
+        raise RuntimeError('Installed manager changed during update check; retry')
+    if semver(version)<semver(installed_identity['version']):status='older_than_installed'
+    elif content==installed:status='current'
+    else:status='available'
+    return {'channel':channel,'status':status,'installed_version':installed_identity['version'],
+            'candidate_version':version,'commit':commit,'installed':False,
+            'warning':'Check only; GitHub and HTTPS remain the trust source, not an independent release signature.'}
 
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
@@ -3601,6 +3637,7 @@ def doctor(args):
 
 def logged_main():
     action=sys.argv[1] if len(sys.argv)>1 else 'setup'
+    if action=='self-update' and len(sys.argv)>2 and sys.argv[2]=='check':return main()
     if action not in LOG_ACTIONS or (action=='env' and (len(sys.argv)<3 or sys.argv[2] not in ('create','install','stop','export','remove','update','delete'))) or (action=='snapshot' and (len(sys.argv)<3 or sys.argv[2] not in ('create','restore','delete','retain'))) or (action=='bundle' and (len(sys.argv)<3 or sys.argv[2] not in ('export','import'))): return main()
     # Record only package-like names, never local paths, shell arguments or credentials.
     details={}
@@ -4014,6 +4051,185 @@ def system_update_readiness():
     return {'readiness':'blocked','real_update_blocking_enabled':False,
             'meaning':'Diagnostic denial only; SteamOS updates are not intercepted.',
             'reasons':reasons,'recovery':recovery,'host_storage_recovery':host_recovery,'boot':boot,'rauc_slots':slots,'update_path':path}
+
+
+def system_update_advisory(readiness=None,baseline=None):
+    """Present compatibility findings without authorizing or initiating an OS update."""
+    error_kind=None
+    if readiness is None:
+        try:readiness=system_update_readiness()
+        except Exception as exc:
+            error_kind=type(exc).__name__;readiness={}
+    if not isinstance(readiness,dict):error_kind='InvalidReport';readiness={}
+    findings=[]
+    def add(code,severity,summary,steps):
+        findings.append({'code':code,'severity':severity,'summary':summary,'next_steps':steps})
+    add('EXTENSION_RECOVERY_UNVERIFIED','warning',
+        'Desktop Extensions cannot currently guarantee restoration of native packages or recovery data after a SteamOS update.',
+        ['owo system-update inspect','owo self-update check stable','owo self-update check nightly'])
+    if error_kind:
+        add('INSPECTION_FAILED','error','Compatibility inspection could not complete ('+error_kind+').',
+            ['owo system-update inspect','journalctl -u rauc.service -b --no-pager'])
+    path=readiness.get('update_path');path=path if isinstance(path,dict) else {}
+    if baseline is not None:
+        try:
+            comparison=compare_update_inspections(load_update_inspection(baseline),path)
+            if comparison.get('comparison')!='match':
+                add('UPDATE_PATH_PARTIALLY_COMPARED','warning','The saved update-path baseline could only be compared partially.',
+                    ['owo system-update inspect'])
+        except RuntimeError as exc:
+            if str(exc).startswith('Comparison denied: changed '):
+                allowed={'RAUC version','systemd unit paths','systemd unit file identity','RAUC service executable identity',
+                         'RAUC configuration or handler identity','running RAUC configuration argument observation'}
+                categories=[part for part in str(exc).removeprefix('Comparison denied: changed ').split(', ') if part in allowed]
+                detail=' Changed: '+', '.join(categories)+'.' if categories else ''
+                add('UPDATE_PATH_CHANGED','warning','SteamOS update infrastructure differs from the saved baseline.'+detail,
+                    ['owo system-update inspect','Review the saved baseline and current update configuration.'])
+            else:
+                add('BASELINE_COMPARISON_UNAVAILABLE','error','The saved update-path baseline could not be compared safely.',
+                    ['owo system-update inspect','Review the baseline file before relying on it.'])
+    operation=path.get('rauc_operation');operation=operation if isinstance(operation,dict) else {}
+    marker=path.get('timer_marker');marker=marker if isinstance(marker,dict) else {}
+    running=path.get('running_rauc');running=running if isinstance(running,dict) else {}
+    if operation.get('status')!='observed':
+        add('RAUC_OPERATION_UNKNOWN','warning','RAUC operation state could not be verified.',
+            ['owo system-update readiness','journalctl -u rauc.service -b --no-pager'])
+    elif operation.get('operation')=='installing':
+        add('RAUC_INSTALLING','warning','RAUC reports an installation in progress; do not start a second update.',
+            ['owo system-update readiness'])
+    if marker.get('status')=='present':
+        add('RAUC_TIMER_RECORD_PRESENT','warning','The SteamOS timer record exists; an update may be active or cleanup may need review.',
+            ['owo system-update timers','journalctl -u rauc.service -b --no-pager'])
+    elif marker.get('status')!='not_present':
+        add('RAUC_TIMER_RECORD_UNKNOWN','warning','The SteamOS timer record could not be safely inspected.',
+            ['owo system-update inspect'])
+    if running.get('status')=='observed' and running.get('configuration_argument')=='present':
+        add('RAUC_EXPLICIT_CONFIGURATION','warning','RAUC has an explicit configuration argument; its effective update coverage is not established.',
+            ['owo system-update inspect'])
+    elif running.get('status')!='observed':
+        add('RAUC_PROCESS_UNKNOWN','warning','The running RAUC process arguments could not be observed consistently.',
+            ['owo system-update inspect'])
+    recovery=readiness.get('host_storage_recovery');recovery=recovery if isinstance(recovery,dict) else {}
+    growth=recovery.get('growth');growth=growth if isinstance(growth,dict) else {}
+    if growth.get('status')=='pending':
+        add('IMAGE_GROWTH_PENDING','error','A software-image growth operation is unfinished.',
+            ['owo storage','Inspect the growth journal and restore a known-good backup if needed.'])
+    for field,label,command in (('transactions','PACKAGE_TRANSACTION','owo transaction info '),
+                                ('replication_jobs','REPLICATION_JOB','owo replication job ')):
+        group=recovery.get(field);group=group if isinstance(group,dict) else {}
+        if group.get('status') in ('unavailable','incomplete'):
+            add(label+'_INVENTORY_UNKNOWN','warning','Some '+field.replace('_',' ')+' could not be inspected.',
+                ['owo transaction list' if field=='transactions' else 'owo replication jobs'])
+        rows=group.get('unresolved',[])
+        if isinstance(rows,list):
+            for row in rows[:32]:
+                if not isinstance(row,dict):continue
+                ident=row.get('id');state=row.get('state')
+                if not isinstance(ident,str) or not re.fullmatch(r'[a-f0-9]{16}',ident) or state not in ('running','pending','failed'):continue
+                add(label+'_UNRESOLVED','error' if state in ('pending','failed') else 'warning',
+                    label.replace('_',' ').title()+' '+ident+' is '+state+'.',[command+ident])
+    severity='error' if any(item['severity']=='error' for item in findings) else 'warning'
+    actions=[{'id':'continue_standard','label':'Continue with SteamOS update',
+              'effect':'Use the normal SteamOS updater; this command does not start or intercept an update.'},
+             {'id':'check_updates','label':'Check for Desktop Extensions updates',
+              'commands':['owo self-update check stable','owo self-update check nightly']}]
+    if severity=='error':actions.append({'id':'view_log','label':'Check Desktop Extensions log','command':'owo system-update log'})
+    actions.append({'id':'cancel','label':'Cancel','effect':'No update is started by this command.'})
+    return {'severity':severity,'title':'SteamOS update compatibility '+severity,
+            'message':'Your SteamOS update can proceed using Valve’s standard update mechanism. Desktop Extensions recovery is not guaranteed.',
+            'findings':findings,'actions':actions,'intercepts_updates':False,'starts_update':False,
+            'warning':'This report is advisory and does not inspect or control every update path.'}
+
+
+def system_update_prompt_preview():
+    """Manual desktop preview; never intercepts or launches a SteamOS update."""
+    dialog=shutil.which('kdialog')
+    if not dialog or not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        raise RuntimeError('A KDE desktop session and kdialog are required; use owo system-update compatibility')
+    report=system_update_advisory()
+    def show(message):
+        result=sp.run([dialog,'--title','Desktop Extensions — preview','--msgbox',message],capture_output=True,text=True)
+        if result.returncode not in (0,1):raise RuntimeError('Desktop dialog failed')
+    def menu(message,choices):
+        args=[dialog,'--title',report['title']+' — preview','--menu',message]
+        for key,label in choices:args.extend([key,label])
+        result=sp.run(args,capture_output=True,text=True)
+        if result.returncode==1:return 'cancel'
+        if result.returncode!=0:raise RuntimeError('Desktop dialog failed')
+        selected=result.stdout.strip()
+        if selected not in {key for key,_ in choices}:raise RuntimeError('Invalid desktop dialog selection')
+        return selected
+    actions=[(a['id'],a['label']) for a in report['actions']]
+    message=report['message']+'\n\nPreview only: this dialog does not start or intercept a SteamOS update.'
+    while True:
+        choice=menu(message,actions)
+        if choice=='cancel':return {'decision':'cancel','preview':True,'update_started':False}
+        if choice=='continue_standard':
+            show('No update was started. Open the standard SteamOS updater to continue. Desktop Extensions recovery is not guaranteed.')
+            return {'decision':'continue_standard','preview':True,'update_started':False}
+        if choice=='view_log':
+            lines=[]
+            for finding in report['findings']:
+                lines.append(finding['code']+': '+finding['summary'])
+                lines.extend('  '+step for step in finding['next_steps'])
+            show('\n'.join(lines)+'\n\nTo save a private copy, run owo system-update log --save /absolute/path/report.json')
+        elif choice=='check_updates':
+            channel=menu('Select an update channel. Checking does not install anything.',
+                         [('stable','Stable'),('nightly','Nightly'),('cancel','Cancel')])
+            if channel=='cancel':continue
+            try:
+                result=check_manager_update(channel)
+                show('Channel: '+channel+'\nStatus: '+result['status']+'\nInstalled: '+result['installed_version']+
+                     '\nCandidate: '+result['candidate_version']+'\n\nNo update was installed.')
+            except Exception as exc:
+                show('Update check failed ('+type(exc).__name__+'). No update was installed. Try owo self-update check '+channel+' for details.')
+
+
+def system_update_report_command(action,args):
+    if action not in ('compatibility','log'):raise RuntimeError('Unknown update report action')
+    baseline=None;destination=None;index=0
+    while index<len(args):
+        flag=args[index]
+        if flag not in ('--baseline','--save') or index+1>=len(args):
+            raise RuntimeError('Usage: owo system-update compatibility [--baseline FILE] | log [--baseline FILE] [--save FILE]')
+        if flag=='--baseline':
+            if baseline is not None:raise RuntimeError('Baseline specified more than once')
+            baseline=args[index+1]
+        else:
+            if action!='log' or destination is not None:raise RuntimeError('Log save path is invalid or repeated')
+            destination=args[index+1]
+        index+=2
+    report=system_update_advisory(baseline=baseline)
+    if destination is None:print(json.dumps(report,indent=2));return
+    save_system_update_log(destination,report)
+    print(json.dumps({'result':'saved','file':destination,'severity':report['severity'],
+                      'warning':'Report is advisory; no SteamOS update was started or blocked.'},indent=2))
+
+
+def save_system_update_log(destination,report):
+    """Publish a private report without replacing any existing path."""
+    out=Path(destination)
+    if not out.is_absolute() or os.path.normpath(str(out))!=str(out) or not out.parent.is_dir() or os.path.realpath(str(out.parent))!=str(out.parent):
+        raise RuntimeError('Choose an absolute log path with an existing, non-symlinked parent')
+    if os.path.lexists(out):raise RuntimeError('Log path already exists; refusing to overwrite')
+    data=(json.dumps(report,indent=2,sort_keys=True)+'\n').encode()
+    if len(data)>1024*1024:raise RuntimeError('Compatibility log is too large')
+    temp=None
+    try:
+        fd,temp=tempfile.mkstemp(prefix='.owo-update-log-',dir=out.parent)
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o600);f.write(data);f.flush();os.fsync(f.fileno())
+        try:os.link(temp,out,follow_symlinks=False)
+        except FileExistsError as exc:raise RuntimeError('Log path appeared during save; no overwrite performed') from exc
+        finally:
+            os.unlink(temp);temp=None
+        directory=os.open(out.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+    finally:
+        if temp is not None:
+            try:os.unlink(temp)
+            except FileNotFoundError:pass
 
 
 def rauc_unit_paths(fragment,dropins):
@@ -6258,8 +6474,23 @@ def replication_relative_parts(value):
     return parts
 
 
+def replication_update_guard():
+    """Deny a copy when observed RAUC or timer-recovery state is unsafe or unknown."""
+    operation=inspect_rauc_operation()
+    if operation.get('status')!='observed':
+        raise RuntimeError('Replication denied: RAUC operation state is unavailable; diagnose the update path first')
+    if operation.get('operation')!='idle':
+        raise RuntimeError('Replication denied: RAUC reports an installation in progress')
+    marker=inspect_rauc_timer_marker()
+    if marker.get('status')=='present':
+        raise RuntimeError('Replication denied: SteamOS timer recovery marker is present; inspect owo system-update timers first')
+    if marker.get('status')!='not_present':
+        raise RuntimeError('Replication denied: SteamOS timer recovery marker could not be checked')
+
+
 def replication_job_run(source=None,replica=None,job_id=None,selection=None,destination=None):
     with replication_jobs_locked(create=job_id is None) as jobs:
+        replication_update_guard()
         growth=load_growth_record()
         if growth and growth['state']=='pending':
             raise RuntimeError('Replication blocked: interrupted software image growth must be resolved first')
@@ -6319,6 +6550,7 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
             last=[time.monotonic()]
             def checkpoint(report):
                 if time.monotonic()-last[0]>=5:
+                    replication_update_guard()
                     record['statistics']=dict(report);replication_job_write(state,record);last[0]=time.monotonic()
                     print('[REPLICATION] Published '+str(report['copied_files'])+' files / '+str(report['copied_bytes']//(1024**2))+' MiB; current file copied '+str(report.get('inflight_copy_bytes',0)//(1024**2))+' MiB, verified '+str(report.get('inflight_verify_bytes',0)//(1024**2))+' MiB, compared '+str(report.get('inflight_compare_bytes',0)//(1024**2))+' MiB.',file=sys.stderr,flush=True)
             def temporary_event(action,item):
@@ -6345,6 +6577,7 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
                     options['destination']=record['scope']['destination']
                     print('[REPLICATION] Copying only the selected snapshot; consistency and authority are not verified.',file=sys.stderr,flush=True)
                 result=replication_copy_missing(source,replica,**options)
+                replication_update_guard()
                 record['statistics']=dict(result);record['state']='partial_complete';record['error']=''
                 replication_job_write(state,record)
                 print(json.dumps(replication_copy_result(result,options.get('selection')),indent=2))
@@ -6420,10 +6653,14 @@ def main():
         return
     if len(sys.argv)>1 and sys.argv[1]=='logs': show_logs(sys.argv[2:]); return
     if len(sys.argv)>1 and sys.argv[1]=='system-update':
+        if sys.argv[2:]==['prompt','--preview']:
+            print(json.dumps(system_update_prompt_preview(),indent=2));return
+        if len(sys.argv)>2 and sys.argv[2] in ('compatibility','log'):
+            system_update_report_command(sys.argv[2],sys.argv[3:]);return
         if len(sys.argv)==4 and sys.argv[2]=='rehearsal':
             print(json.dumps(rehearsal_command(sys.argv[3]),indent=2)); return
         if sys.argv[2:]==['readiness']:
-            print(json.dumps(system_update_readiness(),indent=2)); raise RuntimeError('Readiness denied; real update protection is not installed')
+            print(json.dumps(system_update_readiness(),indent=2)); raise RuntimeError('Desktop Extensions compatibility is unverified; SteamOS updates are not intercepted')
         if sys.argv[2:]==['self-test']:
             system_update_self_test(); return
         if sys.argv[2:]==['inspect']:
@@ -6433,7 +6670,7 @@ def main():
         if len(sys.argv)==4 and sys.argv[2]=='compare':
             baseline=load_update_inspection(sys.argv[3])
             print(json.dumps(compare_update_inspections(baseline,inspect_system_update()),indent=2)); return
-        raise RuntimeError('Usage: owo system-update rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json')
+        raise RuntimeError('Usage: owo system-update prompt --preview | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json')
     if len(sys.argv)>1 and sys.argv[1]=='account':
         if len(sys.argv)!=4 or sys.argv[2]!='preflight': raise RuntimeError('Usage: owo account preflight NEW_NAME')
         account_preflight(sys.argv[3]); return
@@ -6483,6 +6720,15 @@ def main():
             with progress('Initialize configured storage'): setup_if_needed()
         return
     if action=='self-update':
+        if args and args[0]=='check':
+            if len(args)>2 or (len(args)==2 and args[1] not in ('stable','nightly')):
+                raise RuntimeError('Usage: owo self-update check [stable|nightly]')
+            channel=args[1] if len(args)==2 else 'stable'
+            try:
+                with progress('Check '+channel+' manager update'):result=check_manager_update(channel)
+            except (KeyError,ValueError,TypeError,SyntaxError) as exc:
+                raise RuntimeError('Invalid manager update metadata or executable') from exc
+            print(json.dumps(result,indent=2));return
         if args==['rollback']:
             manager_rollback([]); return
         if args==['nightly']:
@@ -6490,7 +6736,7 @@ def main():
                 with progress('Fetch and verify nightly update'): nightly_update()
             except (KeyError,ValueError,TypeError,SyntaxError) as e: raise RuntimeError('Invalid nightly update metadata or executable') from e
             return
-        if args not in ([],['stable']): raise RuntimeError('Usage: owo self-update [stable|nightly|rollback]')
+        if args not in ([],['stable']): raise RuntimeError('Usage: owo self-update [stable|nightly|rollback|check [stable|nightly]]')
         with progress('Fetch and verify stable update'): update_manager(manual=True)
         return
     if action in ('install','remove','update','build','import','unimport','autoremove','export','sync-exports'):
@@ -6518,7 +6764,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

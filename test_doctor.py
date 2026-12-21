@@ -21,6 +21,18 @@ class NightlyTests(unittest.TestCase):
     def test_same_version_nightly_and_rollback(self):
         with patch.object(m,'fetch',side_effect=self.fake): self.assertTrue(m.nightly_update()); self.assertFalse(m.nightly_update())
         self.assertEqual(m.EXE.read_bytes(),self.new); self.assertEqual(m.EXE.with_name('owo.previous').read_bytes(),self.old); self.assertFalse(m.settings()['auto_update'])
+    def test_nightly_check_detects_same_version_change_without_installing(self):
+        with patch.object(m,'fetch',side_effect=self.fake),patch.object(m,'atomic_bytes',side_effect=AssertionError('unexpected write')):
+            result=m.check_manager_update('nightly')
+        self.assertEqual(result['status'],'available');self.assertEqual(result['commit'],self.commit)
+        self.assertEqual(m.EXE.read_bytes(),self.old);self.assertFalse(m.EXE.with_name('owo.previous').exists())
+    def test_nightly_check_rejects_concurrent_executable_change(self):
+        def changing(url,limit):
+            data=self.fake(url,limit)
+            if '/contents/owo?' in url:m.EXE.write_bytes(self.new)
+            return data
+        with patch.object(m,'fetch',side_effect=changing):
+            with self.assertRaisesRegex(RuntimeError,'changed during update check'):m.check_manager_update('nightly')
     def test_hash_mismatch(self):
         def corrupt(url,limit):
             d=json.loads(self.fake(url,limit))
