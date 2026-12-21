@@ -5041,6 +5041,175 @@ def metadata_recovery_plan(archive,candidate):
             'warning':'Plan only: no metadata restored, files changed, mounts switched, or update gate installed.'}
 
 
+
+
+def replication_fd_mount_id(fd):
+    """Read Linux mount identity for an open descriptor; refuse ambiguity."""
+    try:
+        with open('/proc/self/fdinfo/'+str(fd),'r',encoding='ascii') as f:
+            lines=f.read(8193)
+        if len(lines)>8192: raise ValueError('fdinfo too large')
+        ids=re.findall(r'^mnt_id:\s*([0-9]+)\s*$',lines,re.M)
+        if len(ids)!=1: raise ValueError('missing mount identity')
+        return int(ids[0])
+    except (OSError,UnicodeError,ValueError) as exc:
+        raise RuntimeError('Replication denied: cannot verify open mount identity') from exc
+
+
+def replication_dest_directory(root_fd,parts,mount_id):
+    """Create missing directories relative to the open replica, never follow links."""
+    current=os.dup(root_fd)
+    try:
+        for part in parts:
+            if not isinstance(part,str) or not part or part in ('.','..') or '/' in part or '\x00' in part:
+                raise RuntimeError('Replication denied: unsafe directory component')
+            try: os.mkdir(part,0o700,dir_fd=current)
+            except FileExistsError: pass
+            child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=current)
+            try:
+                if replication_fd_mount_id(child)!=mount_id: raise RuntimeError('Replication denied: destination mount changed or contains a nested mount')
+            except BaseException:
+                os.close(child);raise
+            os.close(current);current=child
+        result=current;current=None
+        return result
+    finally:
+        if current is not None: os.close(current)
+
+
+def replication_copy_tree(source_fd,replica_fd,image_identity,report,minimum_free=2*1024**3):
+    """Copy new regular files only. Descriptor-based; no existing file is replaced."""
+    source_id=replication_fd_mount_id(source_fd); replica_id=replication_fd_mount_id(replica_fd)
+    fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+    for root,dirs,files,src_dir in os.fwalk('.',topdown=True,follow_symlinks=False,dir_fd=source_fd):
+        if replication_fd_mount_id(src_dir)!=source_id:
+            raise RuntimeError('Replication stopped: source contains a nested or changed mount')
+        keep=[]
+        for name in dirs:
+            info=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode): keep.append(name)
+            else: report['unsupported_skipped']+=1
+        dirs[:]=keep
+        parts=Path(root).parts
+        target=replication_dest_directory(replica_fd,parts,replica_id)
+        try:
+            for name in files:
+                if name in ('.','..') or '/' in name or '\x00' in name:
+                    raise RuntimeError('Replication stopped: unsafe source filename')
+                st=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode):
+                    report['unsupported_skipped']+=1;continue
+                if (st.st_dev,st.st_ino)==image_identity:
+                    report['active_image_skipped']+=1;continue
+                try: os.stat(name,dir_fd=target,follow_symlinks=False)
+                except FileNotFoundError: pass
+                else:
+                    report['existing_skipped_unverified']+=1;continue
+                sfd=None; tfd=None; temporary=None
+                try:
+                    sfd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,dir_fd=src_dir)
+                    before=os.fstat(sfd)
+                    if (not stat.S_ISREG(before.st_mode) or fingerprint(st)!=fingerprint(before) or
+                            replication_fd_mount_id(sfd)!=source_id):
+                        raise RuntimeError('Replication stopped: source file or mount changed')
+                    fs=os.fstatvfs(target); free=fs.f_bavail*fs.f_frsize
+                    if free<before.st_size+minimum_free:
+                        raise RuntimeError('Replication stopped: insufficient replica space for the next file and reserve')
+                    temporary='.owo-copy-'+secrets.token_hex(16)
+                    tfd=os.open(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=target)
+                    digest=hashlib.sha256(); copied=0
+                    while True:
+                        block=os.read(sfd,1024*1024)
+                        if not block: break
+                        copied+=len(block)
+                        if copied>before.st_size: raise RuntimeError('Replication stopped: a source file changed during copying')
+                        digest.update(block)
+                        data=memoryview(block)
+                        while data:
+                            written=os.write(tfd,data)
+                            if written<=0: raise OSError('short copy write')
+                            data=data[written:]
+                    after=os.fstat(sfd); named=os.stat(name,dir_fd=src_dir,follow_symlinks=False)
+                    if copied!=before.st_size or fingerprint(before)!=fingerprint(after) or fingerprint(after)!=fingerprint(named):
+                        raise RuntimeError('Replication stopped: a source file changed during copying')
+                    os.fsync(tfd);os.lseek(tfd,0,os.SEEK_SET)
+                    target_hash=hashlib.sha256(); verified=0
+                    while True:
+                        block=os.read(tfd,1024*1024)
+                        if not block: break
+                        verified+=len(block);target_hash.update(block)
+                    if verified!=copied or target_hash.digest()!=digest.digest():
+                        raise RuntimeError('Replication stopped: destination verification failed')
+                    try:
+                        os.link('/proc/self/fd/'+str(tfd),name,dst_dir_fd=target,follow_symlinks=True)
+                    except FileExistsError:
+                        report['existing_skipped_unverified']+=1
+                    else:
+                        report['copied_files']+=1;report['copied_bytes']+=copied
+                    temp_info=os.stat(temporary,dir_fd=target,follow_symlinks=False)
+                    open_info=os.fstat(tfd)
+                    if (temp_info.st_dev,temp_info.st_ino)!=(open_info.st_dev,open_info.st_ino):
+                        raise RuntimeError('Replication stopped: temporary file identity changed')
+                    os.unlink(temporary,dir_fd=target);temporary=None
+                    os.fsync(target)
+                finally:
+                    if sfd is not None: os.close(sfd)
+                    if temporary is not None and tfd is not None:
+                        try:
+                            temp_info=os.stat(temporary,dir_fd=target,follow_symlinks=False)
+                            open_info=os.fstat(tfd)
+                            if (temp_info.st_dev,temp_info.st_ino)==(open_info.st_dev,open_info.st_ino):
+                                os.unlink(temporary,dir_fd=target)
+                        except FileNotFoundError: pass
+                    if tfd is not None: os.close(tfd)
+        finally: os.close(target)
+    return report
+
+
+def replication_copy_missing(source,replica):
+    """Perform an explicitly requested, non-overwriting partial bulk copy."""
+    before=replication_inspect(source,replica)
+    if before['source']['mode']!='rw' or before['replica']['mode']!='rw':
+        raise RuntimeError('Replication denied: source and replica must be mounted read/write; no mounts were changed')
+    image=before['active_software_image']
+    if (image.get('status')!='observed' or image.get('backing_uuid')!=before['source']['uuid'] or
+            image.get('backing_mountpoint')!=source):
+        raise RuntimeError('Replication denied: active software image is not verified on the source')
+    if replication_nested_mounts((source,replica)):
+        raise RuntimeError('Replication denied: nested mounts exist under a selected filesystem')
+    sfd=None;dfd=None
+    report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,
+            'active_image_skipped':0,'unsupported_skipped':0}
+    try:
+        flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+        sfd=os.open(source,flags);dfd=os.open(replica,flags)
+        def match_device(fd,expected):
+            info=os.fstat(fd)
+            return str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))==expected
+        if not match_device(sfd,before['source']['device']) or not match_device(dfd,before['replica']['device']):
+            raise RuntimeError('Replication denied: open filesystems do not match the observed devices')
+        image_stat=os.stat(image['backing_file'],follow_symlinks=False)
+        if not stat.S_ISREG(image_stat.st_mode) or image_stat.st_dev!=os.fstat(sfd).st_dev:
+            raise RuntimeError('Replication denied: cannot identify the active image inode')
+        print('[REPLICATION] Copying missing regular files only; existing files are not checked or replaced.',file=sys.stderr,flush=True)
+        print('[REPLICATION] The active software image and non-regular entries are skipped; no deletion or promotion is performed.',file=sys.stderr,flush=True)
+        with progress('Copy and verify new replica files'):
+            replication_copy_tree(sfd,dfd,(image_stat.st_dev,image_stat.st_ino),report)
+        after=replication_inspect(source,replica)
+        if (after['source']!=before['source'] or after['replica']!=before['replica'] or
+                after['active_software_image']!=image or replication_nested_mounts((source,replica))):
+            raise RuntimeError('Replication stopped: mount or image identity changed; review the partial copy')
+        print(json.dumps({'result':'partial_bulk_copy_complete','statistics':report,
+                          'replication_ready':False,'failover_ready':False,
+                          'warning':'Existing files were not compared; unsupported entries and the live image were skipped. This is not a consistent snapshot or a complete replica.'},indent=2))
+    except BaseException:
+        print('[REPLICATION] Interrupted or failed; existing files were not intentionally replaced. Partial new files and temporary files may remain. Counts: '+json.dumps(report),file=sys.stderr,flush=True)
+        raise
+    finally:
+        if sfd is not None: os.close(sfd)
+        if dfd is not None: os.close(dfd)
+
+
 def main():
     global UUID
     if os.geteuid()==0 or Path('/run/.containerenv').exists(): raise RuntimeError('Run as your normal user on the host, not with sudo or inside Distrobox.')
@@ -5056,7 +5225,9 @@ def main():
         if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
-        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT')
+        if len(sys.argv)==6 and sys.argv[2]=='copy-missing' and sys.argv[5]=='--apply':
+            replication_copy_missing(sys.argv[3],sys.argv[4]); return
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
         else: replication_compare(sys.argv[3],sys.argv[4])
         return
@@ -5154,7 +5325,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE_MOUNT REPLICA_MOUNT\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

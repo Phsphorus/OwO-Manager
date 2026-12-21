@@ -1,0 +1,133 @@
+import contextlib
+import io
+import json
+import os
+import runpy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+M=runpy.run_path(str(Path(__file__).with_name('owo')),run_name='owo_replication_copy_test')
+
+class CopyMissingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.src=self.root/'source';self.dst=self.root/'replica'
+        self.src.mkdir();self.dst.mkdir()
+        self.image=self.src/'Software.img';self.image.write_bytes(b'active image')
+        (self.src/'image-alias').hardlink_to(self.image)
+        (self.src/'new').mkdir();(self.src/'new'/'file.txt').write_bytes(b'new contents')
+        (self.src/'existing.txt').write_bytes(b'source newer')
+        (self.dst/'existing.txt').write_bytes(b'do not overwrite')
+        (self.src/'link').symlink_to('/etc/passwd')
+        self.sfd=os.open(self.src,os.O_RDONLY|os.O_DIRECTORY);self.addCleanup(os.close,self.sfd)
+        self.dfd=os.open(self.dst,os.O_RDONLY|os.O_DIRECTORY);self.addCleanup(os.close,self.dfd)
+        st=self.image.stat();self.identity=(st.st_dev,st.st_ino)
+        self.report={'copied_files':0,'copied_bytes':0,'existing_skipped_unverified':0,'active_image_skipped':0,'unsupported_skipped':0}
+    def copy(self):return M['replication_copy_tree'](self.sfd,self.dfd,self.identity,self.report,minimum_free=0)
+
+    def test_copies_new_data_without_replacing_deleting_or_copying_image(self):
+        report=self.copy()
+        self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'new contents')
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'do not overwrite')
+        self.assertFalse((self.dst/'Software.img').exists());self.assertFalse((self.dst/'image-alias').exists())
+        self.assertFalse((self.dst/'link').exists())
+        self.assertEqual(report['copied_files'],1);self.assertEqual(report['active_image_skipped'],2)
+        self.assertEqual(report['unsupported_skipped'],1);self.assertEqual(report['existing_skipped_unverified'],1)
+        self.assertEqual(self.copy()['copied_files'],1)
+
+    def test_existing_symlink_directory_is_not_followed(self):
+        outside=self.root/'outside';outside.mkdir();(self.dst/'new').symlink_to(outside)
+        with self.assertRaises(OSError):self.copy()
+        self.assertEqual(list(outside.iterdir()),[])
+        self.assertTrue((self.dst/'new').is_symlink())
+
+    def test_source_changes_do_not_publish_file(self):
+        srcfile=self.src/'new/file.txt';inode=srcfile.stat().st_ino
+        old_read=os.read; changed=[False]
+        def read(fd,size):
+            block=old_read(fd,size)
+            if not changed[0] and os.fstat(fd).st_ino==inode:
+                changed[0]=True
+                with srcfile.open('ab') as f:f.write(b'changed')
+            return block
+        with mock.patch.object(os,'read',side_effect=read):
+            with self.assertRaisesRegex(RuntimeError,'changed during'):self.copy()
+        self.assertFalse((self.dst/'new/file.txt').exists())
+        self.assertEqual(list((self.dst/'new').iterdir()),[])
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'do not overwrite')
+
+    def test_destination_verification_failure_never_publishes(self):
+        old_read=os.read; corrupted=[False]
+        def read(fd,size):
+            block=old_read(fd,size)
+            try: name=os.readlink('/proc/self/fd/'+str(fd))
+            except OSError: name=''
+            if block and '.owo-copy-' in name and not corrupted[0]:
+                corrupted[0]=True
+                return b'X'+block[1:]
+            return block
+        with mock.patch.object(os,'read',side_effect=read):
+            with self.assertRaisesRegex(RuntimeError,'verification failed'):self.copy()
+        self.assertFalse((self.dst/'new/file.txt').exists())
+        self.assertEqual(list((self.dst/'new').iterdir()),[])
+
+    def test_late_destination_file_is_never_replaced(self):
+        real_link=os.link; created=[False]
+        def race(source,target,*args,**kwargs):
+            if target=='file.txt' and not created[0]:
+                created[0]=True
+                fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600,dir_fd=kwargs['dst_dir_fd'])
+                os.write(fd,b'new external file');os.close(fd)
+            return real_link(source,target,*args,**kwargs)
+        with mock.patch.object(os,'link',side_effect=race):report=self.copy()
+        self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'new external file')
+        self.assertEqual(report['copied_files'],0)
+        self.assertEqual(sorted(p.name for p in (self.dst/'new').iterdir()),['file.txt'])
+
+    def test_full_copy_entrypoint_uses_open_device_and_outputs_partial_status(self):
+        mm=str(os.major(self.src.stat().st_dev))+':'+str(os.minor(self.src.stat().st_dev))
+        inventory={'source':{'mode':'rw','device':mm,'uuid':'source'},
+                   'replica':{'mode':'rw','device':mm,'uuid':'replica'},
+                   'active_software_image':{'status':'observed','backing_uuid':'source',
+                      'backing_mountpoint':str(self.src),'backing_file':str(self.image)}}
+        ns=M['replication_copy_missing'].__globals__
+        with mock.patch.dict(ns,{'replication_inspect':lambda a,b:inventory,'replication_nested_mounts':lambda roots:[]}), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+            M['replication_copy_missing'](str(self.src),str(self.dst))
+        report=json.loads(out.getvalue())
+        self.assertEqual(report['result'],'partial_bulk_copy_complete')
+        self.assertFalse(report['replication_ready']);self.assertFalse(report['failover_ready'])
+        self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'new contents')
+
+    def test_command_without_apply_does_not_call_copy(self):
+        import sys
+        ns=M['main'].__globals__;fn=mock.Mock()
+        with mock.patch.object(sys,'argv',['owo','replication','copy-missing',str(self.src),str(self.dst)]),mock.patch.dict(ns,{'replication_copy_missing':fn}):
+            with self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+        fn.assert_not_called()
+
+    def test_no_space_does_not_publish_or_modify_existing_files(self):
+        with self.assertRaisesRegex(RuntimeError,'insufficient replica space'):
+            M['replication_copy_tree'](self.sfd,self.dfd,self.identity,self.report,minimum_free=10**30)
+        self.assertFalse((self.dst/'new/file.txt').exists())
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'do not overwrite')
+
+    def test_replica_readonly_denied_before_copy(self):
+        inv={'source':{'mode':'rw'},'replica':{'mode':'ro'},'active_software_image':{'status':'observed'}}
+        ns=M['replication_copy_missing'].__globals__
+        with mock.patch.dict(ns,{'replication_inspect':lambda a,b:inv,'replication_copy_tree':mock.Mock()}) as patched:
+            with self.assertRaisesRegex(RuntimeError,'read/write'):M['replication_copy_missing'](str(self.src),str(self.dst))
+            patched['replication_copy_tree'].assert_not_called()
+
+    def test_changed_mount_id_is_denied(self):
+        original=M['replication_fd_mount_id']; calls=[0]
+        def mount_id(fd):
+            calls[0]+=1
+            return original(fd) if calls[0]<3 else -1
+        ns=M['replication_copy_tree'].__globals__
+        with mock.patch.dict(ns,{'replication_fd_mount_id':mount_id}):
+            with self.assertRaisesRegex(RuntimeError,'nested or changed mount'):self.copy()
+        self.assertEqual((self.dst/'existing.txt').read_bytes(),b'do not overwrite')
+
+if __name__=='__main__':unittest.main()
