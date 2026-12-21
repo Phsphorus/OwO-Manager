@@ -70,4 +70,14 @@ class HostRecoveryTests(unittest.TestCase):
         (d/('a'*16+'.json')).unlink();d.rmdir();d.symlink_to(self.state)
         self.assertEqual(M['adoption_host_recovery_inventory']()['transactions']['status'],'unavailable')
 
+    def test_unresolved_replication_is_reported_in_host_recovery(self):
+        job='d'*16
+        identity={'source':{'mountpoint':'/source'},'replica':{'mountpoint':'/replica'},'active_software_image':{}}
+        record={'version':1,'id':job,'state':'failed','attempt':1,'identity':identity,'statistics':{},'error':'failed','updated':''}
+        with M['replication_jobs_locked'](create=True) as jobs:
+            with M['replication_job_record'](jobs,job,create=True) as state:M['replication_job_write'](state,record)
+        with M['replication_jobs_locked']():report=M['adoption_host_recovery_inventory']()
+        self.assertEqual(report['replication_jobs']['status'],'observed')
+        self.assertEqual(report['replication_jobs']['unresolved'][0]['id'],job)
+
 if __name__=='__main__':unittest.main()

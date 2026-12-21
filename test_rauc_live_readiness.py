@@ -52,4 +52,15 @@ class RaucLiveReadinessTests(unittest.TestCase):
         with mock.patch.object(M['shutil'],'which',return_value='/usr/bin/rauc'), mock.patch.object(M['sp'],'run',return_value=response):
             self.assertEqual(M['inspect_rauc_slot_status']()['status'],'unavailable')
 
+    def test_storage_recovery_is_reported_without_claiming_update_enforcement(self):
+        inventory={'growth':{'status':'pending'},'transactions':{'status':'observed','unresolved':[]},
+                   'replication_jobs':{'status':'observed','unresolved':[{'id':'a'*16,'state':'failed'}]}}
+        overrides={'inspect_system_update':lambda:{},'inspect_rauc_slot_status':lambda:{'status':'observed'},
+                   'inspect_update_boot_identity':lambda:{'status':'observed'},'adoption_host_recovery_inventory':lambda:inventory}
+        with mock.patch.dict(M['system_update_readiness'].__globals__,overrides):result=M['system_update_readiness']()
+        self.assertFalse(result['real_update_blocking_enabled'])
+        self.assertTrue(any('image growth' in reason for reason in result['reasons']))
+        self.assertTrue(any('Replication jobs' in reason for reason in result['reasons']))
+        self.assertEqual(result['host_storage_recovery'],inventory)
+
 if __name__=='__main__': unittest.main()

@@ -83,6 +83,24 @@ class ReplicationJobTests(unittest.TestCase):
         self.assertEqual(observed['state'],'failed');self.assertEqual(observed['id'],record['id'])
         self.assertIn('stale',observed['observation'])
 
+    def test_job_inventory_is_available_during_active_copy_lock(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        expected=self.job_rows()[0]
+        with M['replication_jobs_locked']():result=M['replication_jobs_observe']()
+        self.assertEqual(result['status'],'observed')
+        self.assertEqual(result['unresolved'][0]['id'],expected['id'])
+        with M['replication_jobs_locked'](),contextlib.redirect_stdout(io.StringIO()) as out:M['replication_job_command']('jobs')
+        self.assertIn(expected['id'],out.getvalue())
+
+    def test_incomplete_or_unsafe_job_inventory_is_never_reported_clean(self):
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))
+        job=self.job_rows()[0]['id'];path=self.state/'replication-jobs'/job/'gate.json'
+        path.write_text('{invalid')
+        result=M['replication_jobs_observe']()
+        self.assertEqual(result['status'],'incomplete');self.assertEqual(result['jobs'][0]['state'],'unavailable')
+
     def test_observation_rejects_symlink_journal(self):
         with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('failed'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(RuntimeError):M['replication_job_run'](str(self.src),str(self.dst))

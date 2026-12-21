@@ -3824,11 +3824,17 @@ def system_update_readiness():
     path=inspect_system_update()
     slots=inspect_rauc_slot_status()
     boot=inspect_update_boot_identity()
+    host_recovery=adoption_host_recovery_inventory()
     reasons=[]
     try: update_inspection_projection(path)
     except (ValueError,TypeError,KeyError): reasons.append('RAUC service, config, or handler inventory is incomplete.')
     if slots.get('status')!='observed': reasons.append('RAUC slot status is unavailable or ambiguous.')
     if boot.get('status')!='observed': reasons.append('Boot identity is unavailable.')
+    if host_recovery['growth'].get('status')=='pending': reasons.append('Software image growth is pending recovery.')
+    if host_recovery['transactions'].get('unresolved'): reasons.append('Package transactions are pending recovery.')
+    if host_recovery['replication_jobs'].get('unresolved'): reasons.append('Replication jobs are running or pending recovery.')
+    if host_recovery['replication_jobs'].get('status') in ('unavailable','incomplete'):
+        reasons.append('Replication job inventory could not be fully observed.')
     reasons.extend(['Effective SteamOS RAUC configuration and update-path coverage are not verified.',
                     'Persistent transaction, staging result, target build, and post-boot recovery are not implemented.',
                     'Account migration and an enforced update gate are not implemented.'])
@@ -3839,7 +3845,7 @@ def system_update_readiness():
                                    'durable staging outcome','post-boot account and storage checks']}
     return {'readiness':'blocked','real_update_blocking_enabled':False,
             'meaning':'Diagnostic denial only; SteamOS updates are not intercepted.',
-            'reasons':reasons,'recovery':recovery,'boot':boot,'rauc_slots':slots,'update_path':path}
+            'reasons':reasons,'recovery':recovery,'host_storage_recovery':host_recovery,'boot':boot,'rauc_slots':slots,'update_path':path}
 
 
 def rauc_unit_paths(fragment,dropins):
@@ -4862,6 +4868,7 @@ def adoption_probe_image(candidate):
 def adoption_host_recovery_inventory():
     """Report local journal status without writing, locking, retrying or repairing."""
     result={'growth':{'status':'unavailable'},'transactions':{'status':'unavailable'},
+            'replication_jobs':replication_jobs_observe(),
             'limitations':['Only visible host-side records are inspected; absence does not prove a consistent copy.',
                            'Transaction state may change while this report is generated.']}
     try:
@@ -4921,7 +4928,8 @@ def storage_adoption_inspect(candidate):
             observed_uuid=image_probe.get('uuid'); configured_uuid=config.get('storage_uuid')
             image_probe['matches_configured_uuid']=(observed_uuid==configured_uuid) if observed_uuid and configured_uuid else None
         recovery=adoption_host_recovery_inventory()
-        attention=(recovery['growth'].get('status')=='pending' or bool(recovery['transactions'].get('unresolved')))
+        attention=(recovery['growth'].get('status')=='pending' or bool(recovery['transactions'].get('unresolved')) or
+                   bool(recovery['replication_jobs'].get('unresolved')))
         return {'operation':'read_only_adoption_inspection','selected':candidate,'kind':kind,
                 'image_signature':image_probe,'host_recovery':recovery,
                 'recovery_assessment':'attention_required' if attention else 'unknown',
@@ -5742,6 +5750,43 @@ def replication_job_observe(job_id):
         for fd in reversed(fds):os.close(fd)
 
 
+def replication_jobs_observe():
+    """Inventory user-owned journals without acquiring locks or creating files."""
+    fds=[]
+    try:
+        if os.path.realpath(str(STATE))!=str(STATE):raise ValueError('unsafe state path')
+        parent=os.open(STATE,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC);fds.append(parent)
+        st=os.fstat(parent)
+        if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)&0o7022:raise ValueError('unsafe state directory')
+        try:jobs=os.open('replication-jobs',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
+        except FileNotFoundError:
+            return {'status':'not_present','jobs':[],'unresolved':[]}
+        fds.append(jobs);observed=os.fstat(jobs)
+        if observed.st_uid!=os.getuid() or stat.S_IMODE(observed.st_mode)!=0o700 or observed.st_nlink==0:
+            raise ValueError('unsafe journal directory')
+        rows=[];incomplete=False
+        with os.scandir(jobs) as entries:
+            for count,entry in enumerate(entries):
+                if count>=10000:raise ValueError('too many journal entries')
+                if not REPLICATION_JOB_ID.fullmatch(entry.name):continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):raise ValueError('unsafe job entry')
+                    record=replication_job_observe(entry.name)
+                    rows.append(record)
+                except (OSError,ValueError,RuntimeError):
+                    incomplete=True;rows.append({'id':entry.name,'state':'unavailable'})
+        named=os.stat('replication-jobs',dir_fd=parent,follow_symlinks=False)
+        if (observed.st_dev,observed.st_ino)!=(named.st_dev,named.st_ino):raise ValueError('journal directory changed')
+        after=os.fstat(jobs)
+        if (observed.st_mtime_ns,observed.st_ctime_ns)!=(after.st_mtime_ns,after.st_ctime_ns):incomplete=True
+        rows.sort(key=lambda row:row['id'])
+        return {'status':'incomplete' if incomplete else 'observed','jobs':rows,
+                'unresolved':[{'id':row['id'],'state':row['state']} for row in rows if row['state'] in ('running','failed')]}
+    except (OSError,ValueError):return {'status':'unavailable','jobs':[],'unresolved':[]}
+    finally:
+        for fd in reversed(fds):os.close(fd)
+
+
 def replication_job_write(state,value):
     value['updated']=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
     replication_job_readable=json.dumps(value,sort_keys=True,separators=(',',':'))+'\n'
@@ -5814,14 +5859,15 @@ def replication_job_run(source=None,replica=None,job_id=None):
 
 
 def replication_job_command(action,job_id=None):
+    if action=='jobs':
+        result=replication_jobs_observe()
+        result['warning']='Read-only snapshots can be stale or incomplete; user-owned journals do not enforce failover or system update protection.'
+        print(json.dumps(result,indent=2));return
     if action=='job':
         value=replication_job_observe(job_id)
         value['observation']='Atomic snapshot; may be stale and does not prove storage authority.'
         print(json.dumps(value,indent=2));return
     with replication_jobs_locked() as jobs:
-        if action=='jobs':
-            rows=replication_job_entries(jobs)
-            print(json.dumps({'jobs':rows,'warning':'User-owned copy journals do not enforce failover or system update protection.'},indent=2));return
         with replication_job_record(jobs,job_id) as state:
             record=replication_job_read(state,job_id)
             if action=='abandon':

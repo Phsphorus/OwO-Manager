@@ -53,4 +53,12 @@ class AdoptionInspectionTests(unittest.TestCase):
         self.assertEqual(result['backing_mount']['filesystem_root'],'/subvolume')
         self.assertFalse(result['adopted'])
 
+    def test_pending_replication_requires_attention(self):
+        recovery={'growth':{'status':'not_present'},'transactions':{'status':'not_present'},
+                  'replication_jobs':{'status':'observed','unresolved':[{'id':'b'*16,'state':'running'}]}}
+        with mock.patch.dict(self.ns,{'adoption_host_recovery_inventory':lambda:recovery}):
+            result=M['storage_adoption_inspect'](str(self.candidate))
+        self.assertEqual(result['recovery_assessment'],'attention_required')
+        self.assertFalse(result['usable_as_offload'])
+
 if __name__=='__main__':unittest.main()
