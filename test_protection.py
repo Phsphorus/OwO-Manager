@@ -1,4 +1,4 @@
-import importlib.machinery, importlib.util, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, tempfile, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -75,6 +75,25 @@ class ProtectionTests(unittest.TestCase):
         r=self.record()
         with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'box'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'vim':'1'}):
             with self.assertRaisesRegex(RuntimeError,'tracked packages'): m.transaction_verify(r,{'scope':self.scope,'environments':{}},True)
+    def test_transaction_diff_is_read_only_and_reports_changed_inventory(self):
+        r=self.record(state='failed',before={'htop':'1','old':'1','updated':'1'})
+        before=m.read_transaction(r['id'])
+        after={'htop':'1','added':'2','updated':'3'}
+        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'box'),patch.object(m,'package_versions',return_value=after),patch.object(m,'write_transaction') as write,contextlib.redirect_stdout(io.StringIO()) as output:
+            m.transaction_diff(r,{'scope':self.scope,'environments':{}})
+        result=json.loads(output.getvalue())
+        self.assertEqual(result['added'],[{'package':'added','version':'2'}])
+        self.assertEqual(result['removed'],[{'package':'old','version':'1'}])
+        self.assertEqual(result['changed'],[{'package':'updated','before':'1','after':'3'}])
+        self.assertFalse(result['transaction_resolved']);write.assert_not_called()
+        self.assertEqual(m.read_transaction(r['id']),before)
+
+    def test_transaction_diff_rejects_changed_container(self):
+        r=self.record(state='failed')
+        with patch.object(m,'environment_id',return_value='c'*64),patch.object(m,'box') as box:
+            with self.assertRaisesRegex(RuntimeError,'identity'):m.transaction_diff(r,{'scope':self.scope,'environments':{}})
+        box.assert_not_called()
+
     def test_old_transaction_state_kept_after_verification(self):
         r=self.record(state='failed')
         with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'box'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'htop':'1'}),patch.object(m,'sync'):

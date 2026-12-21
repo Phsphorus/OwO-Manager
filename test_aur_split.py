@@ -46,6 +46,7 @@ class SplitAurTests(unittest.TestCase):
                 stack.enter_context(patch.object(m,'stage',return_value='/stage'))
                 stack.enter_context(patch.object(m,'capture',side_effect=capture))
                 stack.enter_context(patch.object(m,'package_names',return_value=names))
+                stack.enter_context(patch.object(m,'aur_makepkg_with_key_review'))
                 pacman=stack.enter_context(patch.object(m,'guarded_pacman'))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 stack.enter_context(contextlib.redirect_stderr(io.StringIO()))

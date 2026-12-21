@@ -707,6 +707,147 @@ def install_archives(data,files):
         track(data,names)
         record_package_origins(data,names,'archive',None,None); save(data)
     finally: cleanup_stage(d)
+
+
+AUR_KEYSERVER='hkps://keys.openpgp.org'
+AUR_GPG_MAX=4*1024*1024
+
+
+def aur_container_command(args,*,input_bytes=None,timeout=60):
+    """Run a bounded noninteractive key/metadata operation as the Distrobox user."""
+    try:
+        stdin_options={'stdin':sp.DEVNULL} if input_bytes is None else {'input':input_bytes}
+        result=sp.run(['distrobox','enter',BOX,'--',*args],stdout=sp.PIPE,stderr=sp.PIPE,
+                      timeout=timeout,check=False,**stdin_options)
+    except (OSError,sp.TimeoutExpired) as exc:
+        raise RuntimeError('AUR key operation failed or timed out') from exc
+    if len(result.stdout)>AUR_GPG_MAX or len(result.stderr)>AUR_GPG_MAX:
+        raise RuntimeError('AUR key operation returned excessive output; no signature verification was bypassed')
+    if result.returncode!=0:
+        detail=aur_safe_text(result.stderr.decode('utf-8',errors='replace'),300)
+        raise RuntimeError('AUR key operation failed'+(': '+detail if detail else '')+'; no signature verification was bypassed')
+    return result.stdout
+
+
+def aur_declared_fingerprints(work):
+    raw=aur_container_command(['/bin/bash','-ec','cd "$1"; export LC_ALL=C; makepkg --printsrcinfo','bash',work])
+    if len(raw)>1024*1024: raise RuntimeError('AUR recipe metadata is too large')
+    try: text=raw.decode('utf-8')
+    except UnicodeError as exc: raise RuntimeError('Invalid AUR recipe metadata') from exc
+    keys=[]
+    for line in text.splitlines():
+        match=re.fullmatch(r'\s*validpgpkeys\s*=\s*([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\s*',line)
+        if match:
+            key=match.group(1).upper()
+            if key not in keys:keys.append(key)
+        elif re.match(r'^\s*validpgpkeys\s*=',line):
+            raise RuntimeError('AUR recipe has an unsupported signing-key fingerprint')
+    if len(keys)>16: raise RuntimeError('Too many signing keys in AUR recipe')
+    return keys
+
+
+def aur_match_missing_keys(missing,declared):
+    if not missing or len(missing)>16: raise RuntimeError('Missing signing keys could not be identified safely')
+    result=[]
+    for keyid in missing:
+        if not isinstance(keyid,str) or not re.fullmatch(r'[0-9A-F]{16,64}',keyid):
+            raise RuntimeError('Invalid missing signing-key identifier')
+        matches=[value for value in declared if value.endswith(keyid)]
+        if len(matches)!=1:
+            raise RuntimeError('Missing signing key cannot be uniquely matched to a full fingerprint in the reviewed recipe')
+        if matches[0] not in result:result.append(matches[0])
+    return result
+
+
+def aur_primary_fingerprint(raw):
+    try: text=raw.decode('utf-8')
+    except UnicodeError as exc: raise RuntimeError('Invalid public-key listing') from exc
+    pending=False; primary=[]
+    for line in text.splitlines():
+        fields=line.split(':')
+        if fields[0]=='pub':
+            if pending: raise RuntimeError('Public-key listing has no primary fingerprint')
+            pending=True
+        elif fields[0] in ('sub','uid','uat','sec','ssb') and pending:
+            raise RuntimeError('Public-key listing has no primary fingerprint')
+        elif fields[0]=='fpr' and pending:
+            if len(fields)<10 or not re.fullmatch(r'[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}',fields[9]):
+                raise RuntimeError('Invalid primary fingerprint')
+            primary.append(fields[9].upper());pending=False
+    if pending or len(primary)!=1: raise RuntimeError('Downloaded key does not contain exactly one primary key')
+    return primary[0]
+
+
+def aur_review_import_key(stage_dir,fingerprint):
+    if not sys.stdin.isatty(): raise RuntimeError('Signing-key review requires an interactive terminal')
+    if not re.fullmatch(r'[0-9A-F]{40}|[0-9A-F]{64}',fingerprint):
+        raise RuntimeError('Invalid signing-key fingerprint')
+    keyhome=stage_dir+'/key-review-'+os.urandom(8).hex()
+    box('mkdir','-m','0700','--',keyhome)
+    prefix=['gpg','--no-options','--homedir',keyhome,'--batch','--no-tty']
+    print('[AUR] Fetching the declared public key into an isolated temporary keyring from '+AUR_KEYSERVER,flush=True)
+    aur_container_command(prefix+['--keyserver',AUR_KEYSERVER,'--recv-keys',fingerprint])
+    listing=aur_container_command(prefix+['--with-colons','--fingerprint','--list-keys',fingerprint])
+    if aur_primary_fingerprint(listing)!=fingerprint:
+        raise RuntimeError('Downloaded primary-key fingerprint differs from the reviewed recipe')
+    exported=aur_container_command(prefix+['--export-options','export-minimal','--export',fingerprint])
+    if not exported: raise RuntimeError('Downloaded public key is empty')
+    shown=aur_container_command(['gpg','--batch','--no-tty','--with-colons','--import-options','show-only','--dry-run','--import'],input_bytes=exported)
+    if aur_primary_fingerprint(shown)!=fingerprint:
+        raise RuntimeError('Exported public key differs from the reviewed fingerprint')
+    print('[AUR] Recipe-declared primary fingerprint: '+fingerprint,flush=True)
+    print('[AUR] Independently verify this fingerprint with the software publisher. A keyserver or recipe alone does not establish identity.',flush=True)
+    print("[AUR] Import goes to the build user's GPG keyring, which may be shared with the host.",flush=True)
+    if input('Import this reviewed public key and retry signature verification? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('Signing-key import declined; build remains unverified')
+    aur_container_command(['gpg','--batch','--no-tty','--import'],input_bytes=exported)
+    installed=aur_container_command(['gpg','--batch','--no-tty','--with-colons','--fingerprint','--list-keys',fingerprint])
+    if aur_primary_fingerprint(installed)!=fingerprint:
+        raise RuntimeError('Imported key could not be verified in the build user keyring')
+
+
+def aur_makepkg_once(work,out):
+    """Forward makepkg output, collecting only explicit unknown-key IDs."""
+    cmd=['distrobox','enter',BOX,'--','/bin/bash','-ec',
+         'test "$(id -u)" != 0; cd "$1"; export PKGDEST="$2" LC_ALL=C; makepkg --syncdeps --cleanbuild --log',
+         'bash',work,out]
+    process=sp.Popen(cmd,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors='replace',bufsize=1)
+    missing=[]
+    try:
+        for line in process.stdout:
+            print(line,end='',flush=True)
+            for found in re.findall(r'unknown public key\s+([0-9A-Fa-f]{16,64})(?![0-9A-Fa-f])',line,re.I):
+                key=found.upper()
+                if key not in missing:
+                    if len(missing)>=16: raise RuntimeError('Too many missing signing keys')
+                    missing.append(key)
+        code=process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:process.wait(timeout=5)
+            except sp.TimeoutExpired:process.kill();process.wait()
+        raise
+    finally:process.stdout.close()
+    return code,missing,cmd
+
+
+def aur_makepkg_with_key_review(work,out,stage_dir,digest,allow_review):
+    code,missing,cmd=aur_makepkg_once(work,out)
+    if code==0:return
+    if not allow_review or not missing:raise sp.CalledProcessError(code,cmd)
+    if capture('sha256sum',work+'/PKGBUILD').split()[0]!=digest:
+        raise RuntimeError('Approved AUR recipe changed before signing-key review')
+    declared=aur_declared_fingerprints(work)
+    for fingerprint in aur_match_missing_keys(missing,declared):
+        aur_review_import_key(stage_dir,fingerprint)
+    if capture('sha256sum',work+'/PKGBUILD').split()[0]!=digest:
+        raise RuntimeError('Approved AUR recipe changed before retry')
+    print('[AUR] Retrying makepkg with normal checksum and signature verification enabled.',flush=True)
+    code,_,cmd=aur_makepkg_once(work,out)
+    if code:raise sp.CalledProcessError(code,cmd)
+
+
 def build_recipe(data,source,aur=False,approved=None):
     # Work inside the container, never execute recipes on the host.
     d=stage(); work=d+'/recipe'; out=d+'/out'
@@ -731,7 +872,7 @@ def build_recipe(data,source,aur=False,approved=None):
         ensure_ntsync([approved[0]] if approved else [])
         direct_package_preflight(['base-devel','git'])
         guarded_pacman('-Su','--needed','base-devel','git')
-        box('/bin/bash','-ec','test "$(id -u)" != 0; cd "$1"; export PKGDEST="$2"; makepkg --syncdeps --cleanbuild --log','bash',work,out)
+        aur_makepkg_with_key_review(work,out,d,approved[2] if approved else None,allow_review=approved is not None)
         paths=capture('find',out,'-maxdepth','1','-type','f','-printf','%p\n').splitlines()
         paths=sorted(x for x in paths if PACKAGE_FILE.fullmatch(Path(x).name))
         names=package_names(paths)
@@ -1213,8 +1354,8 @@ def read_transaction(tid):
     return record
 
 def transaction_command(args):
-    usage='Usage: owo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV'
-    if len(args)>=2 and args[0] in ('verify','recover'):
+    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV'
+    if len(args)>=2 and args[0] in ('diff','verify','recover'):
         transaction_recovery_command(args); return
     if args==['list']:
         path=transaction_dir()
@@ -1635,8 +1776,31 @@ def transaction_verify(record,envs,accept=False,allow_missing_docs=False):
     write_transaction(record)
     print('[OwOffload] Transaction '+record['id']+' verified; mutation barrier cleared.')
 
+
+
+def transaction_diff(record,envs):
+    """Display current package inventory differences without resolving a journal."""
+    scope=envs['scope'];name=record['environment']
+    if record.get('scope')!=scope: raise RuntimeError('Transaction belongs to different storage')
+    before=record.get('before')
+    if (not isinstance(before,dict) or not all(isinstance(k,str) and valid(k) and isinstance(v,str) and v for k,v in before.items())):
+        raise RuntimeError('Transaction has no valid before inventory')
+    container=ready_environment(envs,name);ident=environment_id(container)
+    if ident!=record.get('container_id'): raise RuntimeError('Original container identity is no longer available')
+    with environment_box(container):
+        box('true');after=package_versions()
+    if environment_scope()!=scope or environment_id(container)!=ident:
+        raise RuntimeError('Storage or container identity changed during inventory comparison')
+    added=[{'package':k,'version':after[k]} for k in sorted(after.keys()-before.keys())]
+    removed=[{'package':k,'version':before[k]} for k in sorted(before.keys()-after.keys())]
+    changed=[{'package':k,'before':before[k],'after':after[k]} for k in sorted(before.keys()&after.keys()) if before[k]!=after[k]]
+    print(json.dumps({'transaction':record['id'],'state':record['state'],'added':added,'removed':removed,'changed':changed,
+                      'transaction_resolved':False,'warning':'Inventory comparison only; package integrity and transaction safety are not established.'},indent=2))
+
+
 def transaction_recovery_command(args):
     action,tid,*rest=args
+    if action=='diff' and rest: raise RuntimeError('Usage: owo transaction diff ID')
     if action=='verify' and (len(set(rest))!=len(rest) or any(x not in ('--accept','--allow-missing-docs') for x in rest)): raise RuntimeError('Usage: owo transaction verify ID [--accept] [--allow-missing-docs]')
     if action=='recover' and len(rest)!=1: raise RuntimeError('Usage: owo transaction recover ID NEW_ENV')
     STATE.mkdir(parents=True,exist_ok=True)
@@ -1644,7 +1808,8 @@ def transaction_recovery_command(args):
         fcntl.flock(lock,fcntl.LOCK_EX)
         scope=environment_scope(); envs=environment_registry(scope); record=read_transaction(tid)
         if record.get('scope')!=scope: raise RuntimeError('Transaction belongs to different storage')
-        if action=='verify': transaction_verify(record,envs,accept='--accept' in rest,allow_missing_docs='--allow-missing-docs' in rest)
+        if action=='diff': transaction_diff(record,envs)
+        elif action=='verify': transaction_verify(record,envs,accept='--accept' in rest,allow_missing_docs='--allow-missing-docs' in rest)
         else:
             sid=record.get('snapshot')
             if not sid: raise RuntimeError('Transaction has no recovery snapshot; no automatic rollback is possible')
@@ -5487,7 +5652,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
