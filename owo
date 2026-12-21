@@ -4865,6 +4865,51 @@ def adoption_probe_image(candidate):
         if fd is not None: os.close(fd)
 
 
+def adoption_compare_images(first,second):
+    """Compare two selected regular image files; never authorize activation."""
+    paths=(first,second);fds=[]
+    for path in paths:
+        if (not isinstance(path,str) or not path.startswith('/') or path=='/' or '\x00' in path or
+                os.path.normpath(path)!=path or os.path.realpath(path)!=path):
+            raise RuntimeError('Image comparison requires absolute paths without symlink components')
+    def fingerprint(value):
+        return (value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+    try:
+        for path in paths:
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK);fds.append(fd)
+        before=[os.fstat(fd) for fd in fds]
+        if any(not stat.S_ISREG(st.st_mode) for st in before):
+            raise RuntimeError('Image comparison accepts regular files only')
+        if (before[0].st_dev,before[0].st_ino)==(before[1].st_dev,before[1].st_ino):
+            raise RuntimeError('Image comparison requires two distinct files, not aliases')
+        mount_ids=[replication_fd_mount_id(fd) for fd in fds]
+        digests=[]
+        for index,fd in enumerate(fds):
+            digest=hashlib.sha256();read=0
+            with progress('Read image '+str(index+1)+' of 2 for content comparison'):
+                while True:
+                    block=os.read(fd,1024*1024)
+                    if not block:break
+                    read+=len(block)
+                    if read>before[index].st_size:raise RuntimeError('Image changed during comparison')
+                    digest.update(block)
+            if read!=before[index].st_size:raise RuntimeError('Image changed during comparison')
+            digests.append(digest.hexdigest())
+        for index,(path,fd) in enumerate(zip(paths,fds)):
+            after=os.fstat(fd);named=os.stat(path,follow_symlinks=False)
+            if (fingerprint(before[index])!=fingerprint(after) or fingerprint(after)!=fingerprint(named) or
+                    replication_fd_mount_id(fd)!=mount_ids[index] or os.path.realpath(path)!=path):
+                raise RuntimeError('Image or mount changed during comparison; result discarded')
+        return {'result':'matching' if before[0].st_size==before[1].st_size and digests[0]==digests[1] else 'different',
+                'images':[{'path':path,'size_bytes':before[i].st_size,'sha256':digests[i]} for i,path in enumerate(paths)],
+                'activation_implemented':False,
+                'warning':'Read-only byte comparison only. A match does not prove filesystem integrity, quiescence, independent storage, or which image is authoritative. External raw writes and other mount namespaces may not be detected.'}
+    except OSError as exc:
+        raise RuntimeError('Image comparison could not safely read the selected files') from exc
+    finally:
+        for fd in fds:os.close(fd)
+
+
 def adoption_host_recovery_inventory():
     """Report local journal status without writing, locking, retrying or repairing."""
     result={'growth':{'status':'unavailable'},'transactions':{'status':'unavailable'},
@@ -5891,6 +5936,9 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','inspect']:
         if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
+    if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','compare-images']:
+        if len(sys.argv)!=6: raise RuntimeError('Usage: owo storage adopt compare-images IMAGE1 IMAGE2')
+        print(json.dumps(adoption_compare_images(sys.argv[4],sys.argv[5]),indent=2)); return
     if len(sys.argv)>1 and sys.argv[1]=='replication':
         if len(sys.argv)==4 and sys.argv[2]=='self-test': replication_self_test(sys.argv[3]); return
         if sys.argv[2:]==['jobs']: replication_job_command('jobs'); return
@@ -6001,7 +6049,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback]\nowo replication self-test MOUNT | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files\nowo doctor [--repair] | logs [N] | system-update rehearsal start|status | readiness | self-test | inspect | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

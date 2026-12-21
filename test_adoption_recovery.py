@@ -42,6 +42,62 @@ class ImageProbeTests(unittest.TestCase):
             with mock.patch.object(M['shutil'],'which',return_value='/usr/sbin/blkid'), mock.patch.object(M['sp'],'run',side_effect=change):
                 self.assertEqual(M['adoption_probe_image'](str(path))['status'],'unavailable')
 
+
+class ImageComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.first=self.root/'one.img';self.second=self.root/'two.img'
+        self.first.write_bytes(b'A'*(1024*1024)+b'B');self.second.write_bytes(self.first.read_bytes())
+
+    def compare(self):return M['adoption_compare_images'](str(self.first),str(self.second))
+
+    def test_real_file_matching_and_different_content(self):
+        result=self.compare();self.assertEqual(result['result'],'matching')
+        self.assertFalse(result['activation_implemented'])
+        self.assertEqual(result['images'][0]['sha256'],result['images'][1]['sha256'])
+        self.second.write_bytes(b'A'*(1024*1024)+b'C')
+        result=self.compare();self.assertEqual(result['result'],'different')
+        self.assertNotEqual(result['images'][0]['sha256'],result['images'][1]['sha256'])
+
+    def test_same_file_hardlink_and_symlink_are_rejected(self):
+        hard=self.root/'hard';hard.hardlink_to(self.first)
+        alias=self.root/'alias';alias.symlink_to(self.second)
+        for path in (self.first,hard,alias):
+            with self.subTest(path=path),self.assertRaises(RuntimeError):
+                M['adoption_compare_images'](str(self.first),str(path))
+
+    def test_source_change_during_second_read_invalidates_result(self):
+        old_read=os.read;inode=self.second.stat().st_ino;changed=[False]
+        def change(fd,size):
+            data=old_read(fd,size)
+            if data and not changed[0] and os.fstat(fd).st_ino==inode:
+                changed[0]=True;self.first.write_bytes(b'new data')
+            return data
+        with mock.patch.object(os,'read',side_effect=change):
+            with self.assertRaisesRegex(RuntimeError,'changed during comparison'):self.compare()
+
+    def test_path_replacement_during_read_invalidates_result(self):
+        old_read=os.read;inode=self.second.stat().st_ino;changed=[False]
+        def swap(fd,size):
+            data=old_read(fd,size)
+            if data and not changed[0] and os.fstat(fd).st_ino==inode:
+                changed[0]=True
+                replacement=self.root/'replacement';replacement.write_bytes(self.first.read_bytes())
+                replacement.replace(self.first)
+            return data
+        with mock.patch.object(os,'read',side_effect=swap):
+            with self.assertRaisesRegex(RuntimeError,'changed during comparison'):self.compare()
+
+    def test_different_sizes_and_empty_files(self):
+        self.first.write_bytes(b'');self.second.write_bytes(b'x')
+        self.assertEqual(self.compare()['result'],'different')
+        self.second.write_bytes(b'');self.assertEqual(self.compare()['result'],'matching')
+
+    def test_parent_symlink_and_directories_rejected(self):
+        alias=self.root/'parent';alias.symlink_to(self.root,target_is_directory=True)
+        for path in (str(alias/'two.img'),str(self.root),'relative'):
+            with self.subTest(path=path),self.assertRaises(RuntimeError):M['adoption_compare_images'](str(self.first),path)
+
 class HostRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
