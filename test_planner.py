@@ -53,7 +53,8 @@ class PlannerTests(unittest.TestCase):
     def test_unknown_or_missing_never_triggers_new_environment(self):
         for status in ('missing','blocked'):
             p=Mock(return_value=plan(status))
-            with self.assertRaisesRegex(RuntimeError,'not a confirmed conflict'):
+            expected='not found in repositories' if status=='missing' else 'not a confirmed conflict'
+            with self.assertRaisesRegex(RuntimeError,expected):
                 m.choose_placement(self.envs,self.primary,['vlc'],p)
             p.assert_called_once_with('default',['vlc'])
     def test_existing_owner_not_duplicated(self):

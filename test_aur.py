@@ -1,4 +1,4 @@
-import importlib.machinery, importlib.util, unittest
+import contextlib, importlib.machinery, importlib.util, io, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -37,10 +37,31 @@ class AurTests(unittest.TestCase):
         with patch.object(m,'aur_rpc',return_value=[self.row('foo')]) as lookup:
             m.validate_aur_request(['aur:foo'])
             lookup.assert_called_once_with('info','foo')
-    def test_split_aur_refused(self):
+    def test_split_aur_returns_exact_recipe_base(self):
         with patch.object(m,'aur_rpc',return_value=[self.row('foo',PackageBase='bar')]):
-            with self.assertRaisesRegex(RuntimeError,'Split AUR'):
-                m.validate_aur_request(['aur:foo'])
+            self.assertEqual(m.validate_aur_request(['aur:foo']),{'foo':'bar'})
+    def test_invalid_recipe_base_is_rejected(self):
+        for base in ('../evil','bad/name','','bad;command'):
+            with self.subTest(base=base),patch.object(m,'aur_rpc',return_value=[self.row('foo',PackageBase=base)]):
+                with self.assertRaisesRegex(RuntimeError,'invalid package base'):m.validate_aur_request(['aur:foo'])
+    def test_aur_prefix_is_case_insensitive_but_package_name_is_not_changed(self):
+        self.assertEqual(m.normalize_aur_arguments(['AUR:Notepad++','Aur:otepad++','aur:foo','normal']),['aur:Notepad++','aur:otepad++','aur:foo','normal'])
+    def test_suggestions_provide_exact_quoted_split_package_command(self):
+        row={'name':'notepad++','base':'notepadpp','version':'1-1','description':'Editor','orphan':False,'outdated':False}
+        with patch.object(m,'aur_matches',return_value=[row]),contextlib.redirect_stdout(io.StringIO()) as output:
+            m.show_aur_matches('notepad++')
+        text=output.getvalue()
+        self.assertIn("'aur:notepad++'",text)
+        self.assertIn("owo install 'aur:notepad++'",text)
+        self.assertIn('Recipe base: notepadpp',text)
+        self.assertNotIn('manually',text)
+    def test_install_help_does_not_start_storage_or_package_work(self):
+        import sys
+        with patch.object(sys,'argv',['owo','install','--help']),patch.object(m,'settings',return_value={'storage_uuid':None}),patch.object(m,'setup_if_needed') as setup,contextlib.redirect_stdout(io.StringIO()) as output:
+            m.main()
+        setup.assert_not_called()
+        self.assertIn("owo install 'aur:PACKAGE'",output.getvalue())
+
     def test_non_aur_does_not_call_rpc(self):
         with patch.object(m,'aur_rpc') as lookup:
             m.validate_aur_request(['foo'])

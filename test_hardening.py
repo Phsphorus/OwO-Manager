@@ -43,7 +43,7 @@ class HardeningTests(unittest.TestCase):
                 if args[0]=='git' and 'clone' in args:
                     p=args[-1]; p.mkdir(); (p/'PKGBUILD').write_text('pkgname=foo\n')
                 else: return 'a'*40
-            with patch.object(m,'STATE',Path(tmp)),patch.object(m,'validate_aur_request'),patch.object(m.shutil,'which',return_value='/usr/bin/git'),patch.object(m.sys.stdin,'isatty',return_value=True),patch.object(m,'call',side_effect=fake),patch('builtins.input',return_value='n'),patch.object(m,'box') as box,patch.object(m,'start_record') as journal:
+            with patch.object(m,'STATE',Path(tmp)),patch.object(m,'validate_aur_request',return_value={'foo':'foo'}),patch.object(m.shutil,'which',return_value='/usr/bin/git'),patch.object(m.sys.stdin,'isatty',return_value=True),patch.object(m,'call',side_effect=fake),patch('builtins.input',return_value='n'),patch.object(m,'box') as box,patch.object(m,'start_record') as journal:
                 with self.assertRaisesRegex(RuntimeError,'no package mutation'):
                     with m.approved_aur_recipes(['aur:foo']): self.fail('Declined recipe approved')
                 box.assert_not_called(); journal.assert_not_called()

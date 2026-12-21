@@ -735,6 +735,11 @@ def build_recipe(data,source,aur=False,approved=None):
         paths=capture('find',out,'-maxdepth','1','-type','f','-printf','%p\n').splitlines()
         paths=sorted(x for x in paths if PACKAGE_FILE.fullmatch(Path(x).name))
         names=package_names(paths)
+        if approved:
+            selected=[(path,name) for path,name in zip(paths,names) if name==approved[0]]
+            if len(selected)!=1:
+                raise RuntimeError('AUR build did not produce exactly one archive for '+approved[0]+'; no built package installed')
+            paths=[selected[0][0]]; names=[selected[0][1]]
         if set(names)&set(data.get('portable',{})): raise RuntimeError('Name conflicts with imported program')
         invalidate_export_packages(data,names); save(data)
         guarded_pacman('-U','--',*paths)
@@ -857,12 +862,13 @@ def show_aur_matches(query):
     rows=aur_matches(query)
     if not rows:
         print('[AUR] No matching package names found.',flush=True); return
+    print('[AUR] Available options:',flush=True)
     for row in rows:
         flags=(' [orphaned]' if row['orphan'] else '')+(' [out-of-date]' if row['outdated'] else '')
-        print('  aur/'+row['name']+' '+row['version']+flags,flush=True)
+        print("  'aur:"+row['name']+"'"+' '+row['version']+flags,flush=True)
         if row['description']: print('    '+row['description'],flush=True)
-        if row['base']==row['name']: print('    Review/install: owo install aur:'+row['name'],flush=True)
-        else: print('    Split package; review AUR package base '+row['base']+' manually.',flush=True)
+        if row['base']!=row['name']: print('    Recipe base: '+row['base'],flush=True)
+    print("[AUR] To review and install one: owo install 'aur:"+rows[0]['name']+"'",flush=True)
     print('[AUR] Community recipes are untrusted; no software was installed. Review the recipe before building.',flush=True)
 
 def suggest_missing_aur(plan,targets):
@@ -877,38 +883,40 @@ def suggest_missing_aur(plan,targets):
             print('[AUR] Lookup unavailable: '+aur_safe_text(str(e),200),file=sys.stderr)
 
 def validate_aur_request(args):
-    if not any(x.startswith('aur:') for x in args): return
+    if not any(x.startswith('aur:') for x in args): return {}
     if not all(x.startswith('aur:') for x in args): raise RuntimeError('Install AUR targets separately from repository targets')
+    bases={}
     for arg in args:
         name=packages([arg[4:]])[0]
         if len(name)>128: raise RuntimeError('AUR package name too long')
-        # Exact lookup before the primary mutation journal or dependency
-        # upgrades. A nonexistent AUR package cannot strand a transaction.
         rows=aur_rpc('info',name)
         hits=[row for row in rows if isinstance(row,dict) and row.get('Name')==name]
         if len(hits)!=1:
             print('[AUR] Exact package not found: '+name,file=sys.stderr)
             suggest_missing_aur({'status':'missing','missing':[name]},[name])
-            raise RuntimeError('AUR target not found; no package mutation started')
-        if hits[0].get('PackageBase')!=name:
-            raise RuntimeError('Split AUR package; review package base manually: '+aur_safe_text(hits[0].get('PackageBase'),128))
+            raise RuntimeError('AUR target not found; package names are case-sensitive and no package mutation started')
+        base=hits[0].get('PackageBase')
+        if not isinstance(base,str) or len(base)>128 or not valid(base):
+            raise RuntimeError('AUR returned an invalid package base; no package mutation started')
+        bases[name]=base
+    return bases
 
 @contextmanager
 def approved_aur_recipes(args):
-    validate_aur_request(args)
+    bases=validate_aur_request(args)
     if not sys.stdin.isatty(): raise RuntimeError('AUR recipe review requires an interactive terminal')
     if not shutil.which('git'): raise RuntimeError('Host git is required to review AUR recipes before dependency changes')
     with tempfile.TemporaryDirectory(prefix='owo-aur-review-',dir=STATE) as tmp:
         recipes=[]
         for i,arg in enumerate(args):
-            name=arg[4:]; path=Path(tmp)/str(i)
-            call('git','-c','core.hooksPath=/dev/null','clone','--no-recurse-submodules','--','https://aur.archlinux.org/'+name+'.git',path)
+            name=arg[4:]; base=bases[name]; path=Path(tmp)/str(i)
+            call('git','-c','core.hooksPath=/dev/null','clone','--no-recurse-submodules','--','https://aur.archlinux.org/'+base+'.git',path)
             commit=call('git','-C',path,'rev-parse','HEAD',capture=True).strip()
             recipe=path/'PKGBUILD'
             if not re.fullmatch(r'[a-f0-9]{40}',commit) or recipe.is_symlink() or not recipe.is_file() or recipe.stat().st_size>1024**2:
                 raise RuntimeError('AUR checkout does not contain a safe regular PKGBUILD')
             raw=recipe.read_bytes()
-            print('[REVIEW] AUR '+name+' at '+commit,flush=True)
+            print('[REVIEW] AUR '+name+' (recipe base '+base+') at '+commit,flush=True)
             # Display control characters harmlessly; the original bytes are
             # copied unchanged, not evaluated by this review.
             print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in raw.decode('utf-8',errors='replace')),flush=True)
@@ -918,6 +926,9 @@ def approved_aur_recipes(args):
                 raise RuntimeError('Build declined; no package mutation started')
             recipes.append((name,recipe,commit,hashlib.sha256(raw).hexdigest()))
         yield recipes
+
+def normalize_aur_arguments(args):
+    return ['aur:'+x[4:] if x[:4].lower()=='aur:' else x for x in args]
 
 def external_install_requested(args):
     return any(x.startswith('aur:') or Path(x).expanduser().is_file() or '/' in x or x.startswith('.') or PACKAGE_FILE.fullmatch(x) or x.lower().endswith('.appimage') for x in args)
@@ -2128,6 +2139,7 @@ def choose_placement(envs,primary,targets,planner):
         plan=planner(name,targets); status=plan['status']
         print('[PLAN] '+name+': '+status+' — '+plan['detail'],flush=True)
         if status=='compatible': return name
+        if status=='missing': raise RuntimeError('Requested package not found in repositories; see the AUR options above if available')
         if status not in ('conflict','removal'):
             raise RuntimeError('Placement stopped: '+plan['detail']+'; not a confirmed conflict')
     if not allow_new: raise RuntimeError('Existing package owner has a conflict; no duplicate environment created')
@@ -5396,7 +5408,11 @@ def main():
         account_preflight(sys.argv[3]); return
     UUID=settings()['storage_uuid']
     action,*args=sys.argv[1:] or (['setup'] if not UUID and sys.stdin.isatty() else ['help'])
+    if action in ('install','-S'):
+        args=normalize_aur_arguments(args)
     action={'uninstall':'remove','-S':'install','-R':'remove','-Ss':'search','-Syu':'update','-h':'help','--help':'help'}.get(action,action)
+    if action=='install' and args in (['--help'],['-h']):
+        print("Usage: owo install PACKAGE | owo install 'aur:PACKAGE' | owo install --host PACKAGE\nAUR package names are case-sensitive. OwO shows the recipe for review before building."); return
     if action=='version':
         print('OwO Manager '+VERSION); return
     if action=='config':
