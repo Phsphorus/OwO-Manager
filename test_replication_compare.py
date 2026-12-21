@@ -35,6 +35,15 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn('--exclude=/db/Software/Software/Linux/Software.img',args)
         self.assertEqual(args[-3:],['--',SRC+'/',DST+'/'])
 
+    def test_readonly_source_can_be_compared_without_writes(self):
+        inventory=copy.deepcopy(INVENTORY);inventory['source']['mode']='ro'
+        run=self.run_compare(inventory=inventory)
+        self.assertIn('--dry-run',run.call_args.args[0])
+
+    def test_unknown_source_mode_is_denied(self):
+        inventory=copy.deepcopy(INVENTORY);inventory['source']['mode']='unknown'
+        with self.assertRaisesRegex(RuntimeError,'source mount mode is unknown'):self.run_compare(inventory=inventory)
+
     def test_nested_mount_or_unknown_active_image_denies_before_running(self):
         with self.assertRaisesRegex(RuntimeError,'nested mounts'): self.run_compare(nested=[SRC+'/mounted'])
         bad=copy.deepcopy(INVENTORY);bad['active_software_image']['status']='unavailable'

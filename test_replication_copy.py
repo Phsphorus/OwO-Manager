@@ -204,6 +204,19 @@ class CopyMissingTests(unittest.TestCase):
         self.assertFalse(report['replication_ready']);self.assertFalse(report['failover_ready'])
         self.assertEqual((self.dst/'new/file.txt').read_bytes(),b'new contents')
 
+    def test_readonly_source_can_copy_without_modifying_source(self):
+        mm=str(os.major(self.src.stat().st_dev))+':'+str(os.minor(self.src.stat().st_dev))
+        inventory={'source':{'mode':'ro','device':mm,'uuid':'source'},
+                   'replica':{'mode':'rw','device':mm,'uuid':'replica'},
+                   'active_software_image':{'status':'observed','backing_uuid':'source',
+                      'backing_mountpoint':str(self.src),'backing_file':str(self.image)}}
+        original=(self.src/'new/file.txt').read_bytes()
+        ns=M['replication_copy_missing'].__globals__
+        with mock.patch.dict(ns,{'replication_inspect':lambda a,b:inventory,'replication_nested_mounts':lambda roots:[]}),contextlib.redirect_stderr(io.StringIO()),contextlib.redirect_stdout(io.StringIO()):
+            M['replication_copy_missing'](str(self.src),str(self.dst))
+        self.assertEqual((self.src/'new/file.txt').read_bytes(),original)
+        self.assertEqual((self.dst/'new/file.txt').read_bytes(),original)
+
     def test_command_without_apply_does_not_call_copy(self):
         import sys
         ns=M['main'].__globals__;fn=mock.Mock()

@@ -180,6 +180,23 @@ class ReplicationJobTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'read/write'):M['replication_job_run'](str(self.src),str(self.dst))
         self.assertEqual(self.job_rows(),[])
 
+    def test_readonly_source_job_copies_and_records_mount_mode(self):
+        self.inventory['source']['mode']='ro'
+        with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0]
+        self.assertEqual(row['identity']['source']['mode'],'ro')
+        self.assertEqual(row['state'],'partial_complete')
+        self.assertEqual((self.dst/'new.txt').read_bytes(),(self.src/'new.txt').read_bytes())
+
+    def test_readonly_source_job_refuses_resume_after_mode_change(self):
+        self.inventory['source']['mode']='ro'
+        with mock.patch.dict(self.ns,{'replication_copy_missing':mock.Mock(side_effect=RuntimeError('interrupted'))}),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):M['replication_job_run'](str(self.src),str(self.dst))
+        row=self.job_rows()[0];self.inventory['source']['mode']='rw'
+        with self.assertRaisesRegex(RuntimeError,'identity changed'):M['replication_job_run'](job_id=row['id'])
+        self.assertEqual(self.job_rows()[0]['state'],'failed')
+
     def test_preflight_failure_does_not_leave_unresolved_job(self):
         self.inventory['active_software_image']['status']='unknown'
         with self.assertRaisesRegex(RuntimeError,'active software image'):M['replication_job_run'](str(self.src),str(self.dst))

@@ -4145,11 +4145,10 @@ def update_warning_markup(report):
     """Build a self-contained Qt rich-text header; no network or asset installation."""
     # Steam mark from Simple Icons (CC0-1.0); Steam is a Valve trademark.
     mark=('M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 11.999-5.373 11.999-12S18.605 0 11.979 0zM7.54 18.21l-1.473-.61c.262.543.714.999 1.314 1.25 1.297.539 2.793-.076 3.332-1.375.263-.63.264-1.319.005-1.949s-.75-1.121-1.377-1.383c-.624-.26-1.29-.249-1.878-.03l1.523.63c.956.4 1.409 1.5 1.009 2.455-.397.957-1.497 1.41-2.454 1.012H7.54zm11.415-9.303c0-1.662-1.353-3.015-3.015-3.015-1.665 0-3.015 1.353-3.015 3.015 0 1.665 1.35 3.015 3.015 3.015 1.663 0 3.015-1.35 3.015-3.015zm-5.273-.005c0-1.252 1.013-2.266 2.265-2.266 1.249 0 2.266 1.014 2.266 2.266 0 1.251-1.017 2.265-2.266 2.265-1.253 0-2.265-1.014-2.265-2.265z')
-    color='#ef6464' if report['severity']=='error' else '#f1b84b'
-    svg=('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32">'
-         '<path fill="#dce8f2" transform="translate(4 4)" d="'+mark+'"/>'
-         '<path d="M5 27L27 5" stroke="#202a35" stroke-width="4.5" stroke-linecap="round"/>'
-         '<path d="M5 27L27 5" stroke="'+color+'" stroke-width="2.5" stroke-linecap="round"/></svg>')
+    svg=('<svg xmlns="http://www.w3.org/2000/svg" width="72" height="64" viewBox="0 0 40 36">'
+         '<path fill="#dce8f2" transform="translate(1 10)" d="'+mark+'"/>'
+         '<path d="M30 5 C30 2 36 2 36 5 C36 7 33 7.5 33 10" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>'
+         '<circle cx="33" cy="13.5" r="1.2" fill="#ffffff"/></svg>')
     image=base64.b64encode(svg.encode()).decode()
     title=html.escape(report['title'])
     return ('<html><body><table cellspacing="12"><tr><td valign="middle">'
@@ -5158,7 +5157,7 @@ def replication_inspect(source,replica):
         raise RuntimeError('Replication inspection denied: nested mountpoints are unsupported')
     image=replication_active_image_observation()
     concerns=[]
-    if primary['mode']!='rw': concerns.append('The proposed source is not mounted read/write.')
+    if primary['mode']=='ro': concerns.append('The proposed source is read-only; application writes may be unavailable.')
     if secondary['mode']!='ro': concerns.append('The proposed passive replica is not mounted read-only.')
     if image['status']!='observed': concerns.append('The active software image could not be identified.')
     elif image['backing_uuid']!=primary['uuid'] or image['backing_mountpoint']!=primary['mountpoint']:
@@ -5198,7 +5197,7 @@ def replication_compare(source,replica):
     program=shutil.which('rsync')
     if not program: raise RuntimeError('Comparison unavailable: rsync is not installed on the host')
     before=replication_inspect(source,replica)
-    if before['source']['mode']!='rw': raise RuntimeError('Comparison denied: proposed source is not writable')
+    if before['source']['mode'] not in ('ro','rw'): raise RuntimeError('Comparison denied: source mount mode is unknown')
     image=before['active_software_image']
     if (image.get('status')!='observed' or image.get('backing_uuid')!=before['source']['uuid'] or
             image.get('backing_mountpoint')!=source):
@@ -6057,8 +6056,8 @@ def replication_copy_missing(source,replica,expected=None,progress_hook=None,tem
     before=replication_inspect(source,replica)
     if expected is not None and replication_job_identity(before)!=expected:
         raise RuntimeError('Replication denied: source, replica or active image identity differs from the saved job')
-    if before['source']['mode']!='rw' or before['replica']['mode']!='rw':
-        raise RuntimeError('Replication denied: source and replica must be mounted read/write; no mounts were changed')
+    if before['source']['mode'] not in ('ro','rw') or before['replica']['mode']!='rw':
+        raise RuntimeError('Replication denied: source mount mode must be known and replica mounted read/write; no mounts were changed')
     image=before['active_software_image']
     if (image.get('status')!='observed' or image.get('backing_uuid')!=before['source']['uuid'] or
             image.get('backing_mountpoint')!=source):
@@ -6526,8 +6525,8 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
             if unresolved:raise RuntimeError('Unresolved replication job(s): '+', '.join(unresolved)+'; inspect or resume before starting another')
             observed=replication_inspect(source,replica)
             identity=replication_job_identity(observed)
-            if identity['source']['mode']!='rw' or identity['replica']['mode']!='rw':
-                raise RuntimeError('Replication denied: source and replica must be mounted read/write; no mounts were changed')
+            if identity['source']['mode'] not in ('ro','rw') or identity['replica']['mode']!='rw':
+                raise RuntimeError('Replication denied: source mount mode must be known and replica mounted read/write; no mounts were changed')
             image=observed['active_software_image']
             if (image.get('status')!='observed' or image.get('backing_uuid')!=observed['source']['uuid'] or
                     image.get('backing_mountpoint')!=source):

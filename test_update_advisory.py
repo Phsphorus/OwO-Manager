@@ -104,12 +104,14 @@ class UpdateAdvisoryTests(unittest.TestCase):
         self.assertNotIn('Cancel',run.call_args_list[0].args[0])
         self.assertIn('No update was started',run.call_args.args[0][-1])
 
-    def test_desktop_header_contains_crossed_steam_mark_and_safe_text(self):
+    def test_desktop_header_contains_external_question_mark_and_safe_text(self):
         report=M['system_update_advisory'](readiness())
         markup=M['update_warning_markup'](report)
         data=re.search(r'data:image/svg\+xml;base64,([^" ]+)',markup).group(1)
         svg=base64.b64decode(data).decode()
-        self.assertIn('M5 27L27 5',svg)
+        self.assertIn('M30 5 C30 2',svg)
+        self.assertIn('stroke="#ffffff"',svg)
+        self.assertNotIn('M5 27L27 5',svg)
         self.assertIn('Preview only',markup)
         report['title']='<unsafe>'
         self.assertIn('&lt;unsafe&gt;',M['update_warning_markup'](report))
