@@ -347,7 +347,11 @@ def trusted_pending(path,owner=0):
 def trusted_record(path,uid,owner=0):
     raw,_=read_regular(path,owner=owner,max_size=16384);record=json.loads(raw)
     fields={'version','id','uid','boot_id','old_mount','new_mount','root','old_image','candidate','old_uuid','new_uuid','image_uuid','original_sha256','proposed_sha256','dependents'}
-    if (not isinstance(record,dict) or set(record)!=fields or record['version']!=1 or
+    if not isinstance(record,dict):raise ValueError('Invalid switch journal')
+    version=record.get('version')
+    if version==2:fields=fields|{'selection'}
+    if (set(record)!=fields or version not in (1,2) or
+            (version==2 and record.get('selection') not in ('explicit_copy','identical_images')) or
             type(record['uid']) is not int or record['uid']!=uid or
             any(not isinstance(record[k],str) for k in fields-{'version','uid','dependents'}) or
             not isinstance(record['dependents'],list) or not all(isinstance(x,str) and x.startswith('/') for x in record['dependents']) or
@@ -378,6 +382,28 @@ def verify_pair(record):
         if switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])!=(old,new):
             raise ValueError('Backing mounts changed during verification')
         return left,[info for _,info in files]
+    finally:
+        for fd,_ in files:os.close(fd)
+
+
+def verify_selected_copy(record):
+    """Verify a deliberately selected offline copy without asserting it is current."""
+    old,new=switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])
+    files=[]
+    try:
+        for path,mount,device in ((record['old_image'],record['old_mount'],old),(record['candidate'],record['new_mount'],new)):
+            files.append(open_switch_image(path,mount,device,record['uid']))
+        a,b=files
+        if (a[1].st_dev,a[1].st_ino)==(b[1].st_dev,b[1].st_ino):raise ValueError('Original and copy must be distinct files')
+        switch_loops([a[1],b[1]])
+        print('[STORAGE] Checking the selected detached copy...',file=__import__('sys').stderr,flush=True)
+        check_image_fs(b[0],record['image_uuid'])
+        digest=hash_file(b[0],b[1].st_size)
+        for (fd,info),path in zip(files,(record['old_image'],record['candidate'])):stable_file(fd,path,info)
+        switch_loops([a[1],b[1]])
+        if switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])!=(old,new):
+            raise ValueError('Backing mounts changed during verification')
+        return digest,[info for _,info in files]
     finally:
         for fd,_ in files:os.close(fd)
 
@@ -489,7 +515,7 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             raise ValueError('Unsafe storage switch lock')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         pending=trusted_pending(marker,owner) if os.path.lexists(marker) else None
-        if action in ('stage','stage-pinned'):
+        if action in ('stage','stage-pinned','stage-selected-copy'):
             expected_count=8 if action=='stage-pinned' else 5
             if len(arguments)!=expected_count:raise ValueError('Expected source mount, destination mount, new image, software root and image UUID')
             if pending:raise ValueError('A storage switch is already pending')
@@ -506,8 +532,9 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                     'root':root,'old_image':old_image,'candidate':candidate,'old_uuid':old_uuid,'new_uuid':new_uuid,
                     'image_uuid':expected_uuid,'dependents':dependents,'original_sha256':hashlib.sha256(original).hexdigest(),
                     'proposed_sha256':hashlib.sha256(proposed).hexdigest()}
+            if action=='stage-selected-copy':record.update(version=2,selection='explicit_copy')
             check_backing_types(original,old_mount,new_mount)
-            digest,images=verify_pair(record)
+            digest,images=(verify_selected_copy(record) if action=='stage-selected-copy' else verify_pair(record))
             journal=directory/identifier;create_directory(journal,owner,0o700)
             def publish_marker_and_recheck():
                 atomic_publish(marker,encode_record({'version':1,'id':identifier}),0o644,owner,os.getegid())
@@ -524,7 +551,9 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                 finally:
                     for fd,_ in fresh:os.close(fd)
             transaction_stage(journal,fstab,original,proposed,record,owner,precommit=publish_marker_and_recheck,reload_units=switch_reload)
-            return {'result':'scheduled','id':identifier,'image_sha256':digest,'next_step':'Reboot, then run owo storage switch finalize. Do not write either image before reboot.'}
+            return {'result':'scheduled','id':identifier,'image_sha256':digest,
+                    'selection':'explicit_copy' if action=='stage-selected-copy' else 'identical_images',
+                    'next_step':'Reboot, then run owo storage switch finalize. Do not write either image before reboot.'}
         if arguments:raise ValueError('Unexpected switch arguments')
         if not pending:return {'result':'no_pending_switch'}
         journal=directory/pending['id'];check_owned_directory(journal,owner,0o700)
@@ -534,7 +563,8 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             current,_=read_regular(fstab,owner=owner)
             return {'result':'pending','id':record['id'],'origin_boot':record['boot_id'],'current_boot':boot_id(),
                     'fstab_state':'switched' if hashlib.sha256(current).hexdigest()==record['proposed_sha256'] else ('original' if hashlib.sha256(current).hexdigest()==record['original_sha256'] else 'changed'),
-                    'old_mount':record['old_mount'],'new_mount':record['new_mount'],'candidate':record['candidate']}
+                    'old_mount':record['old_mount'],'new_mount':record['new_mount'],'candidate':record['candidate'],
+                    'selection':record.get('selection','identical_images')}
         if action=='cancel':
             if boot_id()!=record['boot_id']:raise ValueError('Cannot cancel after reboot; selected image may contain new data')
             # Recheck the mounts and attached loops before restoring the old boot selection.

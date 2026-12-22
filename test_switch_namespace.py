@@ -53,6 +53,16 @@ def namespace_case():
     assert switch.run_switch('cancel',[],**kwargs)['result']=='cancelled'
     assert fstab.read_bytes()==original
     assert Path('/tmp/old/image').read_bytes()==Path('/tmp/new/image').read_bytes()
+    subprocess.run(['mount','-o','remount,bind,rw','/tmp/new'],check=True)
+    Path('/tmp/new/image').write_bytes(b'older copy with different content')
+    subprocess.run(['mount','-o','remount,bind,ro','/tmp/new'],check=True)
+    result=switch.run_switch('stage-selected-copy',[str(old),str(new),'/tmp/new/image','/tmp/software','fixture'],**kwargs)
+    assert result['selection']=='explicit_copy'
+    assert switch.run_switch('status',[],**kwargs)['selection']=='explicit_copy'
+    assert switch.run_switch('cancel',[],**kwargs)['result']=='cancelled'
+    assert fstab.read_bytes()==original
+    assert Path('/tmp/old/image').read_bytes()==b'detached software image fixture'
+    assert Path('/tmp/new/image').read_bytes()==b'older copy with different content'
     print('namespace switch passed')
 
 

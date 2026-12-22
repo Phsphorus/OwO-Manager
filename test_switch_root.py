@@ -137,6 +137,18 @@ class SwitchWorkflowTests(unittest.TestCase):
         self.assertEqual(self.run_action('status')['fstab_state'],'switched')
         self.assertEqual(self.run_action('cancel')['result'],'cancelled')
         self.assertEqual(self.fstab.read_bytes(),FSTAB);self.assertFalse(self.marker.exists())
+    def test_selected_copy_is_recorded_and_can_be_cancelled(self):
+        st=os.fstat(self.fd)
+        with mock.patch.object(switch_root,'verify_selected_copy',return_value=('b'*64,[st,st])) as verify:
+            result=self.run_action('stage-selected-copy',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
+        verify.assert_called_once();self.assertEqual(result['selection'],'explicit_copy')
+        self.assertEqual(self.run_action('status')['selection'],'explicit_copy')
+        self.assertEqual(self.run_action('cancel')['result'],'cancelled');self.assertEqual(self.fstab.read_bytes(),FSTAB)
+    def test_bad_selected_copy_does_not_change_fstab(self):
+        with mock.patch.object(switch_root,'verify_selected_copy',side_effect=ValueError('bad filesystem')):
+            with self.assertRaisesRegex(ValueError,'bad filesystem'):
+                self.run_action('stage-selected-copy',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
+        self.assertEqual(self.fstab.read_bytes(),FSTAB);self.assertFalse(self.marker.exists())
     def test_finalize_requires_new_boot_and_verified_active_image(self):
         self.stage()
         with self.assertRaisesRegex(ValueError,'Reboot'):self.run_action('finalize')
@@ -181,6 +193,19 @@ class SwitchWorkflowTests(unittest.TestCase):
         self.assertEqual(self.run_action('cancel')['result'],'cancelled')
 
 class ImagePairTests(unittest.TestCase):
+    def test_selected_copy_may_differ_but_must_pass_filesystem_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);old=root/'old';new=root/'new';old.mkdir();new.mkdir()
+            a=old/'image';b=new/'image';a.write_bytes(b'newer');b.write_bytes(b'older copy')
+            dev=f'{os.major(a.stat().st_dev)}:{os.minor(a.stat().st_dev)}'
+            record={'old_mount':str(old),'new_mount':str(new),'root':'/mnt/software','dependents':[], 'old_uuid':'a','new_uuid':'b',
+                    'old_image':str(a),'candidate':str(b),'uid':os.getuid(),'image_uuid':'inner'}
+            with mock.patch.object(switch_root,'switch_mounts',return_value=(dev,dev)),mock.patch.object(switch_root,'switch_loops'),mock.patch.object(switch_root,'check_image_fs') as fs:
+                digest,identities=switch_root.verify_selected_copy(record)
+                self.assertEqual(digest,__import__('hashlib').sha256(b'older copy').hexdigest());self.assertEqual(len(identities),2)
+                fs.assert_called_once()
+                fs.side_effect=ValueError('invalid ext4')
+                with self.assertRaisesRegex(ValueError,'invalid ext4'):switch_root.verify_selected_copy(record)
     def test_pair_uses_real_bytes_and_rejects_differences(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);old=root/'old';new=root/'new';old.mkdir();new.mkdir()
