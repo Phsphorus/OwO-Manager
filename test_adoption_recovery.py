@@ -1,8 +1,11 @@
 import json
+import contextlib
+import io
 import os
 import runpy
 import shutil
 import struct
+import sys
 import tempfile
 import unittest
 import uuid
@@ -97,6 +100,52 @@ class ImageComparisonTests(unittest.TestCase):
         alias=self.root/'parent';alias.symlink_to(self.root,target_is_directory=True)
         for path in (str(alias/'two.img'),str(self.root),'relative'):
             with self.subTest(path=path),self.assertRaises(RuntimeError):M['adoption_compare_images'](str(self.first),path)
+
+class AdoptionCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.image=self.root/'copy.img';self.image.write_bytes(b'image')
+        st=self.root.stat();dev=f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+        self.mount={'mountpoint':str(self.root),'uuid':'disk','device':dev,'source':'/dev/test','filesystem':'ext4','filesystem_root':'/','mode':'ro'}
+        self.row={'target':str(self.root),'uuid':'disk','maj:min':dev,'source':'/dev/test','fstype':'ext4','fsroot':'/','options':'ro'}
+        self.recovery={'growth':{'status':'not_present'},'transactions':{'status':'observed','unresolved':[]},'replication_jobs':{'status':'not_present','unresolved':[]}}
+        self.ns=M['storage_adoption_check'].__globals__
+        self.context=mock.patch.dict(self.ns,{'storage_adoption_inspect':lambda path:{'kind':'file','image_signature':{'status':'observed','filesystem':'ext4','uuid':'inner'},'configured_storage_uuid':'inner','backing_mount':dict(self.mount)},
+            'image_check':lambda path:{'result':'clean','filesystem_uuid':'inner','repairs_made':False},
+            'growth_mount':lambda path:dict(self.row),'adoption_host_recovery_inventory':lambda:dict(self.recovery),'sync_job_entries':lambda:[]})
+        self.context.start();self.addCleanup(self.context.stop)
+    def test_checked_reports_actual_fsck_result_and_does_not_change_image(self):
+        report=M['storage_adoption_check'](str(self.image))
+        self.assertEqual(report['result'],'checked');self.assertTrue(report['configured_uuid_matches'])
+        self.assertFalse(report['filesystem_check']['repairs_made']);self.assertEqual(self.image.read_bytes(),b'image')
+    def test_reports_pending_sync_and_inaccessible_recovery_state(self):
+        self.recovery['transactions']={'status':'unavailable'}
+        with mock.patch.dict(self.ns,{'sync_job_entries':lambda:[{'id':'a'*16,'state':'failed'}]}):
+            report=M['storage_adoption_check'](str(self.image))
+        self.assertEqual(report['result'],'attention_required');self.assertTrue(report['unknown'])
+        self.assertEqual(report['host_recovery']['sync_jobs']['unresolved'][0]['id'],'a'*16)
+    def test_mismatched_uuid_requires_attention(self):
+        fn=self.ns['storage_adoption_inspect']
+        def inspect(path):
+            data=fn(path);data['configured_storage_uuid']='other';return data
+        with mock.patch.dict(self.ns,{'storage_adoption_inspect':inspect}):report=M['storage_adoption_check'](str(self.image))
+        self.assertEqual(report['result'],'attention_required');self.assertFalse(report['configured_uuid_matches'])
+    def test_failed_filesystem_check_requires_attention(self):
+        with mock.patch.dict(self.ns,{'image_check':lambda path:{'result':'issues_found','filesystem_uuid':'inner','repairs_made':False}}):
+            report=M['storage_adoption_check'](str(self.image))
+        self.assertEqual(report['result'],'attention_required');self.assertTrue(report['findings'])
+    def test_image_or_backing_mount_change_discards_result(self):
+        def mutate(path):
+            self.image.write_bytes(b'changed');return {'result':'clean','filesystem_uuid':'inner'}
+        with mock.patch.dict(self.ns,{'image_check':mutate}):
+            with self.assertRaisesRegex(RuntimeError,'changed during'):M['storage_adoption_check'](str(self.image))
+        self.row['uuid']='other'
+        with self.assertRaisesRegex(RuntimeError,'changed during'):M['storage_adoption_check'](str(self.image))
+    def test_cli_does_not_claim_success_if_review_needed(self):
+        fn=mock.Mock(return_value={'result':'attention_required'})
+        with mock.patch.dict(self.ns,{'storage_switch_guard':lambda:None,'storage_adoption_check':fn}),mock.patch.object(sys,'argv',['owo','storage','adopt','check',str(self.image)]),contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError,'needs attention'):M['main']()
+        fn.assert_called_once_with(str(self.image))
 
 class HostRecoveryTests(unittest.TestCase):
     def setUp(self):

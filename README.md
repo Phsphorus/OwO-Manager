@@ -37,6 +37,8 @@ After preparation, make the replica read-only. `owo replication prepare-finish I
 
 `owo storage adopt inspect PATH` inventories a user-selected mounted directory or image, including an externally assembled RAID volume. For image files, it probes the filesystem signature and reports visible host-side recovery journals. It does not adopt the storage, verify filesystem integrity, alter mounts, or change settings. Whole-storage migration and adoption remain unimplemented; `.owo` bundles cover individual environment snapshots, not shared home, bind mounts, or Flatpak data.
 
+`owo storage adopt check IMAGE` runs the existing read-only offline ext4 filesystem check on an explicitly selected detached image, compares its UUID to the current configuration, and inventories visible growth, package, replication, and sync recovery records. A result of `checked` means those observations passed; it does not verify application contents or establish that host metadata matches the copied image. The command makes no repairs or switch and may require sudo to inspect loop devices.
+
 `owo storage adopt discover MOUNTPOINT` searches a selected mounted filesystem for `.img` files and reports signatures and configured-UUID matches. It reports ambiguous matches and incomplete scans, and does not select or activate anything. UUID matches do not establish that a copy is current or consistent.
 
 Discovery checks the active image's corresponding relative path first when available. Use `--under RELATIVE_DIRECTORY` to restrict the search to a subtree; completeness then applies only to that subtree. Disk images recognized only as partition tables are identified separately and their partitions are not searched.
