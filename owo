@@ -5746,6 +5746,94 @@ def storage_adoption_inspect(candidate):
         raise RuntimeError('Adoption inspection could not verify the selected path and mount') from exc
 
 
+def storage_adoption_discover(mount):
+    """Find image candidates on one explicitly selected mounted filesystem."""
+    if (not isinstance(mount,str) or not mount.startswith('/') or mount=='/' or
+            os.path.normpath(mount)!=mount or os.path.realpath(mount)!=mount):
+        raise RuntimeError('Discovery requires an absolute, non-symlinked mountpoint')
+    row=growth_mount(mount,exact=True)
+    if row.get('target')!=mount or row.get('fsroot')!='/':
+        raise RuntimeError('Discovery requires the mounted filesystem root')
+    device=row.get('maj:min')
+    if not isinstance(device,str) or not re.fullmatch(r'[0-9]+:[0-9]+',device):
+        raise RuntimeError('Discovery cannot identify the mounted device')
+    cfg=settings();expected=cfg.get('storage_uuid');items=[];issues=[];visited=0;truncated=False
+    root=None
+    try:
+        root=os.open(mount,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
+        original=os.fstat(root);mount_id=replication_fd_mount_id(root)
+        if device!=str(os.major(original.st_dev))+':'+str(os.minor(original.st_dev)):
+            raise RuntimeError('Discovery mount identity does not match the selected directory')
+        def visit(fd,relative,depth):
+            nonlocal visited,truncated
+            try:
+                with os.scandir(fd) as entries:
+                    for ent in entries:
+                        if visited>=100000 or len(items)>=256:
+                            truncated=True;return
+                        visited+=1
+                        if visited==100000:truncated=True
+                        name=ent.name;rel=relative+(name,)
+                        try:
+                            info=ent.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(info.st_mode):continue
+                            if stat.S_ISDIR(info.st_mode):
+                                if depth>=16:
+                                    truncated=True;continue
+                                child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW,dir_fd=fd)
+                                try:
+                                    opened=os.fstat(child)
+                                    if ((opened.st_dev,opened.st_ino)!=(info.st_dev,info.st_ino) or
+                                            replication_fd_mount_id(child)!=mount_id):
+                                        if len(issues)<100:issues.append('Directory or nested mount skipped: '+str(Path(mount).joinpath(*rel)))
+                                        else:truncated=True
+                                        continue
+                                    visit(child,rel,depth+1)
+                                finally:os.close(child)
+                                if visited>=100000 or len(items)>=256:return
+                            elif stat.S_ISREG(info.st_mode) and name.lower().endswith('.img'):
+                                imagefd=os.open(name,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                                try:
+                                    opened=os.fstat(imagefd)
+                                    fingerprint=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+                                    if fingerprint(opened)!=fingerprint(info) or replication_fd_mount_id(imagefd)!=mount_id:
+                                        raise RuntimeError('Image changed or belongs to a nested mount')
+                                    # Anchor the probe to the open parent, not a path that can be remapped.
+                                    sig=adoption_probe_image('/proc/self/fd/'+str(fd)+'/'+name)
+                                    if fingerprint(os.fstat(imagefd))!=fingerprint(info) or fingerprint(ent.stat(follow_symlinks=False))!=fingerprint(info):
+                                        raise RuntimeError('Image changed during the scan')
+                                finally:os.close(imagefd)
+                                path=str(Path(mount).joinpath(*rel))
+                                actual=sig.get('uuid') if sig.get('status')=='observed' else None
+                                items.append({'path':path,'size_bytes':info.st_size,'signature':sig,
+                                              'matches_configured_uuid':(actual==expected) if actual and expected else None})
+                                if sig.get('status')=='unavailable':
+                                    if len(issues)<100:issues.append('Image signature unavailable: '+path)
+                                    else:truncated=True
+                                if len(items)>=256:truncated=True;return
+                        except (OSError,RuntimeError) as exc:
+                            if len(issues)<100:issues.append('Could not inspect '+str(Path(mount).joinpath(*rel))+': '+str(exc))
+                            else:truncated=True
+            except OSError as exc:
+                if len(issues)<100:issues.append('Could not scan '+str(Path(mount).joinpath(*relative))+': '+str(exc))
+                else:truncated=True
+        visit(root,(),0)
+        now=os.fstat(root);named=os.stat(mount,follow_symlinks=False);current=growth_mount(mount,exact=True)
+        if ((now.st_dev,now.st_ino)!=(original.st_dev,original.st_ino) or
+                (named.st_dev,named.st_ino)!=(original.st_dev,original.st_ino) or
+                replication_fd_mount_id(root)!=mount_id or current!=row):
+            raise RuntimeError('Discovery mount changed during the scan; result discarded')
+        matches=sum(item['matches_configured_uuid'] is True for item in items)
+        return {'mountpoint':mount,'configured_storage_uuid':expected,'entries_scanned':visited,
+                'scan_complete':not truncated and not issues,'issues':issues,'images':items,
+                'matching_images':matches,'selection':('incomplete' if truncated or issues else
+                    ('ambiguous' if matches>1 else ('one_match' if matches==1 else 'no_match'))),
+                'warning':'Image signatures are observations, not proof of integrity, recency or authority. No image was selected or activated.'}
+    except OSError as exc:raise RuntimeError('Could not scan the selected mounted filesystem') from exc
+    finally:
+        if root is not None:os.close(root)
+
+
 
 
 # A portable copy of host-side OwO metadata. It is not a full storage backup.
@@ -8384,6 +8472,11 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='storage' and sys.argv[2:4]==['adopt','inspect']:
         if len(sys.argv)!=5: raise RuntimeError('Usage: owo storage adopt inspect PATH')
         print(json.dumps(storage_adoption_inspect(sys.argv[4]),indent=2)); return
+    if sys.argv[1:4]==['storage','adopt','discover']:
+        if len(sys.argv)!=5:raise RuntimeError('Usage: owo storage adopt discover MOUNTPOINT')
+        with progress('Find existing storage images'):
+            report=storage_adoption_discover(sys.argv[4])
+        print(json.dumps(report,indent=2));return
     if sys.argv[1:4]==['storage','adopt','use-copy']:
         if len(sys.argv)!=9 or sys.argv[7:]!=['--accept-older-copy','--apply']:
             raise RuntimeError('Usage: owo storage adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy --apply')
@@ -8586,7 +8679,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | adopt inspect PATH | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | adopt inspect PATH | adopt discover MOUNTPOINT | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

@@ -1,4 +1,8 @@
 import runpy
+import os
+import contextlib
+import io
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,5 +64,55 @@ class AdoptionInspectionTests(unittest.TestCase):
             result=M['storage_adoption_inspect'](str(self.candidate))
         self.assertEqual(result['recovery_assessment'],'attention_required')
         self.assertFalse(result['usable_as_offload'])
+
+class AdoptionDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.mount=Path(self.tmp.name)/'disk';self.mount.mkdir()
+        st=self.mount.stat();self.row={'target':str(self.mount),'fsroot':'/', 'maj:min':f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'}
+        self.ns=M['storage_adoption_discover'].__globals__
+        self.patches=mock.patch.dict(self.ns,{'growth_mount':lambda *a,**k:dict(self.row),
+            'settings':lambda:{'storage_uuid':'expected'},
+            'adoption_probe_image':lambda path:{'status':'observed','filesystem':'ext4','uuid':'expected'}})
+        self.patches.start();self.addCleanup(self.patches.stop)
+    def test_discovers_and_flags_multiple_matches_without_following_symlinks(self):
+        d=self.mount/'db'/'Software';d.mkdir(parents=True)
+        (d/'Software.img').write_bytes(b'one');(self.mount/'other.IMG').write_bytes(b'two')
+        (self.mount/'link.img').symlink_to(d/'Software.img');(self.mount/'external').symlink_to(d,target_is_directory=True)
+        report=M['storage_adoption_discover'](str(self.mount))
+        self.assertTrue(report['scan_complete']);self.assertEqual(report['selection'],'ambiguous')
+        self.assertEqual(report['matching_images'],2)
+        self.assertEqual({Path(x['path']).name for x in report['images']},{'Software.img','other.IMG'})
+    def test_inaccessible_probe_makes_scan_incomplete(self):
+        (self.mount/'broken.img').write_bytes(b'x')
+        with mock.patch.dict(self.ns,{'adoption_probe_image':lambda path:{'status':'unavailable'}}):
+            report=M['storage_adoption_discover'](str(self.mount))
+        self.assertFalse(report['scan_complete']);self.assertEqual(report['selection'],'incomplete')
+    def test_missing_mount_and_changed_mount_are_refused(self):
+        self.row['target']='/other'
+        with self.assertRaisesRegex(RuntimeError,'filesystem root'):M['storage_adoption_discover'](str(self.mount))
+        self.row['target']=str(self.mount);rows=[dict(self.row),dict(self.row,**{'maj:min':'9:9'})]
+        with mock.patch.dict(self.ns,{'growth_mount':mock.Mock(side_effect=rows)}):
+            with self.assertRaisesRegex(RuntimeError,'changed during'):M['storage_adoption_discover'](str(self.mount))
+    def test_directory_symlink_and_relative_path_are_refused(self):
+        link=self.mount.parent/'link';link.symlink_to(self.mount,target_is_directory=True)
+        for value in (str(link),'relative','/'):
+            with self.subTest(value=value),self.assertRaises(RuntimeError):M['storage_adoption_discover'](value)
+    def test_nested_mount_is_skipped_and_marks_scan_incomplete(self):
+        nested=self.mount/'nested';nested.mkdir();(nested/'image.img').write_bytes(b'x')
+        real=M['replication_fd_mount_id']
+        def ids(fd):
+            return 999999 if os.readlink('/proc/self/fd/'+str(fd))==str(nested) else real(fd)
+        with mock.patch.dict(self.ns,{'replication_fd_mount_id':ids}):report=M['storage_adoption_discover'](str(self.mount))
+        self.assertFalse(report['scan_complete']);self.assertEqual(report['images'],[])
+    def test_probe_limit_is_reported_as_incomplete(self):
+        for i in range(257):(self.mount/(str(i)+'.img')).write_bytes(b'x')
+        report=M['storage_adoption_discover'](str(self.mount))
+        self.assertFalse(report['scan_complete']);self.assertEqual(len(report['images']),256)
+    def test_cli_calls_discovery(self):
+        fn=mock.Mock(return_value={'selection':'no_match'})
+        with mock.patch.dict(self.ns,{'storage_switch_guard':lambda:None,'storage_adoption_discover':fn}),mock.patch.object(sys,'argv',['owo','storage','adopt','discover',str(self.mount)]),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['main']()
+        fn.assert_called_once_with(str(self.mount))
 
 if __name__=='__main__':unittest.main()
