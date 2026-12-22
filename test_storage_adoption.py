@@ -3,6 +3,7 @@ import os
 import contextlib
 import io
 import sys
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,7 @@ class AdoptionDiscoveryTests(unittest.TestCase):
         self.ns=M['storage_adoption_discover'].__globals__
         self.patches=mock.patch.dict(self.ns,{'growth_mount':lambda *a,**k:dict(self.row),
             'settings':lambda:{'storage_uuid':'expected'},
+            'replication_active_image_observation':lambda:{'status':'unavailable'},
             'adoption_probe_image':lambda path:{'status':'observed','filesystem':'ext4','uuid':'expected'}})
         self.patches.start();self.addCleanup(self.patches.stop)
     def test_discovers_and_flags_multiple_matches_without_following_symlinks(self):
@@ -109,10 +111,64 @@ class AdoptionDiscoveryTests(unittest.TestCase):
         for i in range(257):(self.mount/(str(i)+'.img')).write_bytes(b'x')
         report=M['storage_adoption_discover'](str(self.mount))
         self.assertFalse(report['scan_complete']);self.assertEqual(len(report['images']),256)
+    def test_active_image_relative_path_is_checked_before_budget_and_not_duplicated(self):
+        for i in range(257):(self.mount/(str(i)+'.img')).write_bytes(b'x')
+        folder=self.mount/'db'/'Software';folder.mkdir(parents=True)
+        (folder/'Software.img').write_bytes(b'copy')
+        active={'status':'observed','backing_mountpoint':'/original','backing_file':'/original/db/Software/Software.img'}
+        with mock.patch.dict(self.ns,{'replication_active_image_observation':lambda:active}):
+            report=M['storage_adoption_discover'](str(self.mount))
+        self.assertEqual(report['priority_path'],'checked');self.assertFalse(report['scan_complete'])
+        self.assertEqual(report['images'][0]['path'],str(folder/'Software.img'))
+        self.assertEqual(sum(x['path']==str(folder/'Software.img') for x in report['images']),1)
+    def test_search_scope_excludes_unrelated_directories(self):
+        folder=self.mount/'db'/'Software';folder.mkdir(parents=True)
+        (folder/'Software.img').write_bytes(b'copy');(self.mount/'unrelated.img').write_bytes(b'x')
+        result=M['storage_adoption_discover'](str(self.mount),'db/Software')
+        self.assertTrue(result['scan_complete']);self.assertEqual(result['scan_root'],str(folder))
+        self.assertEqual([x['path'] for x in result['images']],[str(folder/'Software.img')])
+        for bad in ('/absolute','../escape','db/../other','db//other'):
+            with self.subTest(path=bad),self.assertRaisesRegex(RuntimeError,'normalized relative'):M['storage_adoption_discover'](str(self.mount),bad)
+        (self.mount/'link').symlink_to(folder,target_is_directory=True)
+        with self.assertRaises(RuntimeError):M['storage_adoption_discover'](str(self.mount),'link')
+    def test_discovery_probes_a_real_partitioned_file_via_open_directory(self):
+        if not shutil.which('blkid'):self.skipTest('blkid not installed')
+        image=self.mount/'disk.img';data=bytearray(1048576)
+        data[510:512]=b'\x55\xaa';data[450]=0x83
+        data[454:458]=(1).to_bytes(4,'little');data[458:462]=(1000).to_bytes(4,'little');image.write_bytes(data)
+        with mock.patch.dict(self.ns,{'adoption_probe_image':M['adoption_probe_image']}):
+            report=M['storage_adoption_discover'](str(self.mount))
+        self.assertTrue(report['scan_complete']);self.assertEqual(report['images'][0]['signature']['status'],'partitioned_image')
+    def test_discovery_reads_ext4_signature_at_priority_path_with_real_blkid(self):
+        if not shutil.which('blkid'):self.skipTest('blkid not installed')
+        import uuid
+        image_uuid='c58f708d-1f70-4436-9d4b-9f8eac4c1d84';folder=self.mount/'db'/'Software';folder.mkdir(parents=True)
+        data=bytearray(1048576);data[1080:1082]=b'\x53\xef';data[1120:1124]=(64).to_bytes(4,'little')
+        data[1128:1144]=uuid.UUID(image_uuid).bytes;(folder/'Software.img').write_bytes(data)
+        active={'status':'observed','backing_mountpoint':'/old','backing_file':'/old/db/Software/Software.img'}
+        with mock.patch.dict(self.ns,{'adoption_probe_image':M['adoption_probe_image'],
+             'settings':lambda:{'storage_uuid':image_uuid},'replication_active_image_observation':lambda:active}):
+            report=M['storage_adoption_discover'](str(self.mount),'db/Software')
+        self.assertEqual(report['priority_path'],'checked');self.assertEqual(report['matching_images'],1)
+        self.assertEqual(report['images'][0]['signature']['filesystem'],'ext4')
     def test_cli_calls_discovery(self):
         fn=mock.Mock(return_value={'selection':'no_match'})
         with mock.patch.dict(self.ns,{'storage_switch_guard':lambda:None,'storage_adoption_discover':fn}),mock.patch.object(sys,'argv',['owo','storage','adopt','discover',str(self.mount)]),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
             M['main']()
         fn.assert_called_once_with(str(self.mount))
+        fn.reset_mock()
+        with mock.patch.dict(self.ns,{'storage_switch_guard':lambda:None,'storage_adoption_discover':fn}),mock.patch.object(sys,'argv',['owo','storage','adopt','discover',str(self.mount),'--under','db/Software']),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['main']()
+        fn.assert_called_once_with(str(self.mount),'db/Software')
+
+class AdoptionProbeTests(unittest.TestCase):
+    def test_real_partition_table_is_not_reported_as_probe_failure(self):
+        if not shutil.which('blkid'):self.skipTest('blkid not installed')
+        with tempfile.TemporaryDirectory() as d:
+            image=Path(d)/'disk.img';data=bytearray(1048576)
+            data[510:512]=b'\x55\xaa';data[450]=0x83
+            data[454:458]=(1).to_bytes(4,'little');data[458:462]=(1000).to_bytes(4,'little')
+            image.write_bytes(data);result=M['adoption_probe_image'](str(image))
+            self.assertEqual(result['status'],'partitioned_image');self.assertEqual(result['partition_table'],'dos')
 
 if __name__=='__main__':unittest.main()
