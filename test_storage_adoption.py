@@ -111,12 +111,18 @@ class AdoptionDiscoveryTests(unittest.TestCase):
         for i in range(257):(self.mount/(str(i)+'.img')).write_bytes(b'x')
         report=M['storage_adoption_discover'](str(self.mount))
         self.assertFalse(report['scan_complete']);self.assertEqual(len(report['images']),256)
+        self.assertEqual(report['limits_hit'],{'image_limit':1})
+    def test_directory_queue_limit_is_reported_with_skipped_count(self):
+        for name in ('a','b','c','d'):(self.mount/name).mkdir()
+        with mock.patch.dict(self.ns,{'DISCOVERY_QUEUE_LIMIT':2}):report=M['storage_adoption_discover'](str(self.mount))
+        self.assertFalse(report['scan_complete']);self.assertEqual(report['limits_hit'],{'directory_queue_limit':2})
     def test_breadth_first_finds_shallow_image_before_deep_tree_exhausts_limit(self):
         deep=self.mount/'large';deep.mkdir()
         for i in range(30):(deep/str(i)).write_bytes(b'x')
         image=self.mount/'Software.img';image.write_bytes(b'copy')
         report=M['storage_adoption_discover'](str(self.mount),max_entries=5)
         self.assertFalse(report['scan_complete']);self.assertEqual(report['entry_limit'],5)
+        self.assertEqual(report['limits_hit'],{'entry_limit':1})
         self.assertEqual([x['path'] for x in report['images']],[str(image)])
         with self.assertRaisesRegex(RuntimeError,'entry limit'):M['storage_adoption_discover'](str(self.mount),max_entries=0)
     def test_active_image_relative_path_is_checked_before_budget_and_not_duplicated(self):

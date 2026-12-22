@@ -5753,6 +5753,8 @@ def storage_adoption_inspect(candidate):
         raise RuntimeError('Adoption inspection could not verify the selected path and mount') from exc
 
 
+DISCOVERY_QUEUE_LIMIT=10000
+
 def storage_adoption_discover(mount,under=None,max_entries=100000):
     """Find image candidates on one explicitly selected mounted filesystem."""
     if (not isinstance(mount,str) or not mount.startswith('/') or mount=='/' or
@@ -5774,6 +5776,7 @@ def storage_adoption_discover(mount,under=None,max_entries=100000):
     if type(max_entries) is not int or not 1<=max_entries<=5000000:
         raise RuntimeError('Discovery entry limit must be between 1 and 5000000')
     cfg=settings();expected=cfg.get('storage_uuid');items=[];issues=[];visited=0;truncated=False
+    limits={'entry_limit':0,'image_limit':0,'directory_queue_limit':0,'depth_limit':0,'issue_report_limit':0}
     root=None
     try:
         root=os.open(mount,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
@@ -5800,8 +5803,8 @@ def storage_adoption_discover(mount,under=None,max_entries=100000):
             seen.add(rel)
             if sig.get('status')=='unavailable':
                 if len(issues)<100:issues.append('Image signature unavailable: '+path)
-                else:truncated=True
-            if len(items)>=256:truncated=True
+                else:truncated=True;limits['issue_report_limit']+=1
+            if len(items)>=256:truncated=True;limits['image_limit']+=1
         # A copied drive often preserves the active image's relative path. Probe
         # it before the bounded walk, but do not treat it as authoritative.
         active=replication_active_image_observation()
@@ -5837,7 +5840,8 @@ def storage_adoption_discover(mount,under=None,max_entries=100000):
                     if (info.st_dev,info.st_ino)!=(dev,ino):raise RuntimeError('Directory changed during discovery')
                     with os.scandir(current) as entries:
                         for ent in entries:
-                            if visited>=max_entries or len(items)>=256:truncated=True;return
+                            if visited>=max_entries:truncated=True;limits['entry_limit']+=1;return
+                            if len(items)>=256:truncated=True;return
                             visited+=1
                             if time.monotonic()-last>=5:
                                 print(f'[STORAGE] Scanned {visited} entries; {len(pending)} directories waiting; {len(items)} images found.',file=sys.stderr,flush=True);last=time.monotonic()
@@ -5845,17 +5849,18 @@ def storage_adoption_discover(mount,under=None,max_entries=100000):
                             try:
                                 info=ent.stat(follow_symlinks=False)
                                 if stat.S_ISDIR(info.st_mode):
-                                    if level>=16 or len(pending)>=10000:truncated=True;continue
+                                    if level>=16:truncated=True;limits['depth_limit']+=1;continue
+                                    if len(pending)>=DISCOVERY_QUEUE_LIMIT:truncated=True;limits['directory_queue_limit']+=1;continue
                                     pending.append((sub+(name,),info.st_dev,info.st_ino,level+1))
                                 elif stat.S_ISREG(info.st_mode) and name.lower().endswith('.img'):
                                     scan_image(current,name,rel,info)
                                     if len(items)>=256:return
                             except (OSError,RuntimeError) as exc:
                                 if len(issues)<100:issues.append('Could not inspect '+str(Path(mount).joinpath(*rel))+': '+str(exc))
-                                else:truncated=True
+                                else:truncated=True;limits['issue_report_limit']+=1
                 except (OSError,RuntimeError) as exc:
                     if len(issues)<100:issues.append('Could not scan '+str(Path(mount).joinpath(*current_rel))+': '+str(exc))
-                    else:truncated=True
+                    else:truncated=True;limits['issue_report_limit']+=1
                 finally:os.close(current)
         start=os.dup(root)
         try:
@@ -5883,7 +5888,7 @@ def storage_adoption_discover(mount,under=None,max_entries=100000):
         matches=sum(item['matches_configured_uuid'] is True for item in items)
         return {'mountpoint':mount,'scan_root':str(Path(mount).joinpath(*scope)), 'priority_path':priority,
                 'configured_storage_uuid':expected,'entries_scanned':visited,'entry_limit':max_entries,
-                'scan_complete':not truncated and not issues,'issues':issues,'images':items,
+                'scan_complete':not truncated and not issues,'limits_hit':{k:v for k,v in limits.items() if v},'issues':issues,'images':items,
                 'matching_images':matches,'selection':('incomplete' if truncated or issues else
                     ('ambiguous' if matches>1 else ('one_match' if matches==1 else 'no_match'))),
                 'warning':'Image signatures are observations, not proof of integrity, recency or authority. No image was selected or activated.'}
