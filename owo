@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: Apache-2.0
-import base64, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
+import base64, ctypes, fcntl, json, os, re, shlex, shutil, subprocess as sp, sys, tempfile, hashlib, time, urllib.request, urllib.parse, ast
 from pathlib import Path
-import html, io, stat, tarfile, threading
+import html, io, signal, stat, tarfile, threading, unicodedata
 from contextlib import contextmanager, ExitStack, nullcontext
 H=Path.home(); BOX='arch-apps'; STORE=H/'.local/share/containers/storage'
 VERSION = '3.1.0'
@@ -1625,6 +1625,8 @@ def growth_replication_exclusion():
         unresolved=[row['id'] for row in replication_job_entries(jobs) if row['state'] in ('running','failed')]
         if unresolved:
             raise RuntimeError('Image growth blocked by unresolved replication job(s): '+', '.join(unresolved)+'; inspect and resume or abandon them first')
+        sync_unresolved=[row['id'] for row in sync_job_entries() if row['state'] in ('running','failed')]
+        if sync_unresolved:raise RuntimeError('Image growth blocked by unresolved sync job(s): '+', '.join(sync_unresolved))
         yield
 
 def ensure_offload_capacity(required,preview=False,manual=False):
@@ -4078,6 +4080,14 @@ def system_update_advisory(readiness=None,baseline=None):
         add('METADATA_RESTORE_UNFINISHED','error','OwO metadata restoration was interrupted or is still running.',
             ['Resume with owo storage metadata restore-all ARCHIVE --apply',
              'Inspect before using restore-abandon --keep-files.'])
+    try:
+        sync_unresolved=[row for row in sync_job_entries() if row['state'] in ('running','failed')]
+        for row in sync_unresolved:
+            add('REPLICATION_SYNC_UNRESOLVED','error','Replication sync '+row['id']+' is '+row['state']+'.',
+                ['owo replication sync-job '+row['id'],'owo replication sync-log '+row['id']])
+    except (RuntimeError,OSError,ValueError):
+        add('REPLICATION_SYNC_STATE_UNAVAILABLE','warning','Replication sync records could not be inspected.',
+            ['owo replication sync-jobs'])
     if error_kind:
         add('INSPECTION_FAILED','error','Compatibility inspection could not complete ('+error_kind+').',
             ['owo system-update inspect','journalctl -u rauc.service -b --no-pager'])
@@ -5750,7 +5760,8 @@ METADATA_FILE_LIMIT=16*1024*1024
 def metadata_allowed(name,fixed,version=2):
     return (name in fixed or
             isinstance(name,str) and (bool(re.fullmatch(r'state/transactions/[a-f0-9]{16}\.json',name)) or
-            version>=3 and bool(re.fullmatch(r'state/replication-jobs/[a-f0-9]{16}/gate\.json',name))))
+            version>=3 and bool(re.fullmatch(r'state/replication-jobs/[a-f0-9]{16}/gate\.json',name)) or
+            version>=4 and bool(re.fullmatch(r'state/sync-jobs/[a-f0-9]{16}\.json',name))))
 
 
 def metadata_replication_snapshot(jobs):
@@ -5763,6 +5774,13 @@ def metadata_replication_snapshot(jobs):
             after=state.read()
             if before!=after: raise RuntimeError('Replication journal changed during metadata capture')
             result['state/replication-jobs/'+row['id']+'/gate.json']=after
+    directory=sync_job_directory()
+    if directory is not None:
+        for row in sync_job_entries():
+            path=directory/(row['id']+'.json');before=metadata_read_file(path)
+            sync_job_parse(before,row['id']);after=metadata_read_file(path)
+            if before!=after:raise RuntimeError('Sync journal changed during metadata capture')
+            result['state/sync-jobs/'+row['id']+'.json']=after
     return result
 
 
@@ -5789,7 +5807,7 @@ def metadata_read_file(path,require_root=False):
 
 def metadata_validate(document):
     if (not isinstance(document,dict) or set(document)!={'format','version','files','absent'} or
-            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version'] not in (1,2,3) or
+            document['format']!='owo-host-metadata' or type(document['version']) is not int or document['version'] not in (1,2,3,4) or
             not isinstance(document['files'],dict) or not isinstance(document['absent'],list)):
         raise RuntimeError('Invalid OwO metadata archive')
     files=document['files']; absent=document['absent']
@@ -5885,7 +5903,7 @@ def metadata_export(destination):
             files[name]={'sha256':hashlib.sha256(data).hexdigest(),'data':base64.b64encode(data).decode('ascii')}
         if 'config/config.json' not in files:
             raise RuntimeError('OwO configuration is missing; refusing to create an incomplete metadata backup')
-        document={'format':'owo-host-metadata','version':3,'files':files,'absent':absent}
+        document={'format':'owo-host-metadata','version':4 if any(name.startswith('state/sync-jobs/') for name in files) else 3,'files':files,'absent':absent}
         metadata_validate(document)
         encoded=(json.dumps(document,sort_keys=True,separators=(',',':'))+'\n').encode()
         tfd,temp=tempfile.mkstemp(prefix='.owo-metadata-',dir=out.parent)
@@ -5898,7 +5916,7 @@ def metadata_export(destination):
         try: os.fsync(parent_fd)
         finally: os.close(parent_fd)
         print(json.dumps({'result':'exported','file':str(out),'files':len(files),'absent':absent,
-             'warning':'Contains potentially sensitive paths and package data; no software image, app data, mount units, root helper, or automatic restore is included. The fstab copy may contain credentials.'},indent=2))
+             'warning':'Contains potentially sensitive paths and package data; no software image, app data, mount units, root helper, or automatic restore is included. The fstab copy may contain credentials. Sync logs are not included.'},indent=2))
     except (BlockingIOError,FileNotFoundError) as exc:
         raise RuntimeError('OwO operation lock or metadata unavailable; retry after operations finish') from exc
     finally:
@@ -5949,6 +5967,9 @@ def metadata_unpack(path,destination):
                 job_id=name.split('/')[2]
                 os.mkdir(job_id,0o700,dir_fd=dirs['state/replication-jobs'])
                 dirs['state/replication-jobs/'+job_id]=os.open(job_id,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state/replication-jobs'])
+        if any(name.startswith('state/sync-jobs/') for name in files):
+            os.mkdir('sync-jobs',0o700,dir_fd=dirs['state'])
+            dirs['state/sync-jobs']=os.open('sync-jobs',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=dirs['state'])
         for name,data in sorted(files.items()):
             parent,leaf=name.rsplit('/',1)
             fd=os.open(leaf,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=dirs[parent])
@@ -5976,6 +5997,8 @@ def metadata_restore_validate(name,data):
     try:
         if name.startswith('state/replication-jobs/'):
             replication_job_parse(data,name.split('/')[2])
+        elif name.startswith('state/sync-jobs/'):
+            sync_job_parse(data,Path(name).stem)
         elif name.endswith('.json'):
             def unique(pairs):
                 result={}
@@ -6007,6 +6030,7 @@ def metadata_restore_target(name):
     paths=metadata_live_paths()
     if name.startswith('state/transactions/'):return STATE/'transactions'/name.rsplit('/',1)[1]
     if name.startswith('state/replication-jobs/'):return STATE/'replication-jobs'/name.split('/')[2]/'gate.json'
+    if name.startswith('state/sync-jobs/'):return STATE/'sync-jobs'/name.rsplit('/',1)[1]
     return paths[name]
 
 
@@ -6045,6 +6069,8 @@ def metadata_restore_file(archive,name,_loaded=None,_locked=False):
                 base=STATE;parts=['transactions']
             elif name.startswith('state/replication-jobs/'):
                 base=STATE;parts=['replication-jobs',name.split('/')[2]]
+            elif name.startswith('state/sync-jobs/'):
+                base=STATE;parts=['sync-jobs']
             else:base=target.parent;parts=[]
             parent_fd=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
             for part in parts:
@@ -6199,6 +6225,9 @@ def metadata_restore_preflight(doc,files,jobs):
     for record in replication_job_entries(jobs):
         if 'state/replication-jobs/'+record['id']+'/gate.json' not in files:
             raise RuntimeError('Host has replication records not present in the archive; inspect before restoring')
+    for record in sync_job_entries():
+        if 'state/sync-jobs/'+record['id']+'.json' not in files:
+            raise RuntimeError('Host has sync records not present in the archive; inspect before restoring')
 
 
 def metadata_restore_all(archive):
@@ -6285,13 +6314,13 @@ def metadata_compare_archive(path,loaded=None):
         names=set(paths)|set(archived)|set(doc['absent'])|set(job_data)
         rows=[]
         for name in sorted(names):
-            if not metadata_allowed(name,METADATA_FIXED_V2,3): continue
+            if not metadata_allowed(name,METADATA_FIXED_V2,4): continue
             if name not in paths and name.startswith('state/transactions/'):
                 paths[name]=STATE/'transactions'/name.rsplit('/',1)[1]
             target=paths.get(name)
             old='captured' if name in archived else 'absent' if name in doc['absent'] else 'not_captured'
             live='unknown'; comparison='unknown'
-            if name.startswith('state/replication-jobs/'):
+            if name.startswith(('state/replication-jobs/','state/sync-jobs/')):
                 if job_status!='unavailable':
                     live='observed' if name in job_data else 'missing'
                     if old=='captured': comparison=('match' if archived[name]==job_data[name] else 'different') if name in job_data else 'archive_only'
@@ -7200,6 +7229,570 @@ def replication_update_guard():
         raise RuntimeError('Replication denied: SteamOS timer recovery marker could not be checked')
 
 
+SYNC_JOB_ID=re.compile(r'[a-f0-9]{16}\Z')
+SYNC_BACKUPS='.owo-replication-backups'
+
+
+def sync_system_program(name):
+    if name not in ('rsync','bash'):raise RuntimeError('Unsupported sync program')
+    for directory in ('/usr/bin','/usr/sbin'):
+        result=image_check_system_program(directory+'/'+name)
+        if result:return result
+    if name=='rsync':raise RuntimeError('Sync requires root-owned host rsync; install it with owo install --host rsync. No data was changed')
+    raise RuntimeError('Sync requires root-owned host bash for process supervision')
+
+
+def sync_job_directory(create=False):
+    directory=STATE/'sync-jobs'
+    if create:metadata_restore_prepare_dir(directory)
+    if not os.path.lexists(directory):return None
+    info=directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)&0o022 or
+            os.path.realpath(str(directory))!=str(directory)):
+        raise RuntimeError('Sync job directory is unsafe')
+    return directory
+
+
+def sync_job_parse(data,job_id):
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result:raise ValueError('duplicate sync journal field')
+            result[key]=value
+        return result
+    try:
+        value=json.loads(data,object_pairs_hook=unique)
+        fields={'version','id','state','identity','attempts','error','prune'}
+        if (not isinstance(value,dict) or type(value.get('version')) is not int or value['version'] not in (1,2) or
+                set(value)!=(fields|{'offline'} if value['version']==2 else fields) or
+                (value['version']==2 and (value['offline'] is not True or value.get('prune') is not True)) or
+                not isinstance(value['id'],str) or not SYNC_JOB_ID.fullmatch(value['id']) or
+                value['id']!=job_id or value['state'] not in ('running','failed','complete','abandoned') or
+                type(value['prune']) is not bool or not isinstance(value['error'],str) or len(value['error'])>500 or
+                not isinstance(value['identity'],dict) or set(value['identity'])!={'source','replica','active_software_image'} or
+                not all(isinstance(value['identity'][key],dict) for key in value['identity']) or
+                not isinstance(value['attempts'],list) or not 1<=len(value['attempts'])<=100):
+            raise ValueError('invalid sync job')
+        for key in ('source','replica'):
+            mount=value['identity'][key].get('mountpoint')
+            if not isinstance(mount,str) or not mount.startswith('/') or os.path.normpath(mount)!=mount:raise ValueError('invalid mount')
+        for index,attempt in enumerate(value['attempts'],1):
+            if (not isinstance(attempt,dict) or set(attempt) not in ({'backup','state','returncode'},{'backup','state','returncode','verified'}) or
+                    ('verified' in attempt and type(attempt['verified']) is not bool) or
+                    attempt['backup']!=value['id']+'-'+str(index) or attempt['state'] not in ('running','failed','complete') or
+                    (attempt['returncode'] is not None and (type(attempt['returncode']) is not int or not 0<=attempt['returncode']<=255))):
+                raise ValueError('invalid attempt')
+        last=value['attempts'][-1]
+        expected_state={'running':'running','failed':'failed','complete':'complete','abandoned':'failed'}[value['state']]
+        if last['state']!=expected_state or (value['state']=='complete' and last['returncode']!=0):
+            raise ValueError('inconsistent sync state')
+        if value['state']=='complete' and value['prune'] and last.get('verified') is not True:
+            raise ValueError('unverified prune')
+        return value
+    except (OSError,ValueError,TypeError,UnicodeError,KeyError,RecursionError) as exc:
+        raise RuntimeError('Sync job is unreadable or invalid; inspect it before continuing') from exc
+
+
+def sync_job_read(path):
+    return sync_job_parse(metadata_read_file(path),path.stem)
+
+
+def sync_job_entries():
+    directory=sync_job_directory()
+    if directory is None:return []
+    result=[]
+    with os.scandir(directory) as entries:
+        for count,entry in enumerate(entries):
+            if count>=10000:raise RuntimeError('Too many sync jobs')
+            if re.fullmatch(r'[a-f0-9]{16}\.lock',entry.name):
+                info=entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1:
+                    raise RuntimeError('Unsafe sync process lock')
+                continue
+            if re.fullmatch(r'[a-f0-9]{16}-[1-9][0-9]{0,2}(?:-verify)?\.log',entry.name):
+                if not entry.is_file(follow_symlinks=False):raise RuntimeError('Unsafe sync log entry')
+                continue
+            if re.fullmatch(r'\.[a-f0-9]{16}\.json\.[a-z0-9_]{8}',entry.name):
+                info=entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid():raise RuntimeError('Unsafe temporary sync journal')
+                continue
+            if not re.fullmatch(r'[a-f0-9]{16}\.json',entry.name):raise RuntimeError('Unexpected sync job file; inspect before continuing')
+            if not entry.is_file(follow_symlinks=False):raise RuntimeError('Unsafe sync job entry')
+            result.append(sync_job_read(Path(entry.path)))
+    return sorted(result,key=lambda row:row['id'])
+
+
+def sync_claim_job(job_id):
+    """Keep a job exclusive even if its owning OwO process is killed."""
+    directory=sync_job_directory(create=True)
+    fd=os.open(directory/(job_id+'.lock'),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1:
+            raise RuntimeError('Sync process lock is unsafe')
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:raise RuntimeError('An earlier sync process is still running; wait before resuming or abandoning') from exc
+        return fd
+    except BaseException:os.close(fd);raise
+
+
+def sync_job_save(record):
+    directory=sync_job_directory(create=True)
+    path=directory/(record['id']+'.json')
+    payload=(json.dumps(record,sort_keys=True)+'\n').encode()
+    sync_job_parse(payload,record['id'])
+    atomic_bytes(path,payload,0o600)
+    # atomic_bytes does not otherwise sync this subdirectory.
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def sync_readonly_source(mount):
+    try:
+        raw=Path('/proc/self/mountinfo').read_bytes()
+        if not raw or len(raw)>4*1024*1024:raise ValueError('mount table unavailable')
+        found=False
+        for line in raw.decode('utf-8').splitlines():
+            left,sep,right=line.partition(' - ');fields=left.split()
+            if not sep or len(fields)<6 or len(right.split())<3:raise ValueError('invalid mount table')
+            if fields[2]==mount['device']:
+                found=True
+                if set(fields[5].split(','))&{'ro','rw'}!={'ro'}:raise RuntimeError('Deletion denied: the source has a writable mount alias')
+        if not found or mount['mode']!='ro':raise ValueError('source not read-only')
+    except (OSError,ValueError,KeyError,UnicodeError) as exc:
+        raise RuntimeError('Deletion requires a verified read-only source filesystem') from exc
+
+
+def sync_open_backup(replica_fd,replica_id,job_id,attempt):
+    """Create a distinct backup directory; never reuse an earlier attempt."""
+    try:
+        os.mkdir(SYNC_BACKUPS,0o700,dir_fd=replica_fd);os.fsync(replica_fd)
+    except FileExistsError:pass
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+    parent=os.open(SYNC_BACKUPS,flags,dir_fd=replica_fd)
+    try:
+        info=os.fstat(parent)
+        if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)&0o022 or replication_fd_mount_id(parent)!=replica_id:
+            raise RuntimeError('Replica backup directory is unsafe')
+        name=job_id+'-'+str(attempt)
+        os.mkdir(name,0o700,dir_fd=parent)
+        child=os.open(name,flags,dir_fd=parent)
+        try:
+            if os.fstat(child).st_uid!=os.getuid() or stat.S_IMODE(os.fstat(child).st_mode)&0o022 or replication_fd_mount_id(child)!=replica_id:
+                raise RuntimeError('Replica backup directory changed')
+            os.fsync(parent)
+            return child
+        except BaseException:os.close(child);raise
+    finally:os.close(parent)
+
+
+def sync_image_exclusion(observed):
+    image=observed['active_software_image'];source=observed['source']
+    if (image.get('status')!='observed' or image.get('backing_uuid')!=source['uuid'] or
+            image.get('backing_mountpoint')!=source['mountpoint']):
+        raise RuntimeError('Sync denied: the active software image is not verified on the selected source')
+    try:
+        path=image['backing_file'];relative=Path(path).relative_to(source['mountpoint']).as_posix()
+        if not relative or any(c in relative for c in '*?[]\\\n\r'):raise ValueError('unsupported image path')
+        info=os.stat(path,follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise ValueError('image has aliases or is not a regular file')
+        return relative,info
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise RuntimeError('Sync denied: active image path or hardlink identity cannot be safely excluded') from exc
+
+
+def sync_offline_image_exclusion(observed):
+    """Pin the configured detached image using fstab and its inner UUID."""
+    source=observed['source'];config=settings()
+    root=config.get('storage_root') if config.get('storage_mode')=='isolated' else '/var/mnt/Linux'
+    expected_uuid=config.get('storage_uuid')
+    if source.get('mode')!='ro' or not isinstance(root,str) or not isinstance(expected_uuid,str) or not expected_uuid:
+        raise RuntimeError('Offline sync requires read-only configured software storage')
+    if observed['active_software_image'].get('status')=='observed':
+        raise RuntimeError('Offline sync requires the software image to be detached')
+    try:
+        raw=metadata_read_file(METADATA_FSTAB,require_root=True)
+        if len(raw)>1024*1024:raise ValueError('fstab too large')
+        entries={}
+        for line in raw.decode('utf-8').splitlines():
+            fields=line.split()
+            if not fields or fields[0].startswith('#'):continue
+            if len(fields)<4:raise ValueError('invalid fstab')
+            if fields[1] in (root,source['mountpoint']):
+                if fields[1] in entries:raise ValueError('duplicate fstab target')
+                entries[fields[1]]=fields
+        if set(entries)!={root,source['mountpoint']}:raise ValueError('missing fstab entry')
+        image=entries[root];backing=entries[source['mountpoint']]
+        if (image[2]!='ext4' or 'loop' not in image[3].split(',') or backing[0]!='UUID='+source['uuid'] or
+                not image[0].startswith(source['mountpoint']+'/') or os.path.normpath(image[0])!=image[0] or
+                os.path.realpath(image[0])!=image[0]):raise ValueError('fstab image identity differs')
+        relative=Path(image[0]).relative_to(source['mountpoint']).as_posix()
+        if not relative or any(c in relative for c in '*?[]\\\n\r'):raise ValueError('unsafe image exclusion')
+        info=os.stat(image[0],follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise ValueError('image is unsafe or has aliases')
+        replication_offline_source_check(source,image[0])
+        probe=adoption_probe_image(image[0])
+        if probe.get('status')!='observed' or probe.get('filesystem')!='ext4' or probe.get('uuid')!=expected_uuid:
+            raise ValueError('image filesystem UUID does not match configuration')
+        return relative,info,image[0]
+    except (OSError,UnicodeError,ValueError,TypeError,KeyError) as exc:
+        raise RuntimeError('Offline sync denied: cannot verify the configured detached image and fstab') from exc
+
+
+def sync_run_logged(argv,job_id,attempt,verify=False,lock_fd=None):
+    """Stream rsync output while saving a bounded private diagnostic log."""
+    directory=sync_job_directory(create=True)
+    name=job_id+'-'+str(attempt)+('-verify' if verify else '')+'.log'
+    fd=os.open(directory/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    process=None;written=0;limit=16*1024*1024-128;truncated=False;had_output=False
+    try:
+        os.fchmod(fd,0o600)
+        if lock_fd is None:raise RuntimeError('Sync process lock is required')
+        supervisor=sync_system_program('bash')
+        wrapper=[supervisor,'-c','"$@"; result=$?; exit "$result"','owo-sync',*argv]
+        process=sp.Popen(wrapper,stdout=sp.PIPE,stderr=sp.STDOUT,stdin=sp.DEVNULL,
+                         pass_fds=(lock_fd,),start_new_session=True,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+        while True:
+            chunk=os.read(process.stdout.fileno(),65536)
+            if not chunk:break
+            had_output=True
+            view=memoryview(chunk)
+            while view:
+                count=os.write(2,view)
+                if count<=0:raise OSError('short terminal write')
+                view=view[count:]
+            part=chunk[:max(0,limit-written)]
+            while part:
+                count=os.write(fd,part)
+                if count<=0:raise OSError('short log write')
+                written+=count;part=part[count:]
+            if written>=limit:truncated=True
+        code=process.wait();process=None
+        if truncated:os.write(fd,b'\n[OwO] Log truncated after 16 MiB.\n')
+        os.fsync(fd)
+        return (code,had_output) if verify else code
+    finally:
+        if process is not None:
+            try:os.killpg(process.pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+            try:process.wait(timeout=5)
+            except sp.TimeoutExpired:pass
+            # The supervisor may have exited while a descendant still runs.
+            try:os.killpg(process.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            if process.poll() is None:process.wait()
+        os.close(fd)
+
+
+def sync_validate_source_tree(source_fd,source_id,label='source'):
+    """Refuse unsupported source types or nested mounts rather than silently skip them."""
+    def failed(exc):raise RuntimeError('Cannot completely inspect the '+label+' tree') from exc
+    try:
+        for root,dirs,files,dirfd in os.fwalk('.',topdown=True,follow_symlinks=False,dir_fd=source_fd,onerror=failed):
+            if replication_fd_mount_id(dirfd)!=source_id:raise RuntimeError(label.capitalize()+' contains a nested or changed mount')
+            if root=='.':
+                dirs[:]=[name for name in dirs if name!=SYNC_BACKUPS]
+                files=[name for name in files if name!=SYNC_BACKUPS]
+            names={}
+            for name in dirs+files:
+                normalized=unicodedata.normalize('NFC',name).casefold()
+                if normalized in names and names[normalized]!=name:
+                    raise RuntimeError(label.capitalize()+' has names that may collide on the replica: '+str(Path(root)/name))
+                names[normalized]=name
+                info=os.stat(name,dir_fd=dirfd,follow_symlinks=False)
+                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                    raise RuntimeError('Unsupported special file in '+label+': '+str(Path(root)/name))
+    except OSError as exc:
+        raise RuntimeError('Cannot completely inspect the '+label+' tree') from exc
+
+
+def sync_exact_image_path(source_fd,relative,expected,source_id):
+    """Ensure rsync's case-sensitive exclusion spells the actual directory entries."""
+    parts=replication_relative_parts(relative);current=os.dup(source_fd)
+    try:
+        for part in parts[:-1]:
+            if part not in os.listdir(current):raise RuntimeError('Active image exclusion path differs from directory spelling')
+            child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=current)
+            if replication_fd_mount_id(child)!=source_id:
+                os.close(child);raise RuntimeError('Active image path crosses a mount')
+            os.close(current);current=child
+        if parts[-1] not in os.listdir(current):raise RuntimeError('Active image exclusion path differs from directory spelling')
+        info=os.stat(parts[-1],dir_fd=current,follow_symlinks=False)
+        if (info.st_dev,info.st_ino,info.st_nlink)!=(expected.st_dev,expected.st_ino,expected.st_nlink):
+            raise RuntimeError('Active image changed while validating its exclusion')
+    finally:os.close(current)
+
+
+def sync_flush_filesystem(fd):
+    """Flush backup and replica data and metadata before reporting success."""
+    libc=ctypes.CDLL(None,use_errno=True);syncfs=getattr(libc,'syncfs',None)
+    if syncfs is None:raise RuntimeError('Filesystem flush is unavailable; sync cannot safely proceed')
+    syncfs.argtypes=[ctypes.c_int];syncfs.restype=ctypes.c_int
+    if syncfs(fd)!=0:
+        error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+
+
+def sync_rsync_arguments(program,source_fd,replica_fd,backup_fd,image_relative,prune):
+    pid=str(os.getpid());src='/proc/'+pid+'/fd/'+str(source_fd)+'/';dst='/proc/'+pid+'/fd/'+str(replica_fd)+'/'
+    backup='/proc/'+pid+'/fd/'+str(backup_fd)
+    argv=[program,'--recursive','--links','--checksum','--fsync','--backup','--backup-dir='+backup,
+          '--one-file-system','--itemize-changes','--exclude=/'+SYNC_BACKUPS,'--exclude=/'+image_relative]
+    if prune:argv.append('--delete-delay')
+    return argv+['--',src,dst]
+
+
+def replication_sync_self_test(mountpoint):
+    """Exercise installed rsync on synthetic files inside a new private directory."""
+    program=sync_system_program('rsync')
+    observed=replication_mount_observation(mountpoint)
+    if observed['mode']!='rw':raise RuntimeError('Sync self-test requires a writable mount')
+    if not shutil.rmtree.avoids_symlink_attacks:raise RuntimeError('Safe test cleanup is unavailable')
+    root_fd=None;fds=[];test_name=None;identity=None;cleaned=False;error=None
+    try:
+        flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+        root_fd=os.open(mountpoint,flags);root_id=replication_fd_mount_id(root_fd)
+        info=os.fstat(root_fd)
+        if str(os.major(info.st_dev))+':'+str(os.minor(info.st_dev))!=observed['device']:
+            raise RuntimeError('Test mount changed before setup')
+        test_name='.owo-sync-test-'+secrets.token_hex(16)
+        os.mkdir(test_name,0o700,dir_fd=root_fd)
+        test_fd=os.open(test_name,flags,dir_fd=root_fd);fds.append(test_fd)
+        test_info=os.fstat(test_fd);identity=(test_info.st_dev,test_info.st_ino)
+        if test_info.st_uid!=os.getuid() or replication_fd_mount_id(test_fd)!=root_id:
+            raise RuntimeError('Test directory identity is unsafe')
+        for name in ('source','replica','backup'):os.mkdir(name,0o700,dir_fd=test_fd)
+        for name in ('source','replica','backup'):
+            fd=os.open(name,flags,dir_fd=test_fd);fds.append(fd)
+            info=os.fstat(fd)
+            if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)&0o022 or replication_fd_mount_id(fd)!=root_id:
+                raise RuntimeError('Test directory ownership, permissions or mount are unsafe')
+        source_fd,replica_fd,backup_fd=fds[1:]
+        def put(fd,name,data):
+            item=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=fd)
+            try:
+                view=memoryview(data)
+                while view:
+                    count=os.write(item,view)
+                    if count<=0:raise OSError('short test write')
+                    view=view[count:]
+            finally:os.close(item)
+        for fd,name,data in ((source_fd,'image.img',b'active image'),(source_fd,'changed',b'new bytes'),
+                             (source_fd,'new',b'new file'),(replica_fd,'image.img',b'old replica image'),
+                             (replica_fd,'changed',b'old bytes'),(replica_fd,'deleted',b'old deleted file')):
+            put(fd,name,data)
+        os.symlink('new','link',dir_fd=source_fd)
+        os.symlink('old','link',dir_fd=replica_fd)
+        put(source_fd,SYNC_BACKUPS,b'source reserved filename')
+        os.mkdir(SYNC_BACKUPS,0o700,dir_fd=replica_fd)
+        protected_fd=os.open(SYNC_BACKUPS,flags,dir_fd=replica_fd);fds.append(protected_fd)
+        put(protected_fd,'keep',b'preserved earlier backup')
+        result=sp.run(sync_rsync_arguments(program,source_fd,replica_fd,backup_fd,'image.img',True),
+                      capture_output=True,timeout=60,check=False,stdin=sp.DEVNULL,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+        if result.returncode!=0:
+            detail=aur_safe_text((result.stderr+result.stdout).decode('utf-8',errors='replace'),800)
+            raise RuntimeError('Synthetic rsync failed with status '+str(result.returncode)+((': '+detail) if detail else ''))
+        sync_flush_filesystem(replica_fd)
+        def read(fd,name):
+            item=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd)
+            try:return os.read(item,256)
+            finally:os.close(item)
+        if (read(replica_fd,'changed')!=b'new bytes' or read(replica_fd,'new')!=b'new file' or
+                read(replica_fd,'image.img')!=b'old replica image' or read(backup_fd,'changed')!=b'old bytes' or
+                read(backup_fd,'deleted')!=b'old deleted file' or
+                read(protected_fd,'keep')!=b'preserved earlier backup' or
+                os.readlink('link',dir_fd=replica_fd)!='new' or os.readlink('link',dir_fd=backup_fd)!='old'):
+            raise RuntimeError('Synthetic rsync produced an unexpected result')
+        try:os.stat('deleted',dir_fd=replica_fd,follow_symlinks=False)
+        except FileNotFoundError:pass
+        else:raise RuntimeError('Synthetic deleted file was not moved to backup')
+        if replication_nested_mounts((str(Path(mountpoint)/test_name),)):
+            raise RuntimeError('A nested mount appeared in the test directory')
+    except BaseException as exc:
+        error=exc
+    finally:
+        for fd in reversed(fds):os.close(fd)
+        if root_fd is not None and test_name is not None and identity is not None:
+            try:
+                info=os.stat(test_name,dir_fd=root_fd,follow_symlinks=False)
+                if (info.st_dev,info.st_ino)!=identity or not stat.S_ISDIR(info.st_mode):raise RuntimeError('Test directory identity changed')
+                if replication_nested_mounts((str(Path(mountpoint)/test_name),)):raise RuntimeError('Nested mount in test directory')
+                shutil.rmtree(test_name,dir_fd=root_fd);os.fsync(root_fd);cleaned=True
+            except (OSError,RuntimeError) as exc:
+                print('[REPLICATION] Test files remain at '+str(Path(mountpoint)/test_name)+': '+str(exc),file=sys.stderr)
+        if root_fd is not None and test_name is not None and identity is None:
+            print('[REPLICATION] Test directory may remain at '+str(Path(mountpoint)/test_name),file=sys.stderr)
+        if root_fd is not None:os.close(root_fd)
+    if error is not None:raise error
+    if not cleaned:raise RuntimeError('Synthetic test completed but its temporary directory could not be removed')
+    print(json.dumps({'result':'passed','filesystem':observed['filesystem'],'temporary_directory':None,
+                      'checks':['changed_file_backup','new_file','deleted_file_backup','active_image_exclusion','existing_backup_protection','symlink_backup','filesystem_flush'],
+                      'warning':'Synthetic rsync test only; it does not test your actual data or a full-volume sync.'},indent=2))
+
+
+def replication_sync_run(source=None,replica=None,job_id=None,prune=False,offline=False):
+    if type(offline) is not bool or (offline and (not prune or job_id is not None)):
+        raise RuntimeError('Offline sync requires a new read-only prune pass')
+    if type(prune) is not bool or (job_id is not None and prune):raise RuntimeError('Invalid sync request')
+    rsync=sync_system_program('rsync')
+    with replication_jobs_locked(create=True) as jobs:
+        replication_update_guard()
+        growth=load_growth_record()
+        if growth and growth['state']=='pending':raise RuntimeError('Sync blocked by unresolved storage growth')
+        copy_jobs=[x['id'] for x in replication_job_entries(jobs) if x['state'] in ('running','failed')]
+        if copy_jobs:raise RuntimeError('Resolve copy jobs before syncing: '+', '.join(copy_jobs))
+        existing=sync_job_entries()
+        unresolved=[x['id'] for x in existing if x['state'] in ('running','failed') and x['id']!=job_id]
+        if unresolved:raise RuntimeError('Resolve sync jobs before starting another: '+', '.join(unresolved))
+        if job_id is None:
+            observed=replication_inspect(source,replica);identity=replication_job_identity(observed)
+            job_id=secrets.token_hex(8)
+            if any(row['id']==job_id for row in existing):raise RuntimeError('Sync job identifier collision; retry')
+            record={'version':2 if offline else 1,'id':job_id,'state':'running','identity':identity,'attempts':[],'error':'','prune':prune}
+            if offline:record['offline']=True
+        else:
+            if not isinstance(job_id,str) or not SYNC_JOB_ID.fullmatch(job_id):raise RuntimeError('Invalid sync job ID')
+            directory=sync_job_directory()
+            if directory is None:raise RuntimeError('Sync job not found')
+            record=sync_job_read(directory/(job_id+'.json'))
+            if record['state'] not in ('running','failed'):raise RuntimeError('Only an interrupted or failed sync job can be retried')
+            if len(record['attempts'])>=100:raise RuntimeError('Sync job has too many attempts; inspect preserved backups')
+            identity=record['identity'];source=identity['source']['mountpoint'];replica=identity['replica']['mountpoint'];prune=record['prune'];offline=record.get('offline',False)
+            observed=replication_inspect(source,replica)
+            if replication_job_identity(observed)!=identity:raise RuntimeError('Sync denied: saved storage identity changed')
+        if observed['source']['mode'] not in ('ro','rw') or observed['replica']['mode']!='rw':
+            raise RuntimeError('Sync requires a known source mode and writable replica')
+        if prune and not offline:raise RuntimeError('Deletion requires --offline --prune and a detached software image')
+        if prune:sync_readonly_source(observed['source'])
+        if offline:image_relative,image_info,image_path=sync_offline_image_exclusion(observed)
+        else:
+            image_relative,image_info=sync_image_exclusion(observed)
+            image_path=observed['active_software_image']['backing_file']
+        if replication_nested_mounts((source,replica)):raise RuntimeError('Sync denied: nested mounts exist on selected filesystems')
+        flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+        sfd=dfd=bfd=job_lock=None;attempt=None;recorded=False
+        try:
+            sfd=os.open(source,flags);dfd=os.open(replica,flags)
+            def device(fd):
+                st=os.fstat(fd);return str(os.major(st.st_dev))+':'+str(os.minor(st.st_dev))
+            if device(sfd)!=observed['source']['device'] or device(dfd)!=observed['replica']['device']:
+                raise RuntimeError('Sync denied: open filesystems differ from observed devices')
+            sid=replication_fd_mount_id(sfd);did=replication_fd_mount_id(dfd)
+            if sid==did:raise RuntimeError('Sync denied: selected mounts are identical')
+            with progress('Flush replica before synchronization'):sync_flush_filesystem(dfd)
+            sync_exact_image_path(sfd,image_relative,image_info,sid)
+            with progress('Check source and replica files and mounts'):
+                sync_validate_source_tree(sfd,sid)
+                sync_validate_source_tree(dfd,did,'replica')
+            sync_exact_image_path(sfd,image_relative,image_info,sid)
+            replication_update_guard()
+            if replication_job_identity(replication_inspect(source,replica))!=identity or replication_nested_mounts((source,replica)):
+                raise RuntimeError('Storage identity changed during source inspection')
+            for root_fd in (sfd,dfd):
+                if any(name.casefold()==SYNC_BACKUPS.casefold() and name!=SYNC_BACKUPS for name in os.listdir(root_fd)):
+                    raise RuntimeError('A case-variant backup directory conflicts with OwO reserved storage')
+            job_lock=sync_claim_job(job_id)
+            attempt={'backup':job_id+'-'+str(len(record['attempts'])+1),'state':'running','returncode':None}
+            bfd=sync_open_backup(dfd,did,job_id,len(record['attempts'])+1)
+            with progress('Persist backup directory'):sync_flush_filesystem(dfd)
+            if record['attempts'] and record['attempts'][-1]['state']=='running':record['attempts'][-1]['state']='failed'
+            record['attempts'].append(attempt);record['state']='running';record['error']=''
+            sync_job_save(record);recorded=True
+            argv=sync_rsync_arguments(rsync,sfd,dfd,bfd,image_relative,prune)
+            print('[REPLICATION] Sync '+job_id+'; old replica versions are retained under '+str(Path(replica)/SYNC_BACKUPS/attempt['backup']),flush=True)
+            print('[REPLICATION] The active software image and OwO backup directory are excluded.',file=sys.stderr,flush=True)
+            with progress('Synchronize replica files'):
+                code=sync_run_logged(argv,job_id,len(record['attempts']),lock_fd=job_lock)
+            with progress('Flush synchronized data and backups'):sync_flush_filesystem(dfd)
+            attempt['returncode']=code if 0<=code<=255 else None
+            if code!=0:raise RuntimeError('rsync exited with status '+str(code)+'; inspect the sync job and preserved backups')
+            replication_update_guard()
+            after=replication_inspect(source,replica);after_image=os.stat(image_path,follow_symlinks=False)
+            if (replication_job_identity(after)!=identity or replication_nested_mounts((source,replica)) or
+                    replication_fd_mount_id(sfd)!=sid or replication_fd_mount_id(dfd)!=did or replication_fd_mount_id(bfd)!=did or
+                    (image_info.st_dev,image_info.st_ino,image_info.st_nlink)!=(after_image.st_dev,after_image.st_ino,after_image.st_nlink)):
+                raise RuntimeError('Sync finished but storage or image identity changed; inspect preserved backups')
+            sync_exact_image_path(sfd,image_relative,image_info,sid)
+            with progress('Recheck source and replica files and mounts'):
+                sync_validate_source_tree(sfd,sid)
+                sync_validate_source_tree(dfd,did,'replica')
+            if offline:replication_offline_source_check(after['source'],image_path)
+            if prune:
+                sync_readonly_source(after['source'])
+                verify_argv=sync_rsync_arguments(rsync,sfd,dfd,bfd,image_relative,True)
+                verify_argv.insert(1,'--dry-run')
+                print('[REPLICATION] Rechecking the final read-only source against the replica.',file=sys.stderr,flush=True)
+                with progress('Verify final replica checksums'):
+                    verify_code,differences=sync_run_logged(verify_argv,job_id,len(record['attempts']),verify=True,lock_fd=job_lock)
+                if verify_code!=0 or differences:raise RuntimeError('Final checksum verification found differences or failed; inspect the verification log')
+                replication_update_guard()
+                if replication_job_identity(replication_inspect(source,replica))!=identity or replication_nested_mounts((source,replica)):
+                    raise RuntimeError('Storage identity changed during final verification')
+                sync_readonly_source(after['source'])
+                if offline:replication_offline_source_check(after['source'],image_path)
+                sync_exact_image_path(sfd,image_relative,image_info,sid)
+                attempt['verified']=True
+            attempt['state']='complete';record['state']='complete';sync_job_save(record)
+            print(json.dumps({'result':'complete','id':job_id,'backup':str(Path(replica)/SYNC_BACKUPS/attempt['backup']),
+                              'prune':prune,'offline':offline,'checksum_verification':'passed' if prune else 'not_run',
+                              'replication_ready':False,'failover_ready':False,
+                              'warning':'The image was excluded; this does not establish a consistent or failover-ready replica. Backups share the replica device; outside writes and mount namespaces are not fenced.'},indent=2))
+        except BaseException as exc:
+            if recorded:
+                if dfd is not None:
+                    try:sync_flush_filesystem(dfd)
+                    except (OSError,RuntimeError) as flush_error:
+                        print('[REPLICATION] Could not flush the replica: '+str(flush_error),file=sys.stderr)
+                attempt['state']='failed';record['state']='failed';record['error']=aur_safe_text(type(exc).__name__+': '+str(exc),500)
+                try:sync_job_save(record)
+                except (RuntimeError,OSError):print('[REPLICATION] Could not record failure; inspect the sync job.',file=sys.stderr)
+                print('[REPLICATION] Sync '+job_id+' is unresolved; inspect it with owo replication sync-job '+job_id+'. Backups were retained.',file=sys.stderr)
+            raise
+        finally:
+            for fd in (job_lock,bfd,dfd,sfd):
+                if fd is not None:os.close(fd)
+
+
+def replication_sync_job_command(job_id=None):
+    if job_id is None:
+        print(json.dumps({'jobs':sync_job_entries()},indent=2));return
+    if not SYNC_JOB_ID.fullmatch(job_id):raise RuntimeError('Invalid sync job ID')
+    directory=sync_job_directory()
+    if directory is None:raise RuntimeError('Sync job not found')
+    print(json.dumps(sync_job_read(directory/(job_id+'.json')),indent=2))
+
+
+def replication_sync_abandon(job_id):
+    if not isinstance(job_id,str) or not SYNC_JOB_ID.fullmatch(job_id):raise RuntimeError('Invalid sync job ID')
+    with replication_jobs_locked(create=True):
+        directory=sync_job_directory()
+        if directory is None:raise RuntimeError('Sync job not found')
+        lock=sync_claim_job(job_id)
+        try:
+            record=sync_job_read(directory/(job_id+'.json'))
+            if record['state'] not in ('running','failed'):raise RuntimeError('Only an unresolved sync job can be abandoned')
+            if record['attempts'][-1]['state']=='running':record['attempts'][-1]['state']='failed'
+            record['state']='abandoned';sync_job_save(record)
+        finally:os.close(lock)
+        print(json.dumps({'result':'abandoned','id':job_id,'files_removed':False,
+                          'warning':'Replica may be partially synchronized; all recorded backup directories were retained.'},indent=2))
+
+
+def replication_sync_log(job_id,attempt=None,verify=False):
+    if not isinstance(job_id,str) or not SYNC_JOB_ID.fullmatch(job_id):raise RuntimeError('Invalid sync job ID')
+    directory=sync_job_directory()
+    if directory is None:raise RuntimeError('Sync job not found')
+    record=sync_job_read(directory/(job_id+'.json'))
+    number=len(record['attempts']) if attempt is None else attempt
+    if type(number) is not int or not 1<=number<=len(record['attempts']):raise RuntimeError('Invalid sync attempt')
+    path=directory/(job_id+'-'+str(number)+('-verify' if verify else '')+'.log')
+    data=metadata_read_file(path)
+    view=memoryview(data)
+    while view:
+        count=os.write(1,view)
+        if count<=0:raise OSError('short log output')
+        view=view[count:]
+
 def replication_job_run(source=None,replica=None,job_id=None,selection=None,destination=None,manifest=None,filesystem_check=False,offline=False,auto_manifest=False):
     if type(auto_manifest) is not bool or (auto_manifest and (not offline or manifest is not None or job_id is not None)):
         raise RuntimeError('Automatic manifest creation requires a new offline copy without a supplied manifest')
@@ -7215,6 +7808,8 @@ def replication_job_run(source=None,replica=None,job_id=None,selection=None,dest
         if growth and growth['state']=='pending':
             raise RuntimeError('Replication blocked: interrupted software image growth must be resolved first')
         records=replication_job_entries(jobs)
+        sync_unresolved=[x['id'] for x in sync_job_entries() if x['state'] in ('running','failed')]
+        if sync_unresolved:raise RuntimeError('Resolve sync jobs before copying: '+', '.join(sync_unresolved))
         prechecked=False
         if job_id is None:
             expected_manifest=image_manifest_read(manifest) if manifest is not None else None
@@ -7407,6 +8002,8 @@ def storage_switch_command(args):
             if growth and growth['state']=='pending':raise RuntimeError('Resolve pending image growth before switching')
             unresolved=[row['id'] for row in replication_job_entries(jobs) if row['state'] in ('running','failed')]
             if unresolved:raise RuntimeError('Resolve replication jobs before switching: '+', '.join(unresolved))
+            sync_unresolved=[row['id'] for row in sync_job_entries() if row['state'] in ('running','failed')]
+            if sync_unresolved:raise RuntimeError('Resolve sync jobs before switching: '+', '.join(sync_unresolved))
             call('sudo','/usr/bin/python3','-I','-c',ROOT_STORAGE_SWITCH,'stage',args[1],args[2],args[3],root,uuid)
         return
     if args==['status']:
@@ -7463,6 +8060,26 @@ def main():
     if len(sys.argv)>1 and sys.argv[1]=='replication':
         if len(sys.argv) in (4,5) and sys.argv[2]=='self-test': replication_self_test(*sys.argv[3:]); return
         if sys.argv[2:]==['jobs']: replication_job_command('jobs'); return
+        if len(sys.argv)==4 and sys.argv[2]=='sync-self-test':
+            with replication_jobs_locked(create=True):
+                unresolved=[row['id'] for row in sync_job_entries() if row['state'] in ('running','failed')]
+                if unresolved:raise RuntimeError('Resolve sync jobs before testing: '+', '.join(unresolved))
+                replication_sync_self_test(sys.argv[3])
+            return
+        if sys.argv[2:]==['sync-jobs']: replication_sync_job_command(); return
+        if len(sys.argv)==4 and sys.argv[2]=='sync-job': replication_sync_job_command(sys.argv[3]); return
+        if len(sys.argv)==5 and sys.argv[2]=='sync-resume' and sys.argv[4]=='--apply': replication_sync_run(job_id=sys.argv[3]); return
+        if len(sys.argv)==5 and sys.argv[2]=='sync-abandon' and sys.argv[4]=='--keep-files': replication_sync_abandon(sys.argv[3]); return
+        if len(sys.argv)==4 and sys.argv[2]=='sync-log': replication_sync_log(sys.argv[3]); return
+        if len(sys.argv)==5 and sys.argv[2]=='sync-log' and sys.argv[4].isdigit(): replication_sync_log(sys.argv[3],int(sys.argv[4])); return
+        if len(sys.argv)==5 and sys.argv[2]=='sync-log' and sys.argv[4]=='--verify': replication_sync_log(sys.argv[3],verify=True); return
+        if len(sys.argv)==6 and sys.argv[2]=='sync-log' and sys.argv[4].isdigit() and sys.argv[5]=='--verify': replication_sync_log(sys.argv[3],int(sys.argv[4]),verify=True); return
+        if len(sys.argv)>2 and sys.argv[2]=='sync':
+            usage='Usage: owo replication sync SOURCE REPLICA [--offline --prune] --apply'
+            if len(sys.argv)<6 or sys.argv[-1]!='--apply':raise RuntimeError(usage)
+            flags=sys.argv[5:-1]
+            if len(flags)!=len(set(flags)) or set(flags) not in (set(),{'--offline','--prune'}):raise RuntimeError(usage)
+            replication_sync_run(sys.argv[3],sys.argv[4],prune=bool(flags),offline=bool(flags));return
         if len(sys.argv)==4 and sys.argv[2]=='job': replication_job_command('job',sys.argv[3]); return
         if len(sys.argv)==5 and sys.argv[2]=='resume' and sys.argv[4]=='--apply': replication_job_run(job_id=sys.argv[3]); return
         if len(sys.argv)==5 and sys.argv[2]=='abandon' and sys.argv[4]=='--keep-files': replication_job_command('abandon',sys.argv[3]); return
@@ -7496,7 +8113,7 @@ def main():
             if '--check-filesystem' in options:args['filesystem_check']=True
             if '--offline' in options:args['offline']=True
             replication_job_run(**args);return
-        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
+        if len(sys.argv)!=5 or sys.argv[2] not in ('inspect','compare'): raise RuntimeError('Usage: owo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files')
         if sys.argv[2]=='inspect': print(json.dumps(replication_inspect(sys.argv[3],sys.argv[4]),indent=2))
         else: replication_compare(sys.argv[3],sys.argv[4])
         return
@@ -7617,7 +8234,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo doctor [--repair] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | adopt inspect PATH | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':

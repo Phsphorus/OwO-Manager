@@ -49,6 +49,35 @@ class MetadataBackupTests(unittest.TestCase):
         self.assertEqual(self.out.stat().st_mode & 0o777,0o600)
         self.assertNotIn('image',files)
 
+    def test_sync_journals_export_unpack_compare_and_restore(self):
+        job_id='b'*16
+        record={'version':1,'id':job_id,'state':'failed','identity':{'source':{'mountpoint':'/source'},'replica':{'mountpoint':'/replica'},'active_software_image':{}},
+                'attempts':[{'backup':job_id+'-1','state':'failed','returncode':23}],'error':'rsync failed','prune':False}
+        directory=self.state/'sync-jobs';directory.mkdir(mode=0o700);path=directory/(job_id+'.json');path.write_text(json.dumps(record))
+        self.export();doc,files=M['metadata_load'](self.out);name='state/sync-jobs/'+job_id+'.json'
+        self.assertEqual(doc['version'],4);self.assertEqual(json.loads(files[name]),record)
+        destination=self.root/'recovery'
+        with contextlib.redirect_stdout(io.StringIO()):M['metadata_unpack'](str(self.out),str(destination))
+        self.assertEqual(json.loads((destination/name).read_text()),record)
+        rows={row['name']:row for row in M['metadata_compare_archive'](str(self.out))['entries']}
+        self.assertEqual(rows[name]['comparison'],'match')
+        path.unlink();result=M['metadata_restore_file'](str(self.out),name)
+        self.assertTrue(result['modified']);self.assertEqual(json.loads(path.read_text()),record)
+
+    def test_sync_journal_full_restore_and_old_archive_comparison(self):
+        job_id='c'*16
+        record={'version':1,'id':job_id,'state':'failed','identity':{'source':{'mountpoint':'/source'},'replica':{'mountpoint':'/replica'},'active_software_image':{}},
+                'attempts':[{'backup':job_id+'-1','state':'failed','returncode':23}],'error':'rsync failed','prune':False}
+        (self.state/'transactions'/('a'*16+'.json')).unlink()
+        self.export()
+        directory=self.state/'sync-jobs';directory.mkdir(mode=0o700);path=directory/(job_id+'.json');path.write_text(json.dumps(record))
+        rows={row['name']:row for row in M['metadata_compare_archive'](str(self.out))['entries']}
+        self.assertEqual(rows['state/sync-jobs/'+job_id+'.json']['comparison'],'not_captured')
+        with self.assertRaisesRegex(RuntimeError,'sync records'):M['metadata_restore_all'](str(self.out))
+        path.unlink();self.out.unlink();path.write_text(json.dumps(record));self.export();path.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):result=M['metadata_restore_all'](str(self.out))
+        self.assertEqual(result['result'],'restored');self.assertEqual(json.loads(path.read_text()),record)
+
     def test_unpack_is_staged_and_never_overwrites(self):
         self.export();destination=self.root/'recovery'
         with contextlib.redirect_stdout(io.StringIO()): M['metadata_unpack'](str(self.out),str(destination))

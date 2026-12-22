@@ -46,6 +46,15 @@ class UpdateAdvisoryTests(unittest.TestCase):
         self.assertEqual(finding['next_steps'],['owo transaction info '+'a'*16])
         self.assertIn('continue_standard',[x['id'] for x in result['actions']])
 
+    def test_unresolved_sync_is_advisory_and_points_to_logs(self):
+        with mock.patch.dict(self.ns,{'sync_job_entries':lambda:[{'id':'b'*16,'state':'failed'}]}):
+            result=M['system_update_advisory'](readiness())
+        finding=next(x for x in result['findings'] if x['code']=='REPLICATION_SYNC_UNRESOLVED')
+        self.assertEqual(finding['severity'],'error')
+        self.assertIn('owo replication sync-log '+'b'*16,finding['next_steps'])
+        self.assertIn('continue_standard',[a['id'] for a in result['actions']])
+        self.assertFalse(result['intercepts_updates'])
+
     def test_timer_and_growth_findings_do_not_restart_timers(self):
         report=readiness();report['update_path']['timer_marker']={'status':'present'}
         report['host_storage_recovery']['growth']={'status':'pending'}
