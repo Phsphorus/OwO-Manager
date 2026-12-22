@@ -3316,7 +3316,7 @@ def semver(value):
     return tuple(map(int,value.split('.')))
 
 def fetch(url,limit):
-    req=urllib.request.Request(url,headers={'User-Agent':'OwO-Manager/'+VERSION,'Accept':'application/vnd.github+json' if url.startswith('https://api.github.com/') else 'application/octet-stream'})
+    req=urllib.request.Request(url,headers={'User-Agent':'OwO-Manager/'+VERSION,'Accept':'application/vnd.github+json' if url.startswith('https://api.github.com/') else 'application/octet-stream','Cache-Control':'no-cache'})
     with urllib.request.urlopen(req,timeout=8) as response:
         final=urllib.parse.urlsplit(response.geturl())
         if final.scheme!='https' or not (final.hostname in ('github.com','api.github.com') or (final.hostname or '').endswith('.githubusercontent.com')): raise RuntimeError('Unexpected update download host')
@@ -3420,7 +3420,8 @@ def update_manager(manual=False):
 def fetch_nightly_candidate():
     """Fetch and validate a pinned nightly without installing it."""
     api='https://api.github.com/repos/'+REPO
-    ref=json.loads(fetch(api+'/git/ref/heads/main',MAX_ASSET))
+    # The branch head is mutable; avoid reusing an intermediary's old response.
+    ref=json.loads(fetch(api+'/git/ref/heads/main?owo_nonce='+os.urandom(12).hex(),MAX_ASSET))
     commit=ref['object']['sha']
     if ref['ref']!='refs/heads/main' or ref['object']['type']!='commit' or not re.fullmatch(r'[a-f0-9]{40}',commit):
         raise RuntimeError('Invalid nightly commit reference')

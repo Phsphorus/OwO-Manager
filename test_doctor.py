@@ -15,12 +15,18 @@ class NightlyTests(unittest.TestCase):
         self.old=exe.read_bytes(); self.new=self.old+b'\n# nightly change\n'; self.commit='a'*40
         m.persist_settings({'auto_update':False})
     def fake(self,url,limit):
-        if url.endswith('/git/ref/heads/main'): return json.dumps({'ref':'refs/heads/main','object':{'sha':self.commit,'type':'commit'}}).encode()
+        if '/git/ref/heads/main?' in url: return json.dumps({'ref':'refs/heads/main','object':{'sha':self.commit,'type':'commit'}}).encode()
         self.assertTrue(url.endswith('/contents/owo?ref='+self.commit))
         return json.dumps({'type':'file','path':'owo','encoding':'base64','size':len(self.new),'sha':hashlib.sha1(b'blob '+str(len(self.new)).encode()+b'\0'+self.new).hexdigest(),'content':base64.b64encode(self.new).decode()}).encode()
     def test_same_version_nightly_and_rollback(self):
         with patch.object(m,'fetch',side_effect=self.fake): self.assertTrue(m.nightly_update()); self.assertFalse(m.nightly_update())
         self.assertEqual(m.EXE.read_bytes(),self.new); self.assertEqual(m.EXE.with_name('owo.previous').read_bytes(),self.old); self.assertFalse(m.settings()['auto_update'])
+    def test_each_nightly_ref_request_has_a_distinct_cache_key(self):
+        with patch.object(m,'fetch',side_effect=self.fake) as fetch:
+            m.fetch_nightly_candidate();m.fetch_nightly_candidate()
+        urls=[c.args[0] for c in fetch.call_args_list if '/git/ref/heads/main?' in c.args[0]]
+        self.assertEqual(len(urls),2);self.assertNotEqual(urls[0],urls[1])
+        for url in urls:self.assertRegex(url,r'\?owo_nonce=[a-f0-9]{24}$')
     def test_nightly_check_detects_same_version_change_without_installing(self):
         with patch.object(m,'fetch',side_effect=self.fake),patch.object(m,'atomic_bytes',side_effect=AssertionError('unexpected write')):
             result=m.check_manager_update('nightly')
