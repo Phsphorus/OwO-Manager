@@ -40,7 +40,7 @@ def namespace_case():
     switch.switch_loops=lambda infos:None
     switch.check_image_fs=lambda fd,uuid:None
     switch.check_update_idle=lambda:None
-    switch.check_backing_types=lambda *args:None
+    switch.check_backing_types=lambda *args,**kwargs:None
     switch.switch_reload=lambda:None
     os.environ['SUDO_UID']='1000'
     kwargs={'home':Path('/tmp/home'),'fstab':fstab,'etcdir':Path('/tmp/etc')}
@@ -63,6 +63,21 @@ def namespace_case():
     assert fstab.read_bytes()==original
     assert Path('/tmp/old/image').read_bytes()==b'detached software image fixture'
     assert Path('/tmp/new/image').read_bytes()==b'older copy with different content'
+    subprocess.run(['umount','/tmp/old'],check=True)
+    old_run=subprocess.run
+    def fake_findmnt(args,*a,**kwargs):
+        if args[:2]==['/usr/bin/findmnt','--json']:
+            import json
+            device=nodes['/dev/disk/by-uuid/BBBB']
+            return SimpleNamespace(stdout=json.dumps({'filesystems':[{'uuid':'BBBB','maj:min':f'{os.major(device)}:{os.minor(device)}'}]}).encode())
+        return old_run(args,*a,**kwargs)
+    switch.subprocess.run=fake_findmnt
+    switch.check_program=lambda path:path
+    result=switch.run_switch('stage-disconnected-copy',[str(old),str(new),'/tmp/new/image','/tmp/software','fixture'],**kwargs)
+    assert result['selection']=='disconnected_copy'
+    assert switch.run_switch('status',[],**kwargs)['selection']=='disconnected_copy'
+    assert switch.run_switch('cancel',[],**kwargs)['result']=='cancelled'
+    assert fstab.read_bytes()==original
     print('namespace switch passed')
 
 

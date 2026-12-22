@@ -242,6 +242,54 @@ def switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid):
     return tuple(result)
 
 
+def switch_disconnected_mount(record):
+    """Observe a disconnected original and one read-only destination mount."""
+    old_node='/dev/disk/by-uuid/'+record['old_uuid']
+    if os.path.lexists(old_node):raise ValueError('Original filesystem is still present; disconnect it before offline recovery')
+    raw=Path('/proc/self/mountinfo').read_bytes()
+    if not raw or len(raw)>4*1024*1024:raise ValueError('Mount table unavailable')
+    rows=[]
+    for line in raw.decode('utf-8').splitlines():
+        left,sep,right=line.partition(' - ');f=left.split()
+        if not sep or len(f)<6 or len(right.split())<3:raise ValueError('Invalid mount table')
+        if re.search(r'\\(?!040|011|012|134)',f[4]):raise ValueError('Invalid mount escape')
+        target=re.sub(r'\\(040|011|012|134)',lambda m:{'040':' ','011':'\t','012':'\n','134':'\\'}[m.group(1)],f[4])
+        rows.append((target,f[2],f[3],set(f[5].split(','))))
+    old,new,root=record['old_mount'],record['new_mount'],record['root']
+    for target,_,_,_ in rows:
+        if target==old or target.startswith(old+'/'):raise ValueError('Original mount or a nested mount is still active')
+        if target==root or target in record['dependents']:raise ValueError('Stop the software mount and its dependent mounts/automounts first')
+        if target.startswith(new+'/'):raise ValueError('Destination contains nested mounts')
+    found=[row for row in rows if row[0]==new]
+    if len(found)!=1 or found[0][2]!='/' or found[0][3]&{'rw','ro'}!={'ro'}:
+        raise ValueError('Selected destination must be mounted read-only')
+    device=found[0][1]
+    if any(d==device and mode&{'rw','ro'}!={'ro'} for _,d,_,mode in rows):
+        raise ValueError('Destination has a writable mount alias')
+    node=os.stat('/dev/disk/by-uuid/'+record['new_uuid'])
+    if not stat.S_ISBLK(node.st_mode) or device!=str(os.major(node.st_rdev))+':'+str(os.minor(node.st_rdev)):
+        raise ValueError('Destination device does not match the fstab UUID')
+    query=subprocess.run([check_program('/usr/bin/findmnt'),'--json','--list','--output','UUID,MAJ:MIN'],capture_output=True,timeout=15,check=True)
+    if len(query.stdout)>4*1024*1024:raise ValueError('Mount identity inventory too large')
+    mounts=json.loads(query.stdout).get('filesystems')
+    if not isinstance(mounts,list):raise ValueError('Mount identity inventory unavailable')
+    for mount in mounts:
+        if not isinstance(mount,dict):raise ValueError('Invalid mount identity inventory')
+        uuid=mount.get('uuid');mm=mount.get('maj:min')
+        if not isinstance(mm,str) or not re.fullmatch(r'[0-9]+:[0-9]+',mm):raise ValueError('Incomplete mount identity inventory')
+        if uuid is not None and not isinstance(uuid,str):raise ValueError('Invalid mounted filesystem UUID')
+        if uuid and uuid.casefold()==record['old_uuid'].casefold():raise ValueError('Original filesystem is mounted elsewhere')
+        if not uuid and os.path.exists('/sys/dev/block/'+mm):raise ValueError('A mounted block filesystem has an unknown UUID')
+    for entry in Path('/sys/block').glob('loop[0-9]*'):
+        if not re.fullmatch(r'loop[0-9]+',entry.name):continue
+        try:backing=(entry/'loop/backing_file').read_text().rstrip('\n')
+        except FileNotFoundError:continue
+        backing=backing.removesuffix(' (deleted)')
+        if backing==old or backing.startswith(old+'/'):raise ValueError('A loop device still references the original mount')
+    if os.path.lexists(old_node):raise ValueError('Original filesystem appeared during recovery checks')
+    return device
+
+
 def check_program(path):
     path=os.path.realpath(path);info=os.stat(path)
     if not path.startswith('/usr/') or not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)&0o022:
@@ -351,7 +399,7 @@ def trusted_record(path,uid,owner=0):
     version=record.get('version')
     if version==2:fields=fields|{'selection'}
     if (set(record)!=fields or version not in (1,2) or
-            (version==2 and record.get('selection') not in ('explicit_copy','identical_images')) or
+            (version==2 and record.get('selection') not in ('explicit_copy','identical_images','disconnected_copy')) or
             type(record['uid']) is not int or record['uid']!=uid or
             any(not isinstance(record[k],str) for k in fields-{'version','uid','dependents'}) or
             not isinstance(record['dependents'],list) or not all(isinstance(x,str) and x.startswith('/') for x in record['dependents']) or
@@ -408,6 +456,21 @@ def verify_selected_copy(record):
         for fd,_ in files:os.close(fd)
 
 
+def verify_disconnected_copy(record):
+    """Check one detached image while its original filesystem is disconnected."""
+    device=switch_disconnected_mount(record)
+    fd,info=open_switch_image(record['candidate'],record['new_mount'],device,record['uid'])
+    try:
+        switch_loops([info])
+        print('[STORAGE] Checking the detached copy; the original is unavailable...',file=__import__('sys').stderr,flush=True)
+        check_image_fs(fd,record['image_uuid'])
+        digest=hash_file(fd,info.st_size);stable_file(fd,record['candidate'],info)
+        switch_loops([info])
+        if switch_disconnected_mount(record)!=device:raise ValueError('Destination changed during verification')
+        return digest,[info]
+    finally:os.close(fd)
+
+
 def find_mount(path):
     cmd=check_program('/usr/bin/findmnt')
     result=subprocess.run([cmd,'--json','--list','--output','TARGET,SOURCE,UUID,FSTYPE,OPTIONS,FSROOT,MAJ:MIN','--mountpoint',path],capture_output=True,timeout=15,check=True)
@@ -417,7 +480,7 @@ def find_mount(path):
     return rows[0]
 
 
-def check_backing_types(original,old_mount,new_mount):
+def check_backing_types(original,old_mount,new_mount,original_disconnected=False):
     """Verify fstab's filesystem drivers match the currently mounted volumes."""
     entries={}
     for line in original.decode('utf-8').splitlines():
@@ -429,6 +492,7 @@ def check_backing_types(original,old_mount,new_mount):
             entries[fields[1]]=fields[2]
     if set(entries)!={old_mount,new_mount}:raise ValueError('Backing fstab entries missing')
     for mount,expected in entries.items():
+        if original_disconnected and mount==old_mount:continue
         if find_mount(mount).get('fstype')!=expected:
             raise ValueError('Mounted filesystem type differs from fstab: '+mount)
 
@@ -515,7 +579,7 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             raise ValueError('Unsafe storage switch lock')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         pending=trusted_pending(marker,owner) if os.path.lexists(marker) else None
-        if action in ('stage','stage-pinned','stage-selected-copy'):
+        if action in ('stage','stage-pinned','stage-selected-copy','stage-disconnected-copy'):
             expected_count=8 if action=='stage-pinned' else 5
             if len(arguments)!=expected_count:raise ValueError('Expected source mount, destination mount, new image, software root and image UUID')
             if pending:raise ValueError('A storage switch is already pending')
@@ -532,19 +596,28 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                     'root':root,'old_image':old_image,'candidate':candidate,'old_uuid':old_uuid,'new_uuid':new_uuid,
                     'image_uuid':expected_uuid,'dependents':dependents,'original_sha256':hashlib.sha256(original).hexdigest(),
                     'proposed_sha256':hashlib.sha256(proposed).hexdigest()}
+            disconnected=action=='stage-disconnected-copy'
             if action=='stage-selected-copy':record.update(version=2,selection='explicit_copy')
-            check_backing_types(original,old_mount,new_mount)
-            digest,images=(verify_selected_copy(record) if action=='stage-selected-copy' else verify_pair(record))
+            if disconnected:record.update(version=2,selection='disconnected_copy')
+            if disconnected:check_backing_types(original,old_mount,new_mount,original_disconnected=True)
+            else:check_backing_types(original,old_mount,new_mount)
+            digest,images=(verify_disconnected_copy(record) if disconnected else
+                           verify_selected_copy(record) if action=='stage-selected-copy' else verify_pair(record))
             journal=directory/identifier;create_directory(journal,owner,0o700)
             def publish_marker_and_recheck():
                 atomic_publish(marker,encode_record({'version':1,'id':identifier}),0o644,owner,os.getegid())
                 if boot_id()!=record['boot_id']:raise ValueError('Boot changed during switch')
                 check_update_idle()
-                check_backing_types(original,old_mount,new_mount)
-                devices=switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid)
+                if disconnected:
+                    check_backing_types(original,old_mount,new_mount,original_disconnected=True)
+                    devices=(switch_disconnected_mount(record),);paths=(candidate,);mounts=(new_mount,)
+                else:
+                    check_backing_types(original,old_mount,new_mount)
+                    devices=switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid)
+                    paths=(old_image,candidate);mounts=(old_mount,new_mount)
                 fresh=[]
                 try:
-                    for path,mount,device,expected in zip((old_image,candidate),(old_mount,new_mount),devices,images):
+                    for path,mount,device,expected in zip(paths,mounts,devices,images):
                         fd,info=open_switch_image(path,mount,device,uid);fresh.append((fd,info))
                         stable_file(fd,path,expected)
                     switch_loops([info for _,info in fresh])
@@ -552,7 +625,7 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                     for fd,_ in fresh:os.close(fd)
             transaction_stage(journal,fstab,original,proposed,record,owner,precommit=publish_marker_and_recheck,reload_units=switch_reload)
             return {'result':'scheduled','id':identifier,'image_sha256':digest,
-                    'selection':'explicit_copy' if action=='stage-selected-copy' else 'identical_images',
+                    'selection':record.get('selection','identical_images'),
                     'next_step':'Reboot, then run owo storage switch finalize. Do not write either image before reboot.'}
         if arguments:raise ValueError('Unexpected switch arguments')
         if not pending:return {'result':'no_pending_switch'}
@@ -568,10 +641,14 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
         if action=='cancel':
             if boot_id()!=record['boot_id']:raise ValueError('Cannot cancel after reboot; selected image may contain new data')
             # Recheck the mounts and attached loops before restoring the old boot selection.
-            old,new=switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])
+            if record.get('selection')=='disconnected_copy':
+                new=switch_disconnected_mount(record);selections=((record['candidate'],record['new_mount'],new),)
+            else:
+                old,new=switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])
+                selections=((record['old_image'],record['old_mount'],old),(record['candidate'],record['new_mount'],new))
             files=[]
             try:
-                for path,mount,dev in ((record['old_image'],record['old_mount'],old),(record['candidate'],record['new_mount'],new)):
+                for path,mount,dev in selections:
                     files.append(open_switch_image(path,mount,dev,uid))
                 switch_loops([info for _,info in files])
                 result=transaction_cancel(journal,fstab,record,boot_id(),owner,reload_units=switch_reload)

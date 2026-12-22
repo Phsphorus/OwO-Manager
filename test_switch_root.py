@@ -149,6 +149,31 @@ class SwitchWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'bad filesystem'):
                 self.run_action('stage-selected-copy',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
         self.assertEqual(self.fstab.read_bytes(),FSTAB);self.assertFalse(self.marker.exists())
+    def test_disconnected_original_switch_and_cancel(self):
+        st=os.fstat(self.fd)
+        with mock.patch.object(switch_root,'verify_disconnected_copy',return_value=('b'*64,[st])) as verify, \
+             mock.patch.object(switch_root,'switch_disconnected_mount',return_value='2:2') as mounts:
+            result=self.run_action('stage-disconnected-copy',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
+            verify.assert_called_once();self.assertEqual(result['selection'],'disconnected_copy')
+            self.assertEqual(self.run_action('status')['selection'],'disconnected_copy')
+            mounts.side_effect=ValueError('Original filesystem appeared')
+            with self.assertRaisesRegex(ValueError,'appeared'):self.run_action('cancel')
+            self.assertTrue(self.marker.exists())
+            mounts.side_effect=None;self.assertEqual(self.run_action('cancel')['result'],'cancelled')
+        self.assertEqual(self.fstab.read_bytes(),FSTAB)
+    def test_disconnected_original_verification_failure_leaves_fstab(self):
+        with mock.patch.object(switch_root,'verify_disconnected_copy',side_effect=ValueError('unsafe original')):
+            with self.assertRaisesRegex(ValueError,'unsafe original'):
+                self.run_action('stage-disconnected-copy',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
+        self.assertEqual(self.fstab.read_bytes(),FSTAB);self.assertFalse(self.marker.exists())
+    def test_original_reappearing_before_fstab_change_preserves_recovery(self):
+        st=os.fstat(self.fd)
+        with mock.patch.object(switch_root,'verify_disconnected_copy',return_value=('b'*64,[st])), \
+             mock.patch.object(switch_root,'switch_disconnected_mount',side_effect=ValueError('original appeared')) as mounts:
+            with self.assertRaisesRegex(ValueError,'appeared'):
+                self.run_action('stage-disconnected-copy',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
+            self.assertTrue(self.marker.exists());self.assertEqual(self.fstab.read_bytes(),FSTAB)
+            mounts.side_effect=None;mounts.return_value='2:2';self.assertEqual(self.run_action('cancel')['result'],'cancelled')
     def test_finalize_requires_new_boot_and_verified_active_image(self):
         self.stage()
         with self.assertRaisesRegex(ValueError,'Reboot'):self.run_action('finalize')
@@ -193,6 +218,16 @@ class SwitchWorkflowTests(unittest.TestCase):
         self.assertEqual(self.run_action('cancel')['result'],'cancelled')
 
 class ImagePairTests(unittest.TestCase):
+    def test_disconnected_copy_uses_actual_bytes_and_checks_filesystem(self):
+        with tempfile.TemporaryDirectory() as d:
+            image=Path(d)/'copy';image.write_bytes(b'older copy');st=image.stat()
+            dev=f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+            record={'candidate':str(image),'new_mount':d,'uid':os.getuid(),'image_uuid':'inner'}
+            with mock.patch.object(switch_root,'switch_disconnected_mount',return_value=dev),mock.patch.object(switch_root,'switch_loops'),mock.patch.object(switch_root,'check_image_fs') as fs:
+                digest,identities=switch_root.verify_disconnected_copy(record)
+                self.assertEqual(digest,__import__('hashlib').sha256(b'older copy').hexdigest());self.assertEqual(len(identities),1);fs.assert_called_once()
+                fs.side_effect=ValueError('filesystem invalid')
+                with self.assertRaisesRegex(ValueError,'invalid'):switch_root.verify_disconnected_copy(record)
     def test_selected_copy_may_differ_but_must_pass_filesystem_check(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);old=root/'old';new=root/'new';old.mkdir();new.mkdir()
@@ -226,6 +261,41 @@ class BackingTypeTests(unittest.TestCase):
             switch_root.check_backing_types(FSTAB,ARGS[1],ARGS[2])
             with self.assertRaisesRegex(ValueError,'type differs'):
                 switch_root.check_backing_types(FSTAB.replace(b'/run/media/deck/FilesB ntfs3',b'/run/media/deck/FilesB ext4'),ARGS[1],ARGS[2])
+
+class DisconnectedMountTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        import stat
+        self.record={'old_mount':'/old','new_mount':'/new','root':'/software','dependents':['/consumer'],'old_uuid':'AAAA','new_uuid':'BBBB'}
+        self.raw=b'1 0 8:2 / /new ro - ext4 /dev/fake ro\n2 0 0:1 / / rw - tmpfs tmpfs rw\n'
+        self.mounts=[{'uuid':'BBBB','maj:min':'8:2'},{'uuid':None,'maj:min':'0:1'}]
+        node=SimpleNamespace(st_mode=stat.S_IFBLK,st_rdev=os.makedev(8,2))
+        self.patches=[mock.patch.object(Path,'read_bytes',side_effect=lambda:self.raw),
+            mock.patch.object(Path,'glob',return_value=[]),mock.patch.object(switch_root.os.path,'lexists',return_value=False),
+            mock.patch.object(switch_root.os.path,'exists',return_value=False),mock.patch.object(switch_root.os,'stat',return_value=node),
+            mock.patch.object(switch_root,'check_program',return_value='/usr/bin/findmnt'),
+            mock.patch.object(switch_root.subprocess,'run',side_effect=lambda *a,**k:SimpleNamespace(stdout=json.dumps({'filesystems':self.mounts}).encode()))]
+        for patch in self.patches:patch.start();self.addCleanup(patch.stop)
+    def test_disconnected_candidate_and_readonly_mount(self):
+        self.assertEqual(switch_root.switch_disconnected_mount(self.record),'8:2')
+    def test_old_filesystem_or_writable_alias_is_rejected(self):
+        self.mounts.append({'uuid':'AAAA','maj:min':'8:3'})
+        with self.assertRaisesRegex(ValueError,'mounted elsewhere'):switch_root.switch_disconnected_mount(self.record)
+        self.mounts.pop();self.raw+=b'3 0 8:2 / /alias rw - ext4 /dev/fake rw\n'
+        with self.assertRaisesRegex(ValueError,'writable mount alias'):switch_root.switch_disconnected_mount(self.record)
+    def test_original_device_or_software_mount_is_rejected(self):
+        with mock.patch.object(switch_root.os.path,'lexists',return_value=True):
+            with self.assertRaisesRegex(ValueError,'still present'):switch_root.switch_disconnected_mount(self.record)
+        self.raw+=b'3 0 7:0 / /software rw - ext4 /dev/loop0 rw\n'
+        with self.assertRaisesRegex(ValueError,'Stop the software mount'):switch_root.switch_disconnected_mount(self.record)
+    def test_unknown_block_uuid_or_original_loop_is_rejected(self):
+        self.mounts.append({'uuid':None,'maj:min':'8:3'})
+        with mock.patch.object(switch_root.os.path,'exists',return_value=True):
+            with self.assertRaisesRegex(ValueError,'unknown UUID'):switch_root.switch_disconnected_mount(self.record)
+        self.mounts.pop()
+        with mock.patch.object(Path,'glob',return_value=[Path('/sys/block/loop9')]), \
+             mock.patch.object(Path,'read_text',return_value='/old/software.img\n'):
+            with self.assertRaisesRegex(ValueError,'loop device'):switch_root.switch_disconnected_mount(self.record)
 
 class ActiveVerificationTests(unittest.TestCase):
     def test_finalize_requires_the_exact_loop_backing_inode(self):

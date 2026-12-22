@@ -35,6 +35,12 @@ class SwitchCliTests(unittest.TestCase):
              'load_growth_record':lambda:None,'replication_job_entries':lambda jobs:[],'sync_job_entries':lambda:[],'call':call}):
             M['storage_switch_command'](['stage','/old','/new','/new/image','--apply'],selected_copy=True)
         self.assertEqual(call.call_args.args[5:],('stage-selected-copy','/old','/new','/new/image','/var/mnt/Linux','inner'))
+        call.reset_mock()
+        with mock.patch.dict(ns,{'settings':lambda:{'storage_uuid':'inner','storage_mode':'legacy'},'metadata_restore_guard':lambda:None,
+             'metadata_restore_locks':lambda:contextlib.nullcontext(None),'replication_update_guard':lambda:None,
+             'load_growth_record':lambda:None,'replication_job_entries':lambda jobs:[],'sync_job_entries':lambda:[],'call':call}):
+            M['storage_switch_command'](['stage','/old','/new','/new/image','--apply'],selected_copy=True,original_disconnected=True)
+        self.assertEqual(call.call_args.args[5:],('stage-disconnected-copy','/old','/new','/new/image','/var/mnt/Linux','inner'))
     def test_copy_selection_requires_explicit_older_copy_acceptance_and_apply(self):
         ns=M['main'].__globals__;switch=mock.Mock()
         argv=['owo','storage','adopt','use-copy','/old','/new','/new/image']
@@ -44,6 +50,12 @@ class SwitchCliTests(unittest.TestCase):
             switch.assert_not_called()
             with mock.patch.object(sys,'argv',argv+['--accept-older-copy','--apply']):M['main']()
         switch.assert_called_once_with(['stage','/old','/new','/new/image','--apply'],selected_copy=True)
+        switch.reset_mock()
+        with mock.patch.dict(ns,{'storage_switch_guard':lambda:None,'storage_switch_command':switch}),contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(sys,'argv',argv+['--original-disconnected','--apply']),self.assertRaisesRegex(RuntimeError,'Usage'):M['main']()
+            switch.assert_not_called()
+            with mock.patch.object(sys,'argv',argv+['--original-disconnected','--accept-older-copy','--apply']):M['main']()
+        switch.assert_called_once_with(['stage','/old','/new','/new/image','--apply'],selected_copy=True,original_disconnected=True)
     def test_marker_denies_normal_mutations(self):
         ns=M['storage_switch_guard'].__globals__
         with tempfile.TemporaryDirectory() as d:
