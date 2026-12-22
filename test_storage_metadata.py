@@ -64,6 +64,19 @@ class MetadataBackupTests(unittest.TestCase):
         path.unlink();result=M['metadata_restore_file'](str(self.out),name)
         self.assertTrue(result['modified']);self.assertEqual(json.loads(path.read_text()),record)
 
+    def test_preparation_workflow_survives_metadata_export_and_restore(self):
+        job_id='d'*16
+        record={'version':3,'id':job_id,'state':'complete',
+                'identity':{'source':{'mountpoint':'/source'},'replica':{'mountpoint':'/replica'},'active_software_image':{}},
+                'attempts':[{'backup':job_id+'-1','state':'complete','returncode':0,'verified':True}],
+                'error':'','prune':True,'offline':True,
+                'workflow':{'image_job':'e'*16,'source_image':'path/software.img','destination':'path/prepared.img'}}
+        directory=self.state/'sync-jobs';directory.mkdir(mode=0o700);path=directory/(job_id+'.json');path.write_text(json.dumps(record))
+        self.export();doc,files=M['metadata_load'](self.out);name='state/sync-jobs/'+job_id+'.json'
+        self.assertEqual(doc['version'],4);self.assertEqual(json.loads(files[name]),record)
+        path.unlink();result=M['metadata_restore_file'](str(self.out),name)
+        self.assertTrue(result['modified']);self.assertEqual(json.loads(path.read_text()),record)
+
     def test_sync_journal_full_restore_and_old_archive_comparison(self):
         job_id='c'*16
         record={'version':1,'id':job_id,'state':'failed','identity':{'source':{'mountpoint':'/source'},'replica':{'mountpoint':'/replica'},'active_software_image':{}},

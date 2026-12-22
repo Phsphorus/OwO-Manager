@@ -177,6 +177,12 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'Unsupported special file'):self.run_sync()
         self.assertEqual((self.dst/'data').read_bytes(),b'old');self.assertEqual(self.jobs(),[])
 
+    def test_replica_image_case_variant_is_also_excluded(self):
+        (self.dst/'Image.img').write_bytes(b'prior image')
+        self.run_sync()
+        self.assertIn('--exclude=/image.img',self.argv[0]);self.assertIn('--exclude=/Image.img',self.argv[0])
+        self.assertEqual((self.dst/'Image.img').read_bytes(),b'prior image')
+
     def test_active_image_hardlink_prevents_sync(self):
         os.link(self.image,self.src/'image-alias')
         with self.assertRaisesRegex(RuntimeError,'hardlink'):self.run_sync()

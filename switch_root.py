@@ -489,13 +489,16 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             raise ValueError('Unsafe storage switch lock')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         pending=trusted_pending(marker,owner) if os.path.lexists(marker) else None
-        if action=='stage':
-            if len(arguments)!=5:raise ValueError('Expected source mount, destination mount, new image, software root and image UUID')
+        if action in ('stage','stage-pinned'):
+            expected_count=8 if action=='stage-pinned' else 5
+            if len(arguments)!=expected_count:raise ValueError('Expected source mount, destination mount, new image, software root and image UUID')
             if pending:raise ValueError('A storage switch is already pending')
             check_update_idle()
-            old_mount,new_mount,candidate,root,expected_uuid=arguments
+            old_mount,new_mount,candidate,root,expected_uuid=arguments[:5]
             original,_=read_regular(fstab,owner=owner)
             old_image,old_uuid,new_uuid,dependents=selected_fstab(original,root,old_mount,new_mount)
+            if action=='stage-pinned' and [old_uuid,new_uuid,old_image]!=arguments[5:]:
+                raise ValueError('Fstab source or backing UUIDs changed since final data verification')
             proposed=render_fstab(original,root,old_mount,new_mount,candidate,old_uuid,new_uuid)
             if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',expected_uuid):raise ValueError('Invalid configured image UUID')
             identifier=secrets.token_hex(16)

@@ -1,5 +1,12 @@
 # OwO storage replication: design and implementation status
 
+
+## Connected offline preparation (experimental)
+
+`owo replication prepare SOURCE REPLICA DESTINATION_IMAGE --apply` runs the offline backup-preserving data pass and then stages the detached software image at a new relative path on the replica. It records the linked image job in the sync journal. `owo replication prepare-status ID` observes both journals, and `owo replication prepare-resume ID --apply` resumes the unfinished phase. The source must be read-only, its configured image detached, and the replica writable. The command can move replica-only files into its retained backup.
+
+Once the replica is also read-only, `owo replication prepare-finish ID --apply` rechecks both data trees and identities, then calls the existing privileged switch with the original source path and filesystem UUIDs pinned. It schedules a reboot-time switch and does not reboot. Use `owo storage switch finalize --apply` after reboot or `owo storage switch cancel --apply` before reboot. OwO does not yet stop applications or remount the volumes automatically. A completed preparation's staged image is excluded from later OwO synchronization; conflicting or case-variant paths are refused. The workflow has synthetic mount and rsync coverage but has not completed an end-to-end test on real SteamOS drives.
+
 ## Current implementation
 
 `owo replication inspect SOURCE_MOUNT REPLICA_MOUNT` inventories two explicitly selected, distinct mounted filesystem roots and attempts to identify the configured active loop image. It performs no synchronization, deletion, registration, promotion, or configuration change. It never indicates replication or failover readiness. This command is diagnostic, not an identity attestation or authorization to access a disk later.

@@ -124,6 +124,14 @@ class SwitchWorkflowTests(unittest.TestCase):
         for patch in self.patches:patch.start();self.addCleanup(patch.stop)
     def run_action(self,name,*args):return switch_root.run_switch(name,list(args),**self.kw)
     def stage(self):return self.run_action('stage',ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid')
+    def test_pinned_stage_rejects_changed_fstab_identity_before_any_write(self):
+        args=(ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid','WRONG','BBBB','/run/media/deck/FilesA/db/Software.img')
+        with self.assertRaisesRegex(ValueError,'changed since'):self.run_action('stage-pinned',*args)
+        self.assertFalse(self.marker.exists());self.assertEqual(self.fstab.read_bytes(),FSTAB)
+        args=(ARGS[1],ARGS[2],ARGS[3],ARGS[0],'inner-uuid','AAAA','BBBB','/run/media/deck/FilesA/db/Software.img')
+        self.assertEqual(self.run_action('stage-pinned',*args)['result'],'scheduled')
+        self.assertEqual(self.run_action('cancel')['result'],'cancelled')
+
     def test_stage_status_cancel_real_journal_and_fstab(self):
         value=self.stage();self.assertEqual(value['result'],'scheduled');self.assertTrue(self.marker.exists())
         self.assertEqual(self.run_action('status')['fstab_state'],'switched')
