@@ -111,6 +111,14 @@ class AdoptionDiscoveryTests(unittest.TestCase):
         for i in range(257):(self.mount/(str(i)+'.img')).write_bytes(b'x')
         report=M['storage_adoption_discover'](str(self.mount))
         self.assertFalse(report['scan_complete']);self.assertEqual(len(report['images']),256)
+    def test_breadth_first_finds_shallow_image_before_deep_tree_exhausts_limit(self):
+        deep=self.mount/'large';deep.mkdir()
+        for i in range(30):(deep/str(i)).write_bytes(b'x')
+        image=self.mount/'Software.img';image.write_bytes(b'copy')
+        report=M['storage_adoption_discover'](str(self.mount),max_entries=5)
+        self.assertFalse(report['scan_complete']);self.assertEqual(report['entry_limit'],5)
+        self.assertEqual([x['path'] for x in report['images']],[str(image)])
+        with self.assertRaisesRegex(RuntimeError,'entry limit'):M['storage_adoption_discover'](str(self.mount),max_entries=0)
     def test_active_image_relative_path_is_checked_before_budget_and_not_duplicated(self):
         for i in range(257):(self.mount/(str(i)+'.img')).write_bytes(b'x')
         folder=self.mount/'db'/'Software';folder.mkdir(parents=True)
@@ -160,6 +168,10 @@ class AdoptionDiscoveryTests(unittest.TestCase):
         with mock.patch.dict(self.ns,{'storage_switch_guard':lambda:None,'storage_adoption_discover':fn}),mock.patch.object(sys,'argv',['owo','storage','adopt','discover',str(self.mount),'--under','db/Software']),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
             M['main']()
         fn.assert_called_once_with(str(self.mount),'db/Software')
+        fn.reset_mock()
+        with mock.patch.dict(self.ns,{'storage_switch_guard':lambda:None,'storage_adoption_discover':fn}),mock.patch.object(sys,'argv',['owo','storage','adopt','discover',str(self.mount),'--max-entries','1000000','--under','db/Software']),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+            M['main']()
+        fn.assert_called_once_with(str(self.mount),'db/Software',1000000)
 
 class AdoptionProbeTests(unittest.TestCase):
     def test_real_partition_table_is_not_reported_as_probe_failure(self):
