@@ -2096,7 +2096,7 @@ def read_transaction(tid):
     return validate_transaction_record(record,tid)
 
 def transaction_command(args):
-    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
+    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
     if len(args)>=2 and args[0] in ('diff','verify','recover','abort','retry','resume-build','repair','save-override','install-artifacts','cleanup-builder','source-file','source-diff','source-patch'):
         transaction_recovery_command(args); return
     if args==['list']:
@@ -2418,7 +2418,7 @@ def transaction_barrier(scope,ident):
         record=rows[0]
         if (record.get('schema')==TX_SCHEMA and record.get('state')=='pending' and record.get('mutation_started') is False and
                 (record.get('stage') in ('dependency-resolution','source-acquisition','recipe-review','build-preparation') or
-             record.get('isolated_build') is True and record.get('stage') in ('build-execution','signature-verification','artifact-validation'))):
+             (record.get('isolated_build') is True or record.get('action')=='repair') and record.get('stage') in ('build-execution','signature-verification','artifact-validation'))):
             try:
                 with environment_box(scope['primary']):
                     envs=environment_registry(scope);container=ready_environment(envs,record['environment'])
@@ -2428,15 +2428,23 @@ def transaction_barrier(scope,ident):
     if rows:
         raise RuntimeError('Unresolved package transaction(s): '+', '.join(r['id'] for r in rows)+'; inspect owo transaction info ID, then use verify, abort, resume-build or checkpoint recovery')
 
-def documentation_missing_rows(raw):
+def missing_file_rows(raw):
     rows=[]
-    prefixes=('/usr/share/man/','/usr/share/doc/','/usr/share/info/','/usr/share/gtk-doc/html/')
     for line in raw.splitlines():
         fields=line.split(None,1)
-        if len(fields)!=2 or not valid(fields[0]): raise RuntimeError('Unrecognized missing-file report; strict verification required')
+        if len(fields)!=2 or not valid(fields[0]):raise RuntimeError('Unrecognized missing-file report; strict verification required')
         pkg,path=fields
         if not path.startswith('/') or any(part=='..' for part in Path(path).parts) or not all(c.isprintable() for c in path):
             raise RuntimeError('Unsafe missing-file path in verification report')
+        rows.append((pkg,path))
+    if not rows:raise RuntimeError('File verification failed without a recognized missing-file report')
+    return rows
+
+
+def documentation_missing_rows(raw):
+    rows=[]
+    prefixes=('/usr/share/man/','/usr/share/doc/','/usr/share/info/','/usr/share/gtk-doc/html/')
+    for pkg,path in missing_file_rows(raw):
         locale=re.fullmatch(r'/usr/share/locale/[^/]+/(?:LC_MESSAGES/(?:[^/]+\.mo)?)?',path)
         sensitive=re.search(r'(?:\.so(?:\.|$)|\.(?:a|dll|exe|sh|py|service|conf)$)',path,re.I)
         example_config=bool(re.fullmatch(r'/usr/share/doc/[^/]+/examples/(?:[^/]+/)*[^/]+\.conf',path))
@@ -2446,9 +2454,86 @@ def documentation_missing_rows(raw):
     if not rows: raise RuntimeError('File verification failed without a recognized missing-file report')
     return rows
 
+def parse_package_mtree(raw):
+    import gzip
+    if raw.startswith(b'#mtree'):text=raw
+    else:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            text=stream.read(64*1024**2+1)
+    if len(text)>64*1024**2:raise RuntimeError('Package integrity metadata exceeds review limit')
+    defaults={};entries={}
+    def unescape(value):
+        return re.sub(r'\\([0-7]{3})',lambda match:chr(int(match[1],8)),value)
+    for line in text.decode('utf-8').splitlines():
+        fields=line.split()
+        if not fields or fields[0].startswith('#'):continue
+        if fields[0]=='/unset':
+            for key in fields[1:]:
+                if key=='all':defaults.clear()
+                else:defaults.pop(key,None)
+            continue
+        attributes=dict(field.split('=',1) for field in fields[1:] if '=' in field)
+        if fields[0]=='/set':
+            defaults.update(attributes);continue
+        if not fields[0].startswith('./'):raise RuntimeError('Unrecognized package mtree path')
+        path='/'+unescape(fields[0][2:])
+        if path in entries or any(part in ('','.','..') for part in path.split('/')[1:]):
+            raise RuntimeError('Unsafe or duplicate package mtree path')
+        entries[path]={**defaults,**attributes}
+    return entries
+
+
+def mtree_optional_row(package,path,entries):
+    normalized=path.rstrip('/');metadata=entries.get(normalized)
+    if not metadata:raise RuntimeError('Missing file lacks package mtree evidence: '+package+' '+path)
+    candidates=[(normalized,metadata)]
+    if metadata.get('type')=='dir':
+        candidates.extend((other,entry) for other,entry in entries.items() if other.startswith(normalized+'/'))
+    for item,entry in candidates:
+        kind=entry.get('type');mode=entry.get('mode','')
+        checked=item+'/' if kind=='dir' else item
+        documentation_missing_rows(package+' '+checked)
+        if not re.fullmatch(r'[0-7]{3,4}',mode):raise RuntimeError('Unknown optional-content file mode: '+package+' '+item)
+        if kind=='file':
+            if int(mode,8)&0o111:raise RuntimeError('Missing executable-mode package file: '+package+' '+item)
+        elif kind=='link':
+            target=entry.get('link','')
+            if not target or '\\' in target:raise RuntimeError('Unverified missing documentation symlink: '+package+' '+item)
+            resolved=os.path.normpath(os.path.join(os.path.dirname(item),target))
+            documentation_missing_rows(package+' '+resolved)
+            linked=entries.get(resolved)
+            if linked and (linked.get('type')=='file' and int(linked.get('mode','0'),8)&0o111):
+                raise RuntimeError('Missing documentation symlink targets an executable: '+package+' '+item)
+        elif kind!='dir':raise RuntimeError('Missing package file has unsupported type: '+package+' '+item)
+
+
+def read_package_mtree(package,version):
+    if not valid(package) or not re.fullmatch(r'[A-Za-z0-9@._+:~-]+',version):raise RuntimeError('Unsafe package metadata identity')
+    path='/var/lib/pacman/local/'+package+'-'+version+'/mtree'
+    with sp.Popen(['podman','exec',BOX,'cat','--',path],stdout=sp.PIPE) as process:
+        raw=process.stdout.read(16*1024**2+1)
+        if len(raw)>16*1024**2:
+            process.kill();raise RuntimeError('Package mtree exceeds review limit')
+        if process.wait()!=0:raise RuntimeError('Cannot read package mtree: '+package)
+    return raw
+
+
+def optional_content_evidence(rows):
+    by_package={}
+    for package,path in rows:by_package.setdefault(package,[]).append(path)
+    if not by_package:return {}
+    versions=package_versions();evidence={}
+    for package,paths in sorted(by_package.items()):
+        if package not in versions:raise RuntimeError('Missing package metadata: '+package)
+        raw=read_package_mtree(package,versions[package]);entries=parse_package_mtree(raw)
+        for path in paths:mtree_optional_row(package,path,entries)
+        evidence[package]={'version':versions[package],'mtree_sha256':hashlib.sha256(raw).hexdigest(),'omissions':len(paths)}
+    return evidence
+
+
 class PackageIntegrityBaseline(list):
-    def __init__(self,rows,patterns):
-        super().__init__(rows);self.patterns=patterns
+    def __init__(self,rows,patterns,evidence=None):
+        super().__init__(rows);self.patterns=patterns;self.evidence=evidence or {}
 
 
 def optional_extraction_patterns():
@@ -2477,9 +2562,36 @@ def package_health(full=False,allow_missing_docs=False,baseline=False):
     if result.returncode!=1 or result.stderr.strip():
         raise RuntimeError('Unexpected package file verification failure; repair or run strict verification')
     rows=documentation_missing_rows(result.stdout)
-    if baseline: return PackageIntegrityBaseline(sorted([list(row) for row in rows]),patterns)
+    evidence=optional_content_evidence(rows)
+    if baseline: return PackageIntegrityBaseline(sorted([list(row) for row in rows]),patterns,evidence)
     print('[RECOVERY] Explicit exception for '+str(len(rows))+' missing documentation/locale files; no executable or library exception granted.',flush=True)
     return len(rows)
+
+def repair_integrity_baseline(package):
+    capture('/bin/sh','-ec','test ! -e /var/lib/pacman/db.lck')
+    capture('pacman','-Dk')
+    patterns=optional_extraction_patterns()
+    with progress('Inspect package repair baseline'):
+        result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Qkq'],text=True,capture_output=True)
+    if result.returncode==0 and not result.stdout.strip() and not result.stderr.strip():
+        return PackageIntegrityBaseline([],patterns),[]
+    if result.returncode!=1 or result.stderr.strip():raise RuntimeError('Cannot verify package repair baseline')
+    rows=missing_file_rows(result.stdout)
+    target=[list(row) for row in rows if row[0]==package]
+    others=[row for row in rows if row[0]!=package]
+    if others:
+        documentation_missing_rows('\n'.join(' '.join(row) for row in others))
+    evidence=optional_content_evidence(others)
+    return PackageIntegrityBaseline(sorted([list(row) for row in rows]),patterns,evidence),sorted(target)
+
+
+def unchanged_integrity_baseline(record):
+    if record.get('action')=='repair' and len(record.get('targets',[]))==1:
+        current,target=repair_integrity_baseline(record['targets'][0])
+        if target!=record.get('repair_target_missing_before'):raise RuntimeError('Target repair baseline changed')
+        return current
+    return package_health(baseline=True)
+
 
 def transaction_preflight(scope,ident,extra=0):
     transaction_barrier(scope,ident)
@@ -2514,6 +2626,12 @@ def verify_transaction_files(record):
     configured=[row for row in observed if row not in baseline and optional_extraction_match(row[1],patterns)]
     added=[row for row in observed if row not in baseline and row not in configured]
     record['integrity_after']=observed
+    record['integrity_metadata_after']=getattr(observed,'evidence',{})
+    expected=record.get('expected_inventory') or record.get('before',{})
+    before=record.get('before',{})
+    affected=set(record.get('targets',[]))|{pkg for pkg in set(expected)|set(before) if expected.get(pkg)!=before.get(pkg)}
+    record['integrity_scope']={'affected_packages':sorted(affected),'affected_omissions':[row for row in observed if row[0] in affected],
+                               'other_omissions_count':sum(row[0] not in affected for row in observed)}
     record['integrity_exceptions']=[row for row in observed if row in baseline]
     record['integrity_policy_exceptions']=configured
     write_transaction(record)
@@ -2529,7 +2647,12 @@ def start_record(scope,name,ident,action,targets,before,tracked,sid,integrity=No
             'state':'pending','before':before,'after':None,'tracked_before':sorted(tracked),
             'stage':'planning','mutation_started':False,'integrity_before':integrity,
             'integrity_no_extract':getattr(integrity,'patterns',[]),
+            'integrity_metadata_before':getattr(integrity,'evidence',{}),
             'integrity_policy':'pacman file inventory; baseline optional content and unchanged explicit NoExtract policy'}
+    if action=='repair':
+        if len(targets)!=1:raise RuntimeError('Standalone repair requires exactly one target')
+        record.update(stage='source-acquisition',repair_target_missing_before=sorted(row for row in integrity if row[0]==targets[0]),
+                      expected_inventory=before)
     write_transaction(record)
     print('[OWO] Transaction '+tid+(' — recovery snapshot '+sid if sid else ''),flush=True)
     return record
@@ -2541,7 +2664,7 @@ def fail_record(record,error,container=None):
     # Only a stage that explicitly promises no package mutation can clear
     # the barrier automatically, and only after identity, DB and files agree.
     if (record.get('mutation_started') is False and (record.get('stage') in ('dependency-resolution','source-acquisition','recipe-review','build-preparation') or
-             record.get('isolated_build') is True and record.get('stage') in ('build-execution','signature-verification','artifact-validation'))
+             (record.get('isolated_build') is True or record.get('action')=='repair') and record.get('stage') in ('build-execution','signature-verification','artifact-validation'))
             and isinstance(record.get('integrity_before'),list)):
         try:
             quiesce_transaction_builders(record)
@@ -2550,7 +2673,7 @@ def fail_record(record,error,container=None):
             with environment_box(container or BOX):
                 if environment_id(BOX)!=record['container_id']:
                     raise RuntimeError('Environment identity changed')
-                observed=package_health(baseline=True); after=package_versions()
+                observed=unchanged_integrity_baseline(record); after=package_versions()
                 if observed!=record['integrity_before'] or getattr(observed,'patterns',[])!=record.get('integrity_no_extract',[]) or after!=record['before']:
                     raise RuntimeError('Inventory or file integrity changed')
             record.update(after=after,integrity_after=observed,protected=False,
@@ -2699,7 +2822,7 @@ def abort_package_record(record,envs):
     if environment_id(container)!=record['container_id']:raise RuntimeError('Original container identity changed')
     quiesce_transaction_builders(record)
     with environment_box(container):
-        box('true'); after=package_versions(); integrity=package_health(baseline=True)
+        box('true'); after=package_versions(); integrity=unchanged_integrity_baseline(record)
     if after!=record['before'] or integrity!=record['integrity_before'] or getattr(integrity,'patterns',[])!=record.get('integrity_no_extract',[]) or environment_scope()!=record['scope'] or environment_id(container)!=record['container_id']:
         raise RuntimeError('Package inventory, integrity or storage changed; barrier retained')
     record.update(state='failed',stage='aborted-without-mutation',protected=False,after=after,
@@ -2718,7 +2841,7 @@ def retry_package_record(record,scope,name,ident,action,targets,before,tracked,i
     history.append({key:record.get(key) for key in ('failure_stage','failure_detail','resolution','after','integrity_after')})
     for key in ('failure_stage','failure_detail','resolution','error','resolved_at','integrity_after','integrity_exceptions'):
         record.pop(key,None)
-    record.update(state='pending',stage='planning',protected=True,after=None)
+    record.update(state='pending',stage='source-acquisition' if action=='repair' else 'planning',protected=True,after=None)
     write_transaction(record)
     return record
 
@@ -2813,6 +2936,9 @@ def resume_build_transaction(record,envs):
     print('[RECOVERY] Completed original transaction '+record['id'])
 
 
+class ExactArchiveUnavailable(RuntimeError):pass
+
+
 def exact_cached_package(package,version):
     if not valid(package) or not isinstance(version,str) or not version or any(c.isspace() for c in version):
         raise RuntimeError('Invalid exact package repair identity')
@@ -2823,8 +2949,13 @@ def exact_cached_package(package,version):
         if str(Path(path).parent)!=cache or not name.startswith(package+'-') or not PACKAGE_FILE.fullmatch(name):continue
         identity=capture('pacman','-Qp','--',path).strip().split()
         if identity==[package,version]:matches.append(path)
+    if not matches:raise ExactArchiveUnavailable('Exactly one cached package archive for '+package+' '+version+' is required')
     if len(matches)!=1:raise RuntimeError('Exactly one cached package archive for '+package+' '+version+' is required')
-    path=matches[0];sig=path+'.sig'
+    return matches[0],verify_exact_archive(matches[0])
+
+
+def verify_exact_archive(path):
+    sig=path+'.sig'
     for item in (path,sig):
         capture('/bin/sh','-ec','test -f "$1" && test ! -L "$1"','sh',item)
         fields=capture('stat','-c','%u %a %h',item).split()
@@ -2833,11 +2964,83 @@ def exact_cached_package(package,version):
     rootbox('pacman-key','--verify',sig,path)
     digest=capture('sha256sum',path).split()[0]
     if not re.fullmatch(r'[a-f0-9]{64}',digest):raise RuntimeError('Cannot identify exact cached archive digest')
-    return path,digest
+    return digest
 
 
-def transaction_exact_repair(record,envs,package):
-    if (record.get('state') not in ('failed','pending') or record.get('resolution') or not valid(package)):
+def archive_package_urls(package,version,architecture):
+    if (not valid(package) or not re.fullmatch(r'[A-Za-z0-9@._+:~-]+',version) or
+            architecture not in ('any','x86_64')):raise RuntimeError('Unsupported Arch package archive identity')
+    filename_versions=list(dict.fromkeys([version.split(':',1)[-1],version]))
+    directory='https://archive.archlinux.org/packages/'+urllib.parse.quote(package[0],safe='')+'/'+urllib.parse.quote(package,safe='')+'/'
+    return [directory+urllib.parse.quote(package+'-'+filename_version+'-'+architecture+'.pkg.tar.'+extension,safe='') for filename_version in filename_versions for extension in ('zst','xz')]
+
+
+def fetch_exact_repository_archive(record,envs,package,version):
+    # Native package metadata and signature provenance are mandatory. Do not
+    # replace an AUR/local package with a similarly named official archive.
+    name=record['environment']
+    data=(json.loads(MAN.read_text()) if MAN.exists() else {}) if name=='default' else envs['environments'][name]
+    origin=data.get('origins',{}).get(package)
+    if origin and origin.get('kind')!='repository':raise RuntimeError('Historical archive repair is restricted to official repository packages')
+    if capture('pacman','-Qn','--',package).strip().split()!=[package,version]:raise RuntimeError('Installed package is not a known native repository package')
+    details=capture('env','LC_ALL=C','pacman','-Qi','--',package)
+    fields=dict((key.strip(),value.strip()) for key,separator,value in (line.partition(':') for line in details.splitlines()) if separator)
+    architecture=fields.get('Architecture')
+    if fields.get('Version')!=version or 'Signature' not in fields.get('Validated By','').split():
+        raise RuntimeError('Installed package lacks recorded repository signature provenance')
+    urls=archive_package_urls(package,version,architecture)
+    print('[REVIEW] Obtain exact signed historical archive for '+package+' '+version+' from the Arch Linux Archive:\n'+'\n'.join(urls),flush=True)
+    if not sys.stdin.isatty() or input('Authorize retrieval of this exact official package and signature? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('Historical package retrieval declined')
+    storage_preflight()
+    capacity=shutil.disk_usage(STORE).free-MIN_FREE_BYTES
+    identity=growth_identity()
+    if identity and identity['allocated']<identity['size']:
+        capacity=min(capacity,identity['source_free']-GROW_SOURCE_RESERVE)
+    limit=min(capacity-16*1024**2,8*1024**3)
+    if limit<1024**2:raise RuntimeError('Insufficient storage for a safe package archive download')
+    directory=rootbox('mktemp','-d','/var/cache/pacman/pkg/.owo-repair.XXXXXXXX',capture=True).strip()
+    if not re.fullmatch(r'/var/cache/pacman/pkg/\.owo-repair\.[A-Za-z0-9]+',directory):raise RuntimeError('Unsafe private repair cache directory')
+    record.setdefault('repair_downloads',[]).append({'package':package,'version':version,'directory':directory,'urls':urls,'status':'acquiring'})
+    write_transaction(record)
+    for index,url in enumerate(urls):
+        filename=urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit('/',1)[-1]);path=directory+'/'+filename
+        args=['/bin/bash','-ec','ulimit -f "$1"; shift; exec /usr/bin/curl "$@"','bash',str(limit//1024),
+              '--fail','--silent','--show-error','--location','--proto','=https','--proto-redir','=https','--max-time','300']
+        try:rootbox(*args,'--max-filesize',str(limit),'--output',path,url)
+        except sp.CalledProcessError as exc:
+            if exc.returncode==22 and index+1<len(urls):
+                # Curl --fail exits before writing a body for an HTTP error.
+                # Do not try another archive after a partial transfer.
+                rootbox('/bin/sh','-ec','test ! -e "$1" || test ! -s "$1"','sh',path)
+                continue
+            raise RuntimeError('Exact archive unavailable; inspect retained private repair cache')
+        rootbox(*args,'--max-filesize','1048576','--output',path+'.sig',url+'.sig')
+        rootbox('chmod','0600','--',path,path+'.sig')
+        digest=verify_exact_archive(path)
+        if capture('pacman','-Qp','--',path).strip().split()!=[package,version]:
+            raise RuntimeError('Historical package identity differs from requested exact version')
+        record['repair_downloads'][-1].update(status='verified',path=path,sha256=digest,url=url);write_transaction(record)
+        return path,digest
+    raise RuntimeError('Exact official archive unavailable')
+
+
+def saved_repair_archive(record,package,version):
+    for row in reversed(record.get('repair_downloads',[])):
+        if row.get('status')!='verified' or row.get('package')!=package or row.get('version')!=version:continue
+        directory=row.get('directory','');path=row.get('path','')
+        if not re.fullmatch(r'/var/cache/pacman/pkg/\.owo-repair\.[A-Za-z0-9]+',directory) or str(Path(path).parent)!=directory or not PACKAGE_FILE.fullmatch(Path(path).name):
+            raise RuntimeError('Unsafe retained historical repair archive path')
+        if verify_exact_archive(path)!=row.get('sha256') or capture('pacman','-Qp','--',path).strip().split()!=[package,version]:
+            raise RuntimeError('Retained historical repair archive identity changed')
+        return path,row['sha256']
+    return None
+
+
+def transaction_exact_repair(record,envs,package,fetch_archive=False):
+    retry=(record.get('action')=='repair' and record.get('targets')==[package] and record.get('mutation_started') is False and
+           record.get('resolution')=='unchanged-inventory-and-integrity-verified')
+    if (record.get('state') not in ('failed','pending') or (record.get('resolution') and not retry) or not valid(package)):
         raise RuntimeError('Exact repair requires an unresolved transaction and one package name')
     container=ready_environment(envs,record['environment']);ident=environment_id(container)
     if ident!=record['container_id'] or any(row['id']!=record['id'] for row in pending_transactions(envs['scope'],ident)):
@@ -2848,13 +3051,30 @@ def transaction_exact_repair(record,envs,package):
             raise RuntimeError('Current inventory does not match an expected transaction state; exact repair refused')
         version=inventory.get(package)
         if not version:raise RuntimeError('Repair package is absent from the expected installed inventory')
-        path,digest=exact_cached_package(package,version)
-        print('[REVIEW] Reinstall exact signed cached package '+package+' '+version+' SHA-256 '+digest,flush=True)
+        if retry:
+            data=(json.loads(MAN.read_text()) if MAN.exists() else {'packages':[]}) if record['environment']=='default' else envs['environments'][record['environment']]
+            baseline=unchanged_integrity_baseline(record)
+            retry_package_record(record,envs['scope'],record['environment'],ident,'repair',[package],inventory,data['packages'],baseline)
+            record['stage']='source-acquisition';write_transaction(record)
+        try:
+            saved=saved_repair_archive(record,package,version)
+            path,digest=saved if saved else exact_cached_package(package,version)
+        except ExactArchiveUnavailable:
+            if not fetch_archive:raise RuntimeError('Exact signed cache archive unavailable; use --fetch-archive for reviewed official historical retrieval')
+            path,digest=fetch_exact_repository_archive(record,envs,package,version)
+        print('[REVIEW] Reinstall exact signed package '+package+' '+version+' SHA-256 '+digest,flush=True)
         if not sys.stdin.isatty() or input('Repair this package in the original managed environment? [y/N] ').strip().lower()!='y':
             raise RuntimeError('Exact repair declined')
-        if capture('sha256sum',path).split()[0]!=digest or package_versions()!=inventory:raise RuntimeError('Repair artifact or inventory changed after review')
+        if verify_exact_archive(path)!=digest or package_versions()!=inventory:raise RuntimeError('Repair artifact or inventory changed after review')
+        if record['action']=='repair':
+            current=unchanged_integrity_baseline(record)
+            if current!=record['integrity_before'] or current.patterns!=record.get('integrity_no_extract',[]):
+                raise RuntimeError('Repair file integrity baseline changed after review')
+        size=capture('stat','-c','%s',path).strip()
+        if not size.isdigit() or int(size)<=0:raise RuntimeError('Invalid repair archive size')
+        storage_preflight(int(size)*4)
         record.setdefault('repair_attempts',[]).append({'package':package,'version':version,'archive':path,'sha256':digest})
-        record.update(state='pending',stage='package-mutation',mutation_started=True);write_transaction(record)
+        record.update(state='pending',stage='artifact-validation');write_transaction(record)
         try:
             with active_package_transaction(record):guarded_pacman('-U','--',path,exact_inventory=inventory)
             if package_versions()!=inventory:raise RuntimeError('Exact repair changed package inventory')
@@ -2864,6 +3084,36 @@ def transaction_exact_repair(record,envs,package):
     # the normal verification and export reconciliation succeed.
     record.update(state='failed',stage='verification');write_transaction(record)
     transaction_verify(record,envs,accept=inventory!=record['before'])
+    if record['action']=='repair':
+        record.update(state='complete',stage='completion');write_transaction(record)
+
+
+def package_repair_command(args):
+    usage='Usage: owo repair [--env ENV] PACKAGE [--fetch-archive] --apply'
+    args=list(args);name='default'
+    if args[:1]==['--env']:
+        if len(args)<3:raise RuntimeError(usage)
+        name=args[1];args=args[2:]
+    if name!='default' and not valid_environment(name):raise RuntimeError(usage)
+    if len(args) not in (2,3) or args[-1]!='--apply' or not valid(args[0]) or (len(args)==3 and args[1]!='--fetch-archive'):
+        raise RuntimeError(usage)
+    package=args[0];fetch_archive='--fetch-archive' in args
+    STATE.mkdir(parents=True,exist_ok=True)
+    with (STATE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        scope=environment_scope();envs=environment_registry(scope);container=ready_environment(envs,name);ident=environment_id(container)
+        transaction_preflight(scope,ident)
+        data=(json.loads(MAN.read_text()) if MAN.exists() else {'packages':[]}) if name=='default' else envs['environments'][name]
+        with environment_box(container):
+            box('true');before=package_versions()
+            if package not in before or not set(data['packages'])<=before.keys():raise RuntimeError('Repair requires the original installed package and tracked inventory')
+            baseline,target=repair_integrity_baseline(package)
+        record=start_record(scope,name,ident,'repair',[package],before,data['packages'],None,baseline)
+        if target!=record['repair_target_missing_before']:raise RuntimeError('Repair baseline target evidence is inconsistent')
+        try:transaction_exact_repair(record,envs,package,fetch_archive=fetch_archive)
+        except BaseException as error:
+            if record['state']=='pending':fail_record(record,error,container=container)
+            raise
 
 
 def transaction_install_saved_artifacts(record,envs):
@@ -2982,7 +3232,8 @@ def transaction_recovery_command(args):
     if action=='verify' and (len(set(rest))!=len(rest) or any(x not in ('--accept','--allow-missing-docs') for x in rest)): raise RuntimeError('Usage: owo transaction verify ID [--accept] [--allow-missing-docs]')
     if action=='recover' and len(rest)!=1: raise RuntimeError('Usage: owo transaction recover ID NEW_ENV')
     if action in ('abort','retry','resume-build','install-artifacts') and rest!=['--apply']:raise RuntimeError('Usage: owo transaction '+action+' ID --apply')
-    if action in ('repair','save-override') and (len(rest)!=2 or rest[1]!='--apply' or not valid(rest[0])):raise RuntimeError('Usage: owo transaction '+action+' ID PACKAGE --apply')
+    if action=='repair' and (len(rest) not in (2,3) or rest[-1]!='--apply' or not valid(rest[0]) or (len(rest)==3 and rest[1]!='--fetch-archive')):raise RuntimeError('Usage: owo transaction repair ID PACKAGE [--fetch-archive] --apply')
+    if action=='save-override' and (len(rest)!=2 or rest[1]!='--apply' or not valid(rest[0])):raise RuntimeError('Usage: owo transaction '+action+' ID PACKAGE --apply')
     if action=='source-file' and (len(rest)!=3 or rest[-1]!='--apply'):raise RuntimeError('Usage: owo transaction source-file ID CONTAINER_ID src/PATH --apply')
     if action=='source-diff' and len(rest)!=1:raise RuntimeError('Usage: owo transaction source-diff ID SOURCE_ID')
     if action=='source-patch' and (len(rest)!=2 or rest[-1]!='--apply'):raise RuntimeError('Usage: owo transaction source-patch ID SOURCE_ID --apply')
@@ -3001,7 +3252,11 @@ def transaction_recovery_command(args):
         elif action=='cleanup-builder':transaction_builder_cleanup(record,rest[0])
         elif action=='source-file':transaction_source_file(record,*rest[:2])
         elif action in ('source-diff','source-patch'):transaction_source_diff(record,rest[0],save_patch=action=='source-patch')
-        elif action=='repair':transaction_exact_repair(record,envs,rest[0])
+        elif action=='repair':
+            try:transaction_exact_repair(record,envs,rest[0],fetch_archive='--fetch-archive' in rest)
+            except BaseException as error:
+                if record.get('action')=='repair' and record['state']=='pending':fail_record(record,error,container=ready_environment(envs,record['environment']))
+                raise
         elif action=='save-override':save_recipe_override(record,rest[0])
         else:
             sid=record.get('snapshot')
@@ -5319,10 +5574,23 @@ def package_file_health_command(name):
         if result.returncode not in (0,1) or result.stderr.strip() or environment_id(container)!=ident:
             raise RuntimeError('Cannot verify environment file inventory')
         if (result.returncode==0)!= (not result.stdout.strip()):raise RuntimeError('Inconsistent environment file inventory result')
-        optional=[];critical=[]
+        optional=[];critical=[];candidates={}
         for line in result.stdout.splitlines():
-            try:optional.extend(documentation_missing_rows(line))
+            try:
+                for package,path in documentation_missing_rows(line):candidates.setdefault(package,[]).append(path)
             except RuntimeError as exc:critical.append(str(exc))
+        with environment_box(container):
+            versions=package_versions()
+            for package,paths in candidates.items():
+                try:
+                    entries=parse_package_mtree(read_package_mtree(package,versions[package]))
+                except (RuntimeError,OSError,ValueError,KeyError) as exc:
+                    critical.extend('Unverified optional content: '+package+' '+path+' ('+concise_error(exc)+')' for path in paths)
+                    continue
+                for path in paths:
+                    try:mtree_optional_row(package,path,entries);optional.append((package,path))
+                    except RuntimeError as exc:critical.append(str(exc))
+        if environment_id(container)!=ident:raise RuntimeError('Environment changed during file health reporting')
         print(json.dumps({'environment':name,'optional_omissions':len(optional),'optional_samples':optional[:20],
                           'critical_omissions':len(critical),'critical_samples':critical[:100],'no_extract':patterns,
                           'healthy':not critical,'note':'File presence and package database check; optional omissions remain visible.'},indent=2))
@@ -10813,6 +11081,8 @@ def main():
         bundle_command(args); return
     if action=='transaction':
         transaction_command(args); return
+    if action=='repair':
+        package_repair_command(args);return
     if action=='storage':
         storage_command(args); return
     if action=='provenance':
@@ -10875,7 +11145,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]\nowo doctor [--repair|--gpu ENV|--package-files ENV] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]\nowo doctor [--repair|--gpu ENV|--package-files ENV] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo repair [--env ENV] PACKAGE [--fetch-archive] --apply\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
