@@ -899,8 +899,12 @@ BUILD_DIAGNOSTIC_PATTERNS=(
      'Verify the full signing-key fingerprint against upstream provenance; use OwO key review without disabling checks.'),
     ('source-acquisition',r'failed to download|could not resolve host|failure while downloading|repository.*not found',
      'Check the reviewed source URL, network connectivity and upstream availability.'),
-    ('legacy-c-compiler',r'conflicting types for|too (?:many|few) arguments|old-style function|implicit declaration|C23',
+    ('legacy-c-compiler',r'conflicting types for|too (?:many|few) arguments|old-style function|implicit declaration|(?:error:|warning:|compiler|standard).*\bC23\b|\b-std=(?:gnu|c)23\b',
      'Review legacy C declarations and compiler defaults. For GCC, test a user-reviewed recipe change such as CC="gcc -std=gnu99" if upstream supports it.'),
+    ('rust-toolchain-incompatibility',r'(?:requires rustc|rustc.*is not supported|rustc.*not supported by the following packages)',
+     'Review the locked crate versions and their minimum supported Rust version against the managed build toolchain; use a reviewed compatible recipe or toolchain.'),
+    ('dependency-version-conflict',r'error:.*(?:version conflict|version mismatch|requires .* version|failed to select a version for|incompatible version)',
+     'Compare the approved source dependency constraints with the versions available in the isolated builder; review a compatible upstream revision or dependency lock update.'),
     ('missing-header',r'fatal error:.*(?:no such file|file not found)',
      'Review declared build dependencies and the include path.'),
     ('linker-error',r'undefined reference|cannot find -l|ld returned|linker command failed',
@@ -914,8 +918,29 @@ BUILD_DIAGNOSTIC_PATTERNS=(
 )
 
 
+RUST_OPENSSL_CONTEXT=r'openssl-sys[-@ ]v?\d+\.\d+\.\d+|cargo:version_number=[0-9a-fA-F]+|this crate is only compatible with OpenSSL|due to this version mismatch|different version of OpenSSL was found'
+RUST_OPENSSL_SUPPORT_SOURCE='https://github.com/rust-openssl/rust-openssl/releases/tag/openssl-sys-v0.9.114'
+RUST_OPENSSL_GUIDANCE='Review a compatible upstream revision or a Cargo.lock update to mutually compatible openssl and openssl-sys releases. OpenSSL 4 support starts at openssl 0.10.78 and openssl-sys 0.9.114. Preserve source verification and pinned lockfile builds; any dependency change requires explicit review.'
+
+
+def rust_openssl_build_diagnostic(lines):
+    if not any(re.search(r'this crate is only compatible with OpenSSL|different version of OpenSSL was found',line,re.I) for line in lines):return None
+    evidence=[line.strip()[:500] for line in lines if re.search(RUST_OPENSSL_CONTEXT,line,re.I)]
+    versions=sorted({match[1] for line in evidence for match in re.finditer(r'openssl-sys[-@ ]v?(\d+\.\d+\.\d+)',line,re.I)})
+    native=sorted({match[1].lower() for line in evidence for match in re.finditer(r'cargo:version_number=([0-9a-fA-F]{8})\b',line)})
+    result={'category':'native-library-incompatibility','dependency':'openssl','ecosystem':'cargo',
+            'evidence':evidence[-12:],'binding_versions':versions,'native_version_numbers':native,
+            'guidance':RUST_OPENSSL_GUIDANCE,'reference':RUST_OPENSSL_SUPPORT_SOURCE}
+    if len(native)==1:
+        number=int(native[0],16)
+        if number>>28>=3:result['observed_library_version']=f'{number>>28}.{(number>>20)&255}.{(number>>4)&255}'
+    return result
+
+
 def classify_build_output(lines):
-    result=[]
+    lines=list(lines);result=[]
+    mismatch=rust_openssl_build_diagnostic(lines)
+    if mismatch:result.append(mismatch)
     for category,pattern,guidance in BUILD_DIAGNOSTIC_PATTERNS:
         evidence=[line.strip()[:500] for line in lines if re.search(pattern,line,re.I)][:6]
         if evidence:result.append({'category':category,'evidence':evidence,'guidance':guidance})
@@ -1014,7 +1039,7 @@ def aur_makepkg_once(work,out,syncdeps=True,source_only=False,holdver=False):
             record.setdefault('build_logs',[]).append(str(log_path));write_transaction(record)
         for line in process.stdout:
             print(line,end='',flush=True)
-            if any(re.search(pattern,line,re.I) for _,pattern,_ in BUILD_DIAGNOSTIC_PATTERNS):evidence.append(line)
+            if re.search(RUST_OPENSSL_CONTEXT,line,re.I) or any(re.search(pattern,line,re.I) for _,pattern,_ in BUILD_DIAGNOSTIC_PATTERNS):evidence.append(line)
             if record is not None and record.get('build_compiler') is None:
                 compiler=re.search(r'(?<![A-Za-z0-9_])(?:gcc|g\+\+|clang|clang\+\+)(?![A-Za-z0-9_])',line)
                 if compiler:record['build_compiler']={'name':compiler[0],'evidence':line.strip()[:400]}
@@ -1155,6 +1180,73 @@ def review_build_sources(record,package,source,work):
             raise RuntimeError('Source content review declined')
     review['source_revisions']=revisions;review['source_artifacts']=artifacts;write_transaction(record)
     return revisions
+
+
+def cargo_openssl_compatibility(lock,library_version):
+    import tomllib
+    native=re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:[-+.]?[A-Za-z0-9._-]*)?',library_version)
+    if not native or int(native[1])!=4:return []
+    metadata=tomllib.loads(lock.decode('utf-8'))
+    if not isinstance(metadata.get('package'),list):return []
+    minimum={'openssl':(0,10,78),'openssl-sys':(0,9,114)};findings=[]
+    for row in metadata['package']:
+        if not isinstance(row,dict) or row.get('name') not in minimum or row.get('source')!='registry+https://github.com/rust-lang/crates.io-index':continue
+        version=row.get('version','');match=re.fullmatch(r'(\d+)\.(\d+)\.(\d+)',version) if isinstance(version,str) else None
+        if not match or tuple(int(value) for value in match.groups())>=minimum[row['name']]:continue
+        findings.append({'crate':row['name'],'locked_version':version,'known_openssl4_minimum':'.'.join(map(str,minimum[row['name']])),
+                         'registry':row['source'],'checksum':row.get('checksum')})
+    return findings
+
+
+def git_cargo_lock(work,name,spec):
+    fragment=urllib.parse.urlsplit(spec['source']).fragment
+    selector='HEAD'
+    if fragment:
+        kind,separator,value=fragment.partition('=')
+        if not separator or not value or not re.fullmatch(r'[A-Za-z0-9._/+~-]{1,256}',value):return None
+        if kind=='tag':selector='refs/tags/'+value
+        elif kind=='branch':selector='refs/heads/'+value
+        elif kind=='commit' and re.fullmatch(r'[a-fA-F0-9]{7,64}',value):selector=value
+        else:return None
+    git=['git','--git-dir',work+'/'+name]
+    commit=aur_container_command([*git,'rev-parse','--verify','--end-of-options',selector+'^{commit}']).decode().strip()
+    if not re.fullmatch(r'[a-f0-9]{40,64}',commit):raise RuntimeError('Invalid Cargo source commit')
+    obj=commit+':Cargo.lock'
+    try:size=aur_container_command([*git,'cat-file','-s',obj]).decode().strip()
+    except RuntimeError:return None
+    if not size.isdigit() or int(size)>2*1024**2:return None
+    raw=aur_container_command([*git,'cat-file','blob',obj])
+    if len(raw)!=int(size):raise RuntimeError('Cargo.lock size changed during inspection')
+    return commit,raw
+
+
+def build_dependency_compatibility_preflight(record,package,source,work,dependencies):
+    if not {dependency_expression_name(value) for value in dependencies}&{'cargo','rust','rustup','cargo-nightly','rust-nightly'}:return
+    metadata=build_review_metadata(record,package,source)
+    try:library=capture('pkg-config','--modversion','openssl').strip()
+    except (OSError,RuntimeError,sp.SubprocessError):return
+    if not library.startswith('4.'):return
+    findings=[];unverified=[]
+    for name,spec in reviewed_source_specs(metadata).items():
+        if spec['kind']!='git':continue
+        try:
+            observed=git_cargo_lock(work,name,spec)
+            if observed is None:continue
+            commit,raw=observed;versions=cargo_openssl_compatibility(raw,library)
+            if versions:
+                findings.append({'category':'native-library-incompatibility','severity':'review-required','source':name,'commit':commit,
+                                 'lock_sha256':hashlib.sha256(raw).hexdigest(),'library':'openssl','library_version':library,
+                                 'locked_crates':versions,'guidance':RUST_OPENSSL_GUIDANCE,'reference':RUST_OPENSSL_SUPPORT_SOURCE,
+                                 'note':'A locked crate may be optional, vendored, or patched by the reviewed recipe. This is a compatibility review before compilation.'})
+        except (RuntimeError,OSError,ValueError,UnicodeError,sp.SubprocessError) as error:
+            unverified.append({'source':name,'detail':concise_error(error)})
+    record.setdefault('build_compatibility_preflight',{})[package]={'findings':findings,'unverified':unverified,'library_version':library}
+    write_transaction(record)
+    if not findings:return
+    print('[REVIEW] Native dependency compatibility: '+json.dumps(findings,indent=2),flush=True)
+    if not sys.stdin.isatty() or input('Continue with this reviewed recipe despite the possible dependency mismatch? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('Native dependency compatibility review required before compilation; use transaction recipe-diff and resume-build')
+    record['build_compatibility_preflight'][package]['continued_after_review']=True;write_transaction(record)
 
 
 def source_recipe_dependencies(source,package):
@@ -1705,6 +1797,7 @@ def isolated_build_recipe(data,source,approved,registry=None,resume=False,depend
             transaction_stage('source-acquisition')
             aur_makepkg_with_key_review(work,out,d,approved[2],allow_review=True,syncdeps=False,source_only=True)
             revisions=review_build_sources(record,package,source,work)
+            build_dependency_compatibility_preflight(record,package,source,work,dependencies)
             isolate_builder_network(builder,record)
             transaction_stage('build-execution')
             aur_makepkg_with_key_review(work,out,d,approved[2],allow_review=True,syncdeps=False,holdver=True)
@@ -2482,7 +2575,9 @@ def read_transaction(tid):
     return validate_transaction_record(record,tid)
 
 def transaction_command(args):
-    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] [--content] | verify-baseline ID --apply | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | dependencies ID [--for RECIPE] [--apply] | build-dependency ID aur:PACKAGE [--for RECIPE] --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
+    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] [--content] | verify-baseline ID --apply | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID [--legacy-job JOB] | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | dependencies ID [--for RECIPE] [--apply] | build-dependency ID aur:PACKAGE [--for RECIPE] --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
+    if len(args)>2 and args[0]=='build-logs':
+        transaction_recovery_command(args);return
     if len(args)>=2 and args[0] in ('diff','verify','verify-baseline','recover','abort','retry','resume-build','repair','save-override','install-artifacts','cleanup-builder','dependencies','build-dependency','source-file','source-diff','source-patch'):
         transaction_recovery_command(args); return
     if args==['list']:
@@ -2500,7 +2595,7 @@ def transaction_command(args):
     elif len(args)==2 and args[0] in ('recipe','recipe-diff','build-logs'):
         record=read_transaction(args[1])
         if args[0]=='build-logs':
-            print(json.dumps({'logs':record.get('build_logs',[]),'diagnostics':record.get('build_diagnostics',[])},indent=2))
+            print(json.dumps({'logs':record.get('build_logs',[]),'diagnostics':record.get('build_diagnostics',[]),'compatibility_preflight':record.get('build_compatibility_preflight',{})},indent=2))
         else:show_recipe_review(record,show_diff=args[0]=='recipe-diff')
     else: raise RuntimeError(usage)
 
@@ -3465,6 +3560,45 @@ def transaction_verify_legacy_baseline(record,envs):
     record['resolution']='legacy-checkpoint-inventory-and-integrity-verified';write_transaction(record)
 
 
+def legacy_build_log_file(path,limit):
+    script='test "$(readlink -e -- "$1")" = "$1" && test -f "$1" && test ! -L "$1"; before=$(stat -c "%i:%s:%y:%z" -- "$1"); head -c "$2" -- "$1"; test "$before" = "$(stat -c "%i:%s:%y:%z" -- "$1")"'
+    result=sp.run(['podman','exec',BOX,'/bin/sh','-ec',script,'sh',path,str(limit+1)],capture_output=True,timeout=60)
+    if result.returncode or len(result.stdout)>limit:raise RuntimeError('Cannot safely inspect retained build file '+path)
+    return result.stdout
+
+
+def transaction_legacy_build_logs(record,envs,job):
+    if (record.get('schema')!=1 or record.get('state')!='failed' or record.get('action')!='external-install' or
+            len(record.get('targets',[]))!=1 or not valid(record['targets'][0])):
+        raise RuntimeError('A retained legacy job requires one failed schema-1 source installation')
+    if not re.fullmatch(r'job\.[A-Za-z0-9]{1,64}',job):raise RuntimeError('Select an exact retained job directory name, such as job.ABC123')
+    target=record['targets'][0];name=record['environment'];container=ready_environment(envs,name);ident=environment_id(container)
+    if ident!=record['container_id'] or record.get('scope')!=envs['scope']:raise RuntimeError('Original environment identity changed')
+    path=INPUTS+'/'+job+'/recipe';logs=[];diagnostics=[]
+    with environment_box(container):
+        box('true')
+        capture('/bin/sh','-ec','test "$(readlink -e -- "$1")" = "$1" && test -d "$1"','sh',path)
+        metadata=legacy_build_log_file(path+'/.SRCINFO',1024**2)
+        dependencies,_,_=parse_source_recipe_dependencies(metadata.decode('utf-8'),target)
+        recipe=legacy_build_log_file(path+'/PKGBUILD',1024**2)
+        names=capture('find',path,'-maxdepth','1','-type','f','-printf','%f\n').splitlines()
+        names=sorted(value for value in names if value.startswith(target+'-') and re.fullmatch(r'[A-Za-z0-9@._+:-]{1,240}-(?:build|prepare|check|package)\.log',value))
+        if not names or len(names)>16:raise RuntimeError('No bounded package-matching retained build logs found')
+        for filename in names:
+            raw=legacy_build_log_file(path+'/'+filename,16*1024**2)
+            logs.append({'path':path+'/'+filename,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
+            for row in classify_build_output(raw.decode('utf-8',errors='replace').splitlines()):diagnostics.append({**row,'log':path+'/'+filename})
+        current=package_versions()
+    if environment_scope()!=envs['scope'] or environment_id(container)!=ident:raise RuntimeError('Environment identity changed during retained log inspection')
+    before=record.get('before')
+    if not isinstance(before,dict):raise RuntimeError('Legacy journal lacks an original package inventory')
+    changed={package:{'before':before.get(package),'observed':current.get(package)} for package in sorted(before.keys()|current.keys()) if before.get(package)!=current.get(package)}
+    print(json.dumps({'transaction':record['id'],'legacy_job':job,'package':target,'recipe_sha256':hashlib.sha256(recipe).hexdigest(),
+                      'retained_metadata_sha256':hashlib.sha256(metadata).hexdigest(),'declared_dependencies':dependencies,'logs':logs,'diagnostics':diagnostics,
+                      'observed_inventory_changes':changed,'transaction_resolved':False,
+                      'note':'The operator selected a retained job whose recipe names the requested package. The legacy journal lacks a recorded job binding or mutation plan. These observations do not authorize package changes or transaction resolution.'},indent=2))
+
+
 def transaction_diff(record,envs):
     """Display current package inventory differences without resolving a journal."""
     scope=envs['scope'];name=record['environment']
@@ -4117,6 +4251,8 @@ def transaction_builder_cleanup(record,ident):
 def transaction_recovery_command(args):
     action,tid,*rest=args
     if action=='diff' and rest: raise RuntimeError('Usage: owo transaction diff ID')
+    if action=='build-logs' and (len(rest)!=2 or rest[0]!='--legacy-job' or not re.fullmatch(r'job\.[A-Za-z0-9]{1,64}',rest[1])):
+        raise RuntimeError('Usage: owo transaction build-logs ID [--legacy-job JOB]')
     if action=='verify' and (len(set(rest))!=len(rest) or any(x not in ('--accept','--allow-missing-docs','--content') for x in rest)): raise RuntimeError('Usage: owo transaction verify ID [--accept] [--allow-missing-docs] [--content]')
     if action=='recover' and len(rest)!=1: raise RuntimeError('Usage: owo transaction recover ID NEW_ENV')
     if action in ('verify-baseline','abort','retry','resume-build','install-artifacts') and rest!=['--apply']:raise RuntimeError('Usage: owo transaction '+action+' ID --apply')
@@ -4138,6 +4274,7 @@ def transaction_recovery_command(args):
         scope=environment_scope(); envs=environment_registry(scope); record=read_transaction(tid)
         if record.get('scope')!=scope: raise RuntimeError('Transaction belongs to different storage')
         if action=='diff': transaction_diff(record,envs)
+        elif action=='build-logs':transaction_legacy_build_logs(record,envs,rest[1])
         elif action=='verify':
             flags={'accept':'--accept' in rest,'allow_missing_docs':'--allow-missing-docs' in rest}
             if '--content' in rest:flags['content']=True
@@ -12620,7 +12757,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | verify-content on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | maintenance-plan | maintenance-status | maintenance-approve --apply | maintenance-run --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL | --health-command COMMAND ARGS...]\nowo doctor [--repair|--gpu ENV|--package-files ENV|--package-content [--env ENV] [PACKAGE...]] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] [--content] | verify-baseline ID --apply | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | dependencies ID [--for RECIPE] [--apply] | build-dependency ID aur:PACKAGE [--for RECIPE] --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo repair [--env ENV] PACKAGE [--fetch-archive] --apply\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | reclaim-plan env NAME | reclaim-plan snapshot ID | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export FILE [--recovery] | inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | provider resolve ENV TARGET... --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | verify-content on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | maintenance-plan | maintenance-status | maintenance-approve --apply | maintenance-run --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL | --health-command COMMAND ARGS...]\nowo doctor [--repair|--gpu ENV|--package-files ENV|--package-content [--env ENV] [PACKAGE...]] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] [--content] | verify-baseline ID --apply | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID [--legacy-job JOB] | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | dependencies ID [--for RECIPE] [--apply] | build-dependency ID aur:PACKAGE [--for RECIPE] --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo repair [--env ENV] PACKAGE [--fetch-archive] --apply\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | reclaim-plan env NAME | reclaim-plan snapshot ID | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export FILE [--recovery] | inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | provider resolve ENV TARGET... --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
