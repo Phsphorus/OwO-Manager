@@ -117,11 +117,15 @@ class BuilderRecoveryTests(unittest.TestCase):
     def test_source_file_and_patch_preserve_original(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);b,r,info=fixture();b['work']=M['INPUTS']+'/job.123/recipe'
-            r.update(state='failed',build_package='example',recipe_reviews={'example':{}})
+            b['recipe_package']='example'
+            r.update(state='failed',build_package='other',recipe_reviews={'example':{},'other':{}})
             def copy(*args,**kwargs):Path(args[-1]).write_text('old\n')
             with mock.patch.dict(M,{'STATE':root,'builder_identity':lambda *a:info,'call':copy,'write_transaction':mock.Mock()}), contextlib.redirect_stdout(io.StringIO()):
                 M['transaction_source_file'](r,ID,'src/example/main.c')
                 key=next(iter(r['source_files']));entry=r['source_files'][key]
+                self.assertEqual(entry['recipe_package'],'example')
+                with self.assertRaisesRegex(RuntimeError,'unambiguous'):
+                    M['source_builder_recipe'](r,{})
                 Path(entry['working']).write_text('new\n')
                 recipe=root/'build-recovery'/TX/'example'/'working';recipe.mkdir(parents=True)
                 with mock.patch('sys.stdin.isatty',return_value=True),mock.patch('builtins.input',return_value='y'):

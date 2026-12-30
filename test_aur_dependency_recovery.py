@@ -36,6 +36,73 @@ class DependencyFixture(unittest.TestCase):
                                                     'artifacts':[{'package':package,'version':'1-1','recipe_package':package}]}
 
 
+class SplitBaseBatchTests(DependencyFixture):
+    def setUp(self):
+        super().setUp()
+        metadata=('pkgbase = combined\npkgname = app\ndepends = common\npkgname = tools\n'
+                  'depends = common\npkgname = common\npkgname = unrelated\n')
+        self.names=['app','tools']
+        for name in self.names:
+            base=self.recipe(name,metadata)
+            for which in ('original','working'):(base/which/'PKGBUILD').write_text('pkgname=(app tools common unrelated)\n')
+            manifest=M['recipe_tree_manifest'](base/'working')
+            self.record['recipe_reviews'][name].update(original_manifest=manifest,approved_manifest=manifest)
+        self.record.update(targets=self.names,before={'base':'1'},state='pending',mutation_started=False)
+        self.recipes=[(name,M['build_recovery_directory'](self.record,name)/'working'/'PKGBUILD','c'*40,
+                       self.record['recipe_reviews'][name]['approved_manifest']['PKGBUILD']['sha256']) for name in self.names]
+
+    def test_group_builds_requested_outputs_and_required_sibling_once(self):
+        source=self.recipes[0][1]
+        dependencies,wanted,declared=M['source_recipe_dependencies'](source,self.names)
+        self.assertEqual(dependencies,[])
+        self.assertEqual(wanted,{'app','tools','common'})
+        self.assertEqual(declared,{'app','tools','common','unrelated'})
+        artifacts=[{'package':name,'version':'1-1','sha256':str(i)*64,'recipe_package':'app'} for i,name in enumerate(sorted(wanted))]
+        build=mock.Mock(return_value=artifacts);install=mock.Mock()
+        with mock.patch.dict(M,{'ACTIVE_PACKAGE_TRANSACTION':self.record,'isolated_build_recipe':build,
+                                'package_versions':lambda:{'base':'1'},'write_transaction':mock.Mock(),
+                                'install_isolated_artifacts':install}),contextlib.redirect_stdout(io.StringIO()):
+            M['build_reviewed_aur_batch']({},self.recipes,resume=True)
+        build.assert_called_once()
+        self.assertEqual(build.call_args.kwargs['requested_outputs'],self.names)
+        self.assertEqual(self.record['batch_groups'],{'app':self.names})
+        self.assertEqual(self.record['reviewed_package_outputs'],sorted(wanted))
+        self.assertEqual(M['aur_batch_recipe_owner'](self.record,'tools'),'app')
+        self.assertEqual({row['package'] for row in install.call_args.args[2]},wanted)
+
+    def test_conflicting_approved_same_base_inputs_refused(self):
+        self.record['recipe_reviews']['tools']['upstream_commit']='d'*40
+        with self.assertRaisesRegex(RuntimeError,'differing reviewed inputs'):
+            M['aur_batch_recipe_groups'](self.record,self.names)
+
+    def test_recovery_preserves_group_and_rejects_edit_to_noncanonical_copy(self):
+        groups=M['aur_batch_recipe_groups'](self.record,self.names)
+        self.assertEqual(groups,{'app':self.names})
+        canonical=self.recipes[0][1];canonical.write_text(canonical.read_text()+'# approved change\n')
+        self.assertEqual(M['aur_batch_recipe_groups'](self.record,self.names),groups)
+        alias=self.recipes[1][1];alias.write_text(alias.read_text()+'# unexpected alias edit\n')
+        with self.assertRaisesRegex(RuntimeError,'edit the canonical working recipe app'):
+            M['aur_batch_recipe_groups'](self.record,self.names)
+
+    def test_group_override_preserves_canonical_approval_for_selected_output(self):
+        M['aur_batch_recipe_groups'](self.record,self.names)
+        canonical=self.recipes[0][1];canonical.write_text(canonical.read_text()+'# approved change\n')
+        review=self.record['recipe_reviews']['app']
+        review['approved_manifest']=M['recipe_tree_manifest'](canonical.parent)
+        review['source_revisions']={'fixture':'f'*40}
+        self.record['state']='complete'
+        with contextlib.redirect_stdout(io.StringIO()):M['save_recipe_override'](self.record,'tools')
+        path=M['recipe_override_path']('tools','c'*40)
+        self.assertIn('approved change',(path/'working'/'PKGBUILD').read_text())
+        import json
+        saved=json.loads((path/'record.json').read_text())
+        self.assertEqual(saved['package'],'tools');self.assertEqual(saved['source_revisions'],{'fixture':'f'*40})
+
+    def test_older_batch_preserves_artifact_owner(self):
+        self.record['batch_artifacts']={'tools':{'artifacts':[]}}
+        self.assertEqual(M['aur_batch_recipe_groups'](self.record,self.names),{'app':['app'],'tools':['tools']})
+
+
 class DependencyGraphTests(DependencyFixture):
     def test_reviewed_runtime_and_build_only_dependencies_do_not_mix(self):
         self.recipe('app','pkgbase = app\ndepends = aur-runtime>=1\nmakedepends = aur-tool\npkgname = app\n')

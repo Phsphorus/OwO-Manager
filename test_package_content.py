@@ -18,6 +18,11 @@ def observation(**changes):
 
 
 class ContentAuditTests(unittest.TestCase):
+    def test_timeout_error_omits_embedded_command_source(self):
+        detail=M['concise_error'](subprocess.TimeoutExpired(['podman','-c','private implementation text'],30))
+        self.assertIn('podman timed out after 30 seconds',detail)
+        self.assertNotIn('private implementation text',detail)
+
     def test_inventory_and_metadata_path_validation(self):
         files, backups = M['parse_package_file_inventory']('%FILES%\netc/example.conf\nusr/share/\n\n%BACKUP%\netc/example.conf\t(null)\netc/old\t' + 'a'*32)
         self.assertEqual(files, {'/etc/example.conf', '/usr/share'})

@@ -40,6 +40,10 @@ def concise_error(error):
         command=error.cmd
         program=Path(str(command[0])).name if isinstance(command,(tuple,list)) and command else 'subprocess'
         return f'{program} failed (exit {error.returncode}); see command output and owo logs'
+    if isinstance(error,sp.TimeoutExpired):
+        command=error.cmd
+        program=Path(str(command[0])).name if isinstance(command,(tuple,list)) and command else 'subprocess'
+        return f'{program} timed out after {error.timeout} seconds; see command output and owo logs'
     return str(error)[:1000]
 
 
@@ -1175,9 +1179,10 @@ def parse_source_recipe_dependencies(metadata,package,include_build=True):
             if key.startswith(('make','check')):build.append(value)
             elif section is None:base.append(value)
             else:outputs[section].append(value)
-    if not outputs or (package is not None and package not in outputs):raise RuntimeError('Requested package is missing from reviewed .SRCINFO')
+    requested=set(outputs) if package is None else set(package) if isinstance(package,(list,tuple)) else {package}
+    if not requested or not requested<=outputs.keys():raise RuntimeError('Requested package is missing from reviewed .SRCINFO')
     def dep_name(value):return re.split('[<>=]',value,maxsplit=1)[0]
-    selected={package} if package is not None else set(outputs);queue=list(selected)
+    selected=set(requested);queue=list(selected)
     while queue:
         name=queue.pop()
         for dep in base+outputs[name]:
@@ -1652,13 +1657,13 @@ def install_isolated_artifacts(data,record,artifacts,registry=None):
     else:save_environments(registry)
 
 
-def isolated_build_recipe(data,source,approved,registry=None,resume=False,dependency_only=False):
+def isolated_build_recipe(data,source,approved,registry=None,resume=False,dependency_only=False,requested_outputs=None):
     record=ACTIVE_PACKAGE_TRANSACTION;target=BOX;package=approved[0]
     if not dependency_only:record.pop('dependency_build_active',None)
     transaction_stage('build-preparation')
     if not resume:source=preserve_build_recipe(record,source,approved)
     local=record.get('local_source_recipe') is True and package=='local-recipe'
-    dependency_package=None if local else package
+    dependency_package=None if local else requested_outputs or package
     metadata=source.parent/'.SRCINFO'
     if local and not metadata.exists():dependencies,wanted,declared=[],set(),set()
     else:dependencies,wanted,declared=source_recipe_dependencies(source,dependency_package)
@@ -1668,6 +1673,7 @@ def isolated_build_recipe(data,source,approved,registry=None,resume=False,depend
     record['build_package']=package;record['reviewed_build_dependencies']=dependencies;record['reviewed_package_outputs']=sorted(wanted)
     builder=create_isolated_builder(record,target)
     try:
+        builder['recipe_package']=package;write_transaction(record)
         with isolated_builder_box(builder,record):
             d=stage();work=d+'/recipe';out=d+'/out';record['build_directory']=d;builder['work']=work;write_transaction(record)
             box('mkdir','-p',out);box('mkdir','-m','0700','--',d+'/home',d+'/gnupg')
@@ -1739,13 +1745,53 @@ def isolated_build_recipe(data,source,approved,registry=None,resume=False,depend
         raise
 
 
+def aur_batch_recipe_groups(record,names):
+    existing=record.get('batch_groups')
+    reviews=record['recipe_reviews']
+    if existing is not None:
+        if (not isinstance(existing,dict) or any(not isinstance(members,list) or not members or members[0]!=owner for owner,members in existing.items()) or
+                sorted(member for members in existing.values() for member in members)!=sorted(names)):
+            raise RuntimeError('Invalid recorded AUR recipe group identities')
+        for owner,members in existing.items():
+            for alias in members[1:]:
+                work=build_recovery_directory(record,alias)/'working'
+                if recipe_tree_manifest(work)!=record.get('batch_group_alias_manifests',{}).get(alias):
+                    raise RuntimeError('Grouped recipe copy '+alias+' changed; edit the canonical working recipe '+owner+' after explicit review')
+        return existing
+    # Preserve the original build ownership of older interrupted batches
+    # with completed outputs or reviewed dependency edges.
+    if record.get('batch_artifacts') or record.get('build_dependencies'):
+        groups={name:[name] for name in names}
+    else:
+        by_base={};groups={}
+        for name in names:
+            work=build_recovery_directory(record,name)/'working'
+            metadata=work/'.SRCINFO';source_recipe_dependencies(work/'PKGBUILD',name)
+            bases=[line.strip().partition(' = ')[2] for line in metadata.read_text().splitlines() if line.strip().startswith('pkgbase = ')]
+            if len(bases)!=1 or not valid(bases[0]):raise RuntimeError('Invalid reviewed AUR package base for '+name)
+            base=bases[0];owner=by_base.setdefault(base,name)
+            review=reviews[name];canonical=reviews[owner]
+            binding_fields=('upstream_commit','original_manifest','approved_manifest','prior_source_revisions','prior_source_artifacts')
+            if any(review.get(field)!=canonical.get(field) for field in binding_fields):
+                raise RuntimeError('Requested outputs of AUR package base '+base+' have differing reviewed inputs; review consistent recipes and overrides')
+            groups.setdefault(owner,[]).append(name)
+    record['batch_groups']=groups
+    record['batch_group_alias_manifests']={alias:reviews[alias]['approved_manifest'] for members in groups.values() for alias in members[1:]}
+    return groups
+
+
+def aur_batch_recipe_owner(record,name):
+    return next((owner for owner,members in record.get('batch_groups',{}).items() if name in members),name)
+
+
 def aur_batch_order(record,names):
     owners={};dependencies={};runtime={}
     for name in names:
         source=build_recovery_directory(record,name)/'working'/'PKGBUILD'
-        required,outputs,_=source_recipe_dependencies(source,name)
+        members=record.get('batch_groups',{}).get(name,[name])
+        required,outputs,_=source_recipe_dependencies(source,members)
         metadata=(source.parent/'.SRCINFO').read_text()
-        dependencies[name]=required;runtime[name]=set(parse_source_recipe_dependencies(metadata,name,include_build=False)[0])
+        dependencies[name]=required;runtime[name]=set(parse_source_recipe_dependencies(metadata,members,include_build=False)[0])
         for output in outputs:
             owner=owners.get(output)
             if owner and owner!=name and output not in names:
@@ -1804,7 +1850,8 @@ def build_reviewed_aur_batch(data,recipes,registry=None,resume=False):
     transaction_stage('build-preparation')
     if not resume:
         for name,recipe,commit,digest in recipes:preserve_build_recipe(record,recipe,(name,commit,digest))
-    order,dependencies,runtime=aur_batch_order(record,names)
+    groups=aur_batch_recipe_groups(record,names)
+    order,dependencies,runtime=aur_batch_order(record,list(groups))
     record['batch_order']=order;write_transaction(record)
     for name in order:
         review=record['recipe_reviews'][name];work=build_recovery_directory(record,name)/'working'
@@ -1813,24 +1860,24 @@ def build_reviewed_aur_batch(data,recipes,registry=None,resume=False):
         dependency_artifacts=builder_dependency_artifacts(record,name,dependencies[name])
         dependency_digests={artifact['package']:artifact['sha256'] for artifact in dependency_artifacts}
         previous=record.setdefault('batch_artifacts',{}).get(name)
-        if previous and previous.get('manifest')==manifest and previous.get('dependency_sha256')==dependency_digests:
+        if previous and previous.get('manifest')==manifest and previous.get('dependency_sha256')==dependency_digests and previous.get('requested_outputs',[name])==groups[name]:
             artifacts=previous.get('artifacts',[])
             if not artifacts:raise RuntimeError('Reviewed batch artifact inventory is missing')
             for artifact in artifacts:verify_saved_artifact_file(record,artifact)
             print('[RECOVERY] Reusing verified batch artifacts for '+name,flush=True)
         else:
             artifacts=isolated_build_recipe(data,work/'PKGBUILD',(name,review['upstream_commit'],manifest['PKGBUILD']['sha256']),
-                                            registry=registry,resume=True,dependency_only=True)
-            record['batch_artifacts'][name]={'manifest':manifest,'dependency_sha256':dependency_digests,'artifacts':artifacts}
+                                            registry=registry,resume=True,dependency_only=True,requested_outputs=groups[name])
+            record['batch_artifacts'][name]={'manifest':manifest,'dependency_sha256':dependency_digests,'requested_outputs':groups[name],'artifacts':artifacts}
         if name in record.get('build_dependencies',{}):
             record['build_dependencies'][name].update(state='ready',artifacts=artifacts)
         write_transaction(record)
-    groups=[record['batch_artifacts'][name]['artifacts'] for name in names]
-    for name in names:
+    artifact_groups=[record['batch_artifacts'][name]['artifacts'] for name in groups]
+    for name,members in groups.items():
         metadata=record['recipe_reviews'][name].get('generated_srcinfo')
-        required_runtime=parse_source_recipe_dependencies(metadata,name,include_build=False)[0] if isinstance(metadata,str) else runtime[name]
-        groups.append(runtime_dependency_artifacts(record,name,required_runtime))
-    artifacts=combine_reviewed_artifacts(groups)
+        required_runtime=parse_source_recipe_dependencies(metadata,members,include_build=False)[0] if isinstance(metadata,str) else runtime[name]
+        artifact_groups.append(runtime_dependency_artifacts(record,name,required_runtime))
+    artifacts=combine_reviewed_artifacts(artifact_groups)
     if not set(names)<={artifact['package'] for artifact in artifacts}:raise RuntimeError('Reviewed AUR batch is missing a requested output')
     if package_versions()!=record['before']:raise RuntimeError('Target changed during AUR batch build')
     record.update(build_package=names[0],reviewed_package_outputs=sorted(artifact['package'] for artifact in artifacts),
@@ -1998,12 +2045,14 @@ def recipe_override_path(package,commit):
 
 
 def save_recipe_override(record,package):
-    review=record.get('recipe_reviews',{}).get(package)
+    owner=aur_batch_recipe_owner(record,package)
+    review=record.get('recipe_reviews',{}).get(owner)
     if record.get('state')!='complete' or not isinstance(review,dict):raise RuntimeError('Only a completed reviewed build can supply a persistent recipe override')
-    work=build_recovery_directory(record,package);original=recipe_tree_manifest(work/'original');approved=recipe_tree_manifest(work/'working')
+    work=build_recovery_directory(record,owner);original=recipe_tree_manifest(work/'original');approved=recipe_tree_manifest(work/'working')
     if original!=review['original_manifest'] or approved!=review['approved_manifest']:
         raise RuntimeError('Recipe inputs changed since the reviewed build')
     if approved==original:raise RuntimeError('No approved recipe changes to preserve')
+    if owner!=package:print('[REVIEW] Preserving the approved grouped recipe '+owner+' for output '+package,flush=True)
     path=recipe_override_path(package,review['upstream_commit'])
     if os.path.lexists(path):raise RuntimeError('An override for this exact revision already exists; preserve or review it before replacing')
     path.mkdir(parents=True,mode=0o700);shutil.copytree(work/'working',path/'working')
@@ -3488,7 +3537,10 @@ def show_recipe_review(record,show_diff=False):
         path=build_recovery_directory(record,package); original=path/'original'; working=path/'working'
         saved=recipe_tree_manifest(original);current=recipe_tree_manifest(working)
         if saved!=review['original_manifest']:raise RuntimeError('Preserved original recipe was changed')
-        print(json.dumps({'package':package,'upstream_commit':review['upstream_commit'],'original':str(original),'working':str(working),
+        owner=aur_batch_recipe_owner(record,package)
+        group={'canonical_recipe':owner,'canonical_working':str(build_recovery_directory(record,owner)/'working')} if owner!=package else {}
+        if package in record.get('batch_groups',{}):group['requested_group_outputs']=record['batch_groups'][package]
+        print(json.dumps({'package':package,**group,'upstream_commit':review['upstream_commit'],'original':str(original),'working':str(working),
                           'changed_files':[name for name in sorted(saved.keys()|current.keys()) if saved.get(name)!=current.get(name)],
                           'working_manifest':current},indent=2))
         if show_diff:
@@ -3522,6 +3574,9 @@ def resume_build_transaction(record,envs):
     if not isinstance(review,dict):raise RuntimeError('No preserved approved recipe for this build')
     path=build_recovery_directory(record,package)/'working';current=recipe_tree_manifest(path)
     batch_manifests={target:recipe_tree_manifest(build_recovery_directory(record,target)/'working') for target in record['targets']} if batch else {}
+    if batch and 'batch_groups' in record:
+        groups=aur_batch_recipe_groups(record,record['targets'])
+        print('[REVIEW] Canonical recipe groups: '+json.dumps(groups,indent=2),flush=True)
     show_recipe_review(record,show_diff=True)
     if not sys.stdin.isatty() or input('Approve all displayed recipe inputs and resume the original build? [y/N] ').strip().lower()!='y':
         raise RuntimeError('Build retry declined; original transaction retained')
@@ -3760,7 +3815,7 @@ def reviewed_recipe_dependencies(record,required_by):
             raise RuntimeError('No reviewed dependency metadata for the selected recipe')
         metadata=srcinfo.read_text()
     if len(metadata)>1024**2:raise RuntimeError('Reviewed dependency metadata exceeds size limit')
-    requested=None if required_by=='local-recipe' and record.get('local_source_recipe') else required_by
+    requested=None if required_by=='local-recipe' and record.get('local_source_recipe') else record.get('batch_groups',{}).get(required_by,required_by)
     dependencies=parse_source_recipe_dependencies(metadata,requested)[0]
     runtime=parse_source_recipe_dependencies(metadata,requested,include_build=False)[0]
     return dependencies,runtime
@@ -3813,6 +3868,7 @@ def transaction_dependency_discovery(record,envs,required_by=None,apply=False):
     required_by=required_by or record.get('dependency_build_active') or record.get('build_package')
     if not required_by and len(record.get('targets',[]))==1:required_by=record['targets'][0]
     if not isinstance(required_by,str) or not valid(required_by):raise RuntimeError('Select a reviewed recipe with --for RECIPE')
+    required_by=aur_batch_recipe_owner(record,required_by)
     dependencies,runtime=reviewed_recipe_dependencies(record,required_by)
     observed=evidence.get(required_by)
     if not isinstance(observed,dict):
@@ -3864,7 +3920,7 @@ def transaction_build_dependency(record,envs,package,required_by=None):
     elif len(record.get('targets',[]))==1:root_package=record['targets'][0]
     elif record.get('aur_batch') and required_by is not None:root_package=required_by
     else:raise RuntimeError('For an AUR batch, select the dependent recipe with --for RECIPE')
-    required_by=required_by or root_package
+    required_by=aur_batch_recipe_owner(record,required_by or root_package)
     if not valid(required_by):raise RuntimeError('Invalid dependent recipe identity')
     ensure_acyclic_dependency(record,package,required_by);edge=approved_dependency_edge(record,package,required_by)
     name=record['environment'];container=ready_environment(envs,name);ident=environment_id(container)
@@ -3964,6 +4020,17 @@ def transaction_install_saved_artifacts(record,envs):
         fail_record(record,error,container=container);raise
 
 
+def source_builder_recipe(record,builder):
+    reviews=record.get('recipe_reviews',{})
+    owner=builder.get('recipe_package')
+    if owner is None and len(reviews)==1:owner=next(iter(reviews))
+    if not isinstance(owner,str) or not valid(owner) or owner not in reviews:
+        raise RuntimeError('Retained builder lacks an unambiguous reviewed recipe identity')
+    if aur_batch_recipe_owner(record,owner)!=owner:
+        raise RuntimeError('Retained builder does not belong to the canonical grouped recipe')
+    return owner
+
+
 def transaction_source_file(record,ident,relative):
     if not ENV_ID.fullmatch(ident) or not relative.startswith('src/') or not all(
             re.fullmatch(r'[A-Za-z0-9_.@+ -]{1,200}',part) and part not in ('.','..') for part in relative.split('/')):
@@ -3972,6 +4039,8 @@ def transaction_source_file(record,ident,relative):
     if len(builders)!=1 or record['state']=='pending':raise RuntimeError('Source inspection requires a retained builder and a non-pending transaction')
     builder=builders[0];info=builder_identity(builder,record)
     if info.get('State',{}).get('Running'):raise RuntimeError('Stop the recorded builder before source inspection')
+    try:package=source_builder_recipe(record,builder)
+    except RuntimeError:package=None
     work=builder.get('work','')
     if not re.fullmatch(re.escape(INPUTS)+r'/job\.[A-Za-z0-9]+/recipe',work):raise RuntimeError('Invalid recorded builder source directory')
     key=hashlib.sha256((ident+'\n'+relative).encode()).hexdigest()[:16]
@@ -3989,7 +4058,7 @@ def transaction_source_file(record,ident,relative):
     if b'\x00' in raw:raise RuntimeError('Source editing supports UTF-8 text files')
     raw.decode('utf-8')
     original.chmod(0o400);atomic_bytes(working,raw)
-    record.setdefault('source_files',{})[key]={'builder':ident,'relative':relative,'original_sha256':hashlib.sha256(raw).hexdigest(),
+    record.setdefault('source_files',{})[key]={'builder':ident,'recipe_package':package,'relative':relative,'original_sha256':hashlib.sha256(raw).hexdigest(),
                                               'original':str(original),'working':str(working)}
     write_transaction(record);print(json.dumps({'source_id':key,**record['source_files'][key]},indent=2))
 
@@ -4010,8 +4079,10 @@ def transaction_source_diff(record,key,save_patch=False):
     patch=''.join(difflib.unified_diff(raw.decode().splitlines(True),working.read_text().splitlines(True),'a/'+relative,'b/'+relative))
     print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in patch),end='')
     if not save_patch:return
-    package=record.get('build_package')
-    if not valid(package) or package not in record.get('recipe_reviews',{}):raise RuntimeError('No matching preserved recipe')
+    builders=[builder for builder in record.get('builders',[]) if builder.get('id')==item.get('builder')]
+    if len(builders)!=1:raise RuntimeError('Source file lacks an exact retained builder identity')
+    package=source_builder_recipe(record,builders[0])
+    if item.get('recipe_package') not in (None,package):raise RuntimeError('Preserved source recipe identity differs from its builder')
     if not patch:raise RuntimeError('Source file is unchanged')
     if not sys.stdin.isatty() or input('Preserve this displayed patch as a working recipe input? [y/N] ').strip().lower()!='y':
         raise RuntimeError('Source patch declined')
