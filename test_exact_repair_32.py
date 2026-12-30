@@ -36,6 +36,15 @@ class MtreeIntegrityTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):M['mtree_optional_row']('demo','/usr/share/doc/demo/',self.entries(extra))
         with self.assertRaisesRegex(RuntimeError,'lacks package mtree'):M['mtree_optional_row']('demo','/usr/share/doc/demo/missing',self.entries())
 
+    def test_compressed_library_manpage_is_not_a_library_binary(self):
+        path='/usr/share/man/man8/libnss_myhostname.so.2.8.gz'
+        rows=M['documentation_missing_rows']('systemd-libs '+path)
+        self.assertEqual(rows,[('systemd-libs',path)])
+        M['mtree_optional_row']('systemd-libs',path,{path:{'type':'file','mode':'644'}})
+        with self.assertRaisesRegex(RuntimeError,'executable-mode'):
+            M['mtree_optional_row']('systemd-libs',path,{path:{'type':'file','mode':'755'}})
+        with self.assertRaises(RuntimeError):M['documentation_missing_rows']('systemd-libs /usr/share/doc/systemd-libs/libnss_myhostname.so.2')
+
     def test_mtree_default_modes_and_escaped_names(self):
         entries=self.entries('/set mode=755\n./usr/share/doc/demo/script\\040example\n')
         self.assertEqual(entries['/usr/share/doc/demo/script example']['mode'],'755')

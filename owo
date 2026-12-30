@@ -1344,7 +1344,7 @@ def reconcile_isolated_builder(builder,record):
     if builder.get('phase')=='cleanup-authorized':
         exists=sp.run(['podman','container','exists',builder['id']]).returncode
         if exists==1:
-            builder['phase']='removed';write_transaction(record);return False
+            builder['phase']='removed';builder['cleanup_free_after']=storage_free_observation();write_transaction(record);return False
         if exists!=0:raise RuntimeError('Cannot verify interrupted builder cleanup')
     return True
 
@@ -1925,7 +1925,9 @@ def direct_package_preflight(targets=(),update=False):
     transaction_stage('dependency-resolution')
     storage_preflight()
     box('sudo','pacman','-Sy')
-    result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Sup','--quiet','--needed','--print-format','%n\t%v\t%s',*(['--',*targets] if targets else [])],text=True,capture_output=True)
+    result=sp.run(['podman','exec','--env','LC_ALL=C',BOX,'pacman','-Sup','--quiet','--needed','--print-format','%n\t%v\t%s',*(['--',*targets] if targets else [])],text=True,capture_output=True,stdin=sp.DEVNULL)
+    if re.search(r'(?:providers available for|Enter a number|There are .+ providers)',(result.stdout or '')+'\n'+(result.stderr or ''),re.I):
+        raise RuntimeError('Repository provider selection requires review; use owo provider resolve ENV TARGET... --apply or select explicit dependencies in the reviewed recipe; no package mutation started')
     if result.returncode!=0:
         raise RuntimeError('Cannot estimate repository transaction; no package mutation started: '+(result.stderr or '').strip()[-500:])
     additions={};total=0
@@ -2096,8 +2098,8 @@ def read_transaction(tid):
     return validate_transaction_record(record,tid)
 
 def transaction_command(args):
-    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
-    if len(args)>=2 and args[0] in ('diff','verify','recover','abort','retry','resume-build','repair','save-override','install-artifacts','cleanup-builder','source-file','source-diff','source-patch'):
+    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | verify-baseline ID --apply | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
+    if len(args)>=2 and args[0] in ('diff','verify','verify-baseline','recover','abort','retry','resume-build','repair','save-override','install-artifacts','cleanup-builder','source-file','source-diff','source-patch'):
         transaction_recovery_command(args); return
     if args==['list']:
         path=transaction_dir()
@@ -2448,7 +2450,11 @@ def documentation_missing_rows(raw):
         locale=re.fullmatch(r'/usr/share/locale/[^/]+/(?:LC_MESSAGES/(?:[^/]+\.mo)?)?',path)
         sensitive=re.search(r'(?:\.so(?:\.|$)|\.(?:a|dll|exe|sh|py|service|conf)$)',path,re.I)
         example_config=bool(re.fullmatch(r'/usr/share/doc/[^/]+/examples/(?:[^/]+/)*[^/]+\.conf',path))
-        if (sensitive and not example_config) or not (path.startswith(prefixes) or locale):
+        # A compressed manpage named after a library is documentation.
+        # Its section must match the man directory, and its installed mtree
+        # must still prove a regular non-executable file or safe doc link.
+        library_manual=bool(re.fullmatch(r'/usr/share/man/(?:[^/]+/)?man(?P<section>[1-9][a-z0-9]*)/[^/]+\.so(?:\.[0-9]+)*\.(?P=section)\.(?:gz|xz|bz2|zst)',path,re.I))
+        if (sensitive and not (example_config or library_manual)) or not (path.startswith(prefixes) or locale):
             raise RuntimeError('Missing non-documentation file: '+pkg+' '+path+'; repair required')
         rows.append((pkg,path))
     if not rows: raise RuntimeError('File verification failed without a recognized missing-file report')
@@ -2727,6 +2733,7 @@ def primary_transaction(data,action,targets=(),checkpoint=None,plan=None,retry_r
     if plan is not None:
         record.update(planned_before=before,planned_packages=plan['add'],expected_inventory={**before,**plan['add']},plan_kind='repository')
         if 'provider_selection' in plan:record['provider_selection']=plan['provider_selection']
+        if 'requested_targets' in plan:record['requested_targets']=plan['requested_targets']
         write_transaction(record)
     try:
         with active_package_transaction(record): yield
@@ -2792,6 +2799,41 @@ def transaction_verify(record,envs,accept=False,allow_missing_docs=False):
     write_transaction(record)
     print('[OwOffload] Transaction '+record['id']+' verified; mutation barrier cleared.')
 
+
+
+def transaction_verify_legacy_baseline(record,envs):
+    if (record.get('schema')!=1 or record.get('state') not in ('pending','failed') or record.get('resolution') or not record.get('snapshot')):
+        raise RuntimeError('Legacy checkpoint baseline recovery requires an unresolved schema-1 transaction with an original snapshot')
+    scope=envs['scope'];name=record['environment'];container=ready_environment(envs,name);ident=environment_id(container)
+    if record.get('scope')!=scope or ident!=record.get('container_id') or any(row['id']!=record['id'] for row in pending_transactions(scope,ident)):
+        raise RuntimeError('Original transaction environment changed or has another unresolved transaction')
+    snaps=snapshot_registry(scope);entry=ready_snapshot(snaps,record['snapshot'])
+    if entry.get('container_id')!=ident or entry.get('environment')!=name or entry.get('versions')!=record.get('before'):
+        raise RuntimeError('Checkpoint does not represent the original transaction inventory')
+    image=entry['image_id']
+    with progress('Verify original transaction checkpoint'):
+        if snapshot_versions(image)!=record['before']:raise RuntimeError('Checkpoint package inventory changed')
+        baseline=snapshot_optional_baseline(image)
+    with environment_box(container):
+        box('true');current=package_versions();observed=package_health(baseline=True)
+    if current!=record['before'] or observed.patterns!=baseline.patterns or any(row not in baseline for row in observed):
+        raise RuntimeError('Target inventory or integrity differs from checkpoint baseline; unresolved transaction retained')
+    evidence={'snapshot':record['snapshot'],'image_id':image,'packages':len(current),'baseline_optional_omissions':baseline,
+              'observed_optional_omissions':observed,'no_extract':baseline.patterns,'mtree_evidence':observed.evidence}
+    print(json.dumps({'transaction':record['id'],'checkpoint':record['snapshot'],'packages':len(current),
+                      'baseline_optional_omissions':len(baseline),'observed_optional_omissions':len(observed),
+                      'review':'Legacy mutation stage is unknown. Inventory and current file-presence evidence agree with the original checkpoint.'},indent=2))
+    if not sys.stdin.isatty() or input('Resolve the legacy transaction using this verified checkpoint baseline? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('Legacy baseline recovery declined')
+    if snapshot_inspect_image(snapshot_tag(record['snapshot']))!=image or environment_scope()!=scope or environment_id(container)!=ident:
+        raise RuntimeError('Checkpoint or original environment changed during review')
+    with environment_box(container):
+        latest=package_health(baseline=True)
+        if package_versions()!=current or latest!=observed or latest.patterns!=observed.patterns or latest.evidence!=observed.evidence:
+            raise RuntimeError('Original environment integrity changed during review')
+    record['legacy_checkpoint_evidence']=evidence;write_transaction(record)
+    transaction_verify(record,envs,allow_missing_docs=True)
+    record['resolution']='legacy-checkpoint-inventory-and-integrity-verified';write_transaction(record)
 
 
 def transaction_diff(record,envs):
@@ -3220,10 +3262,13 @@ def transaction_builder_cleanup(record,ident):
     print('[REVIEW] Removing stopped isolated builder '+builder['name']+'; its in-container source and build files will be lost.',flush=True)
     if not sys.stdin.isatty() or input('Remove this verified disposable builder, keeping host recipe copies, artifacts and logs? [y/N] ').strip().lower()!='y':
         raise RuntimeError('Builder cleanup declined')
-    builder['phase']='cleanup-authorized';write_transaction(record)
+    builder['phase']='cleanup-authorized'
+    if 'cleanup_free_before' not in builder:builder['cleanup_free_before']=storage_free_observation()
+    write_transaction(record)
     builder_identity(builder,record);call('podman','rm',ident)
     if sp.run(['podman','container','exists',ident]).returncode!=1:raise RuntimeError('Builder removal could not be verified')
-    builder['phase']='removed';write_transaction(record)
+    builder['phase']='removed';builder['cleanup_free_after']=storage_free_observation();write_transaction(record)
+    report_reclaim_delta('transaction',record['id'],builder.get('cleanup_free_before'))
 
 
 def transaction_recovery_command(args):
@@ -3231,7 +3276,7 @@ def transaction_recovery_command(args):
     if action=='diff' and rest: raise RuntimeError('Usage: owo transaction diff ID')
     if action=='verify' and (len(set(rest))!=len(rest) or any(x not in ('--accept','--allow-missing-docs') for x in rest)): raise RuntimeError('Usage: owo transaction verify ID [--accept] [--allow-missing-docs]')
     if action=='recover' and len(rest)!=1: raise RuntimeError('Usage: owo transaction recover ID NEW_ENV')
-    if action in ('abort','retry','resume-build','install-artifacts') and rest!=['--apply']:raise RuntimeError('Usage: owo transaction '+action+' ID --apply')
+    if action in ('verify-baseline','abort','retry','resume-build','install-artifacts') and rest!=['--apply']:raise RuntimeError('Usage: owo transaction '+action+' ID --apply')
     if action=='repair' and (len(rest) not in (2,3) or rest[-1]!='--apply' or not valid(rest[0]) or (len(rest)==3 and rest[1]!='--fetch-archive')):raise RuntimeError('Usage: owo transaction repair ID PACKAGE [--fetch-archive] --apply')
     if action=='save-override' and (len(rest)!=2 or rest[1]!='--apply' or not valid(rest[0])):raise RuntimeError('Usage: owo transaction '+action+' ID PACKAGE --apply')
     if action=='source-file' and (len(rest)!=3 or rest[-1]!='--apply'):raise RuntimeError('Usage: owo transaction source-file ID CONTAINER_ID src/PATH --apply')
@@ -3245,6 +3290,7 @@ def transaction_recovery_command(args):
         if record.get('scope')!=scope: raise RuntimeError('Transaction belongs to different storage')
         if action=='diff': transaction_diff(record,envs)
         elif action=='verify': transaction_verify(record,envs,accept='--accept' in rest,allow_missing_docs='--allow-missing-docs' in rest)
+        elif action=='verify-baseline':transaction_verify_legacy_baseline(record,envs)
         elif action=='abort':abort_package_record(record,envs)
         elif action=='retry':retry_repository_install(record,envs)
         elif action=='resume-build':resume_build_transaction(record,envs)
@@ -3277,7 +3323,7 @@ def prepare_primary_checkpoint(action,args,data,auto_isolate,update_all):
     snaps=snapshot_registry(scope); sid=create_snapshot(envs,snaps,'default')
     return sid,ready_snapshot(snaps,sid)
 
-def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=True,plan=None,retry_record=None,recipes=None):
+def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=True,plan=None,retry_record=None,recipes=None,prepared_checkpoint=None):
     if not valid_environment(name): raise RuntimeError('Use primary commands for the default environment')
     if action not in ('install','remove','update'): raise RuntimeError('Invalid environment mutation')
     targets=normalize_aur_arguments(list(targets)) if action=='install' else list(targets)
@@ -3294,12 +3340,17 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
     if action=='remove' and not set(targets)<=tracked:
         raise RuntimeError('Refusing to remove untracked environment packages: '+', '.join(sorted(set(targets)-tracked)))
     transaction_preflight(data['scope'],ident,plan.get('required_bytes',0) if plan else 0)
-    if checkpoint:
+    checkpoint_entry=None
+    if prepared_checkpoint is not None:
+        sid,checkpoint_entry=prepared_checkpoint
+        if checkpoint_entry.get('container_id')!=ident or checkpoint_entry.get('environment')!=name or ready_snapshot(snapshot_registry(data['scope']),sid)!=checkpoint_entry:
+            raise RuntimeError('Prepared checkpoint identity differs from the selected environment')
+    elif checkpoint:
         # Snapshot creation requires a stopped source. No automatic stop,
         # prune or fallback to an unprotected mutation on snapshot failure.
         stopped_environment(container,ident)
         snaps=snapshot_registry(data['scope'])
-        sid=create_snapshot(data,snaps,name)
+        sid=create_snapshot(data,snaps,name);checkpoint_entry=snaps['snapshots'][sid]
     else: sid=None
     # Capture exact installed versions after starting the same container.
     with environment_box(container):
@@ -3309,7 +3360,7 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
         before=package_versions()
     if not tracked<=before.keys(): raise RuntimeError('Tracked packages are missing before mutation; inspect environment first')
     validate_plan_before(before,plan)
-    if checkpoint and before!=snaps['snapshots'][sid]['versions']:
+    if checkpoint_entry is not None and before!=checkpoint_entry['versions']:
         raise RuntimeError('Environment changed after checkpoint; no package mutation started')
     record=(retry_package_record(retry_record,data['scope'],name,ident,action,targets,before,tracked,integrity)
             if retry_record else start_record(data['scope'],name,ident,'external-install' if recipes else action,targets,before,tracked,sid,integrity))
@@ -3319,6 +3370,7 @@ def environment_mutation(data,name,action,targets=(),checkpoint=False,refresh=Tr
     if plan is not None:
         record.update(planned_before=before,planned_packages=plan['add'],expected_inventory={**before,**plan['add']},plan_kind='repository')
         if 'provider_selection' in plan:record['provider_selection']=plan['provider_selection']
+        if 'requested_targets' in plan:record['requested_targets']=plan['requested_targets']
         write_transaction(record)
     try:
         if action=='install':
@@ -3633,6 +3685,7 @@ def planner_main():
     dbvalid=fn('db_get_valid',I,P)
     getpkg=fn('db_get_pkg',P,P,S)
     getcache=fn('db_get_pkgcache',P,P); getprovides=fn('pkg_get_provides',P,P)
+    pkgdb=fn('pkg_get_db',P,P); dbname=fn('db_get_name',S,P)
     depstring=fn('dep_compute_string',P,P); libc=c.CDLL(None); libc.free.argtypes=[P]; libc.free.restype=None
     getname=fn('pkg_get_name',S,P); getversion=fn('pkg_get_version',S,P)
     getsize=fn('pkg_get_size',c.c_int64,P); getisize=fn('pkg_get_isize',c.c_int64,P)
@@ -3673,8 +3726,15 @@ def planner_main():
             db=register(h,repo.encode(),0)
             if not db: raise RuntimeError('Cannot register repository '+repo)
             check(dbvalid(db)); dbs.append(db)
-        selected={}
-        for name in sys.argv[1:]:
+        selected={};approved_providers={};targets=[]
+        for argument in sys.argv[1:]:
+            if argument.startswith('--provider='):
+                virtual,separator,provider=argument.removeprefix('--provider=').partition('=')
+                if not separator or not re.fullmatch(r'[A-Za-z0-9@_+][A-Za-z0-9@._+-]*',virtual) or not re.fullmatch(r'[A-Za-z0-9@_+][A-Za-z0-9@._+-]*',provider) or virtual in approved_providers:
+                    raise RuntimeError('Invalid explicit provider selection')
+                approved_providers[virtual]=provider
+            else:targets.append(argument)
+        for name in targets:
             for db in dbs:
                 pkg=getpkg(db,name.encode())
                 if pkg: selected[name]=pkg; break
@@ -3694,9 +3754,46 @@ def planner_main():
                             if len(choices)>128:raise RuntimeError('Provider inventory exceeds review limit')
                 if choices:
                     result=answer('providers','Select an explicit repository provider for '+name)
+                    if os.path.lexists(lock) or before!=fingerprint():raise RuntimeError('Package databases changed while planning')
                     result['virtual_target']=name;result['providers']=list(choices.values());return result
                 result=answer('missing','Exact repository package not found: '+name)
                 result['missing']=[name]; return result
+        # Provider selection is a libalpm question even for transitive
+        # dependencies. Answer only for this read-only plan; unapproved
+        # choices are reported instead of becoming an execution plan.
+        class ProviderQuestion(c.Structure):
+            _fields_=[('type',I),('use_index',I),('providers',P),('depend',P)]
+        question_type=c.CFUNCTYPE(None,P,P)
+        questions=[];question_errors=[]
+        def dependency_text(dependency):
+            raw=depstring(dependency)
+            if not raw:raise RuntimeError('Invalid dependency metadata')
+            try:return c.string_at(raw).decode()
+            finally:libc.free(raw)
+        @question_type
+        def handle_question(context,pointer):
+            try:
+                if c.cast(pointer,c.POINTER(I)).contents.value!=(1<<5):return
+                question=c.cast(pointer,c.POINTER(ProviderQuestion)).contents
+                dependency=dependency_text(question.depend);virtual=re.split('[<>=]',dependency,maxsplit=1)[0]
+                choices=[];indices={}
+                for index,package in enumerate(alpm_list_items(question.providers)):
+                    name=getname(package).decode();version=getversion(package).decode();repo=dbname(pkgdb(package)).decode()
+                    provision=next((raw for raw in (dependency_text(dep) for dep in alpm_list_items(getprovides(package)))
+                                    if re.split('[<>=]',raw,maxsplit=1)[0]==virtual),name+'='+version if name==virtual else None)
+                    if provision is None or repo not in repos or len(choices)>=128:raise RuntimeError('Invalid transitive provider metadata')
+                    if name not in indices:
+                        indices[name]=index;choices.append({'package':name,'version':version,'repository':repo,'provides':provision})
+                if not choices:raise RuntimeError('No transitive provider candidates')
+                if virtual in approved_providers:
+                    provider=approved_providers[virtual]
+                    if provider not in indices:raise RuntimeError('Reviewed provider no longer satisfies '+dependency)
+                    question.use_index=indices[provider]
+                else:
+                    question.use_index=0
+                    if len(choices)>1:questions.append({'virtual_target':virtual,'dependency':dependency,'providers':choices,'transitive':True})
+            except Exception as error:question_errors.append(str(error))
+        check(fn('option_set_questioncb',I,P,question_type,P)(h,handle_question,None))
         # NEEDED | NOLOCK, not NODEPS or NOCONFLICTS.
         check(init(h,(1<<13)|(1<<17))); initialized=True
         check(sysupgrade(h,0))
@@ -3705,7 +3802,11 @@ def planner_main():
             if planned.get(name)==getversion(pkg).decode(): continue
             check(add(h,pkg))
         details=P()
-        if prepare(h,c.byref(details))!=0:
+        prepared=prepare(h,c.byref(details))
+        if question_errors:raise RuntimeError('Provider questions could not be reviewed: '+question_errors[0])
+        if questions:
+            result=answer('providers','Select an explicit provider for '+questions[0]['dependency']);result.update(questions[0])
+        elif prepared!=0:
             detail=strerror(errno(h)).decode()
             result=answer('conflict' if detail=='conflicting dependencies' else 'blocked',detail)
         else:
@@ -3748,9 +3849,11 @@ def parse_dependency_plan(raw):
         raise RuntimeError('Invalid missing package inventory')
     if result['status']=='providers':
         rows=result.get('providers');target=result.get('virtual_target')
+        if 'dependency' in result and (not isinstance(result['dependency'],str) or not all(c.isprintable() and not c.isspace() for c in result['dependency']) or re.split('[<>=]',result['dependency'],maxsplit=1)[0]!=target):raise RuntimeError('Invalid dependency provider expression')
+        if 'transitive' in result and result['transitive'] is not True:raise RuntimeError('Invalid transitive provider flag')
         if (not isinstance(target,str) or not valid(target) or not isinstance(rows,list) or not 1<=len(rows)<=128 or
                 not all(isinstance(row,dict) and set(row)=={'package','version','repository','provides'} and valid(row['package']) and
-                        all(isinstance(row[k],str) and row[k] and not any(c.isspace() for c in row[k]) for k in ('version','repository','provides')) and
+                        all(isinstance(row[k],str) and row[k] and all(c.isprintable() and not c.isspace() for c in row[k]) for k in ('version','repository','provides')) and
                         re.split('[<>=]',row['provides'],maxsplit=1)[0]==target for row in rows) or
                 len({row['package'] for row in rows})!=len(rows)):
             raise RuntimeError('Invalid provider inventory')
@@ -3758,7 +3861,7 @@ def parse_dependency_plan(raw):
         raise RuntimeError('Invalid dependency plan storage estimate')
     return result
 
-def dependency_plan(envs,name,targets,refresh=False):
+def dependency_plan(envs,name,targets,refresh=False,provider_selection=None):
     container=ready_environment(envs,name); ident=environment_id(container)
     if refresh: transaction_preflight(envs['scope'],ident)
     with environment_box(container):
@@ -3766,7 +3869,8 @@ def dependency_plan(envs,name,targets,refresh=False):
         if environment_id(container)!=ident: raise RuntimeError('Environment changed during dependency planning')
         if refresh: box('sudo','pacman','-Sy')
         before=package_versions()
-        result=sp.run(['podman','exec','--env','LC_ALL=C',container,'/usr/bin/python','-I','-c',ALPM_PLANNER,*targets],text=True,capture_output=True)
+        selected=[f'--provider={virtual}={provider}' for virtual,provider in sorted((provider_selection or {}).items())]
+        result=sp.run(['podman','exec','--env','LC_ALL=C',container,'/usr/bin/python','-I','-c',ALPM_PLANNER,*selected,*targets],text=True,capture_output=True)
         if result.returncode==127:
             probe=sp.run(['podman','exec',container,'test','-x','/usr/bin/python'],text=True,capture_output=True)
             if probe.returncode==1:
@@ -3824,28 +3928,80 @@ def plan_command(args):
             except (RuntimeError,OSError,sp.CalledProcessError) as exc:result['storage']={'status':'unavailable','detail':concise_error(exc)}
         print(json.dumps(result,indent=2))
 
+def resolve_provider_plan(envs,name,targets):
+    original=list(targets);execution=list(targets);selection={};versions={};plan=dependency_plan(envs,name,execution,refresh=True)
+    for _ in range(32):
+        if plan['status']!='providers':break
+        virtual=plan['virtual_target'];choices=plan['providers']
+        if virtual in selection:raise RuntimeError('Reviewed provider could not satisfy the dependency plan: '+virtual)
+        print('[REVIEW] Select provider for '+plan.get('dependency',virtual)+':',flush=True)
+        for index,row in enumerate(choices,1):print(f"  {index}. {row['repository']}/{row['package']} {row['version']} ({row['provides']})",flush=True)
+        if not sys.stdin.isatty():raise RuntimeError('Provider selection requires interactive review; no package mutation started')
+        answer=input('Choose provider number or exact package name (empty cancels): ').strip()
+        chosen=choices[int(answer)-1] if answer.isdigit() and 1<=int(answer)<=len(choices) else next((row for row in choices if row['package']==answer),None)
+        if not chosen:raise RuntimeError('Provider selection declined or invalid; no package mutation started')
+        provider=chosen['package']
+        if provider in versions and versions[provider]!=chosen['version']:raise RuntimeError('Provider version changed between choices')
+        selection[virtual]=provider;versions[provider]=chosen['version']
+        execution=[provider if item==virtual else item for item in execution]
+        if provider not in execution:execution.append(provider)
+        execution=list(dict.fromkeys(execution))
+        plan=dependency_plan(envs,name,execution,provider_selection=selection)
+    if plan['status']!='compatible' or plan['remove']:raise RuntimeError('No safe provider execution plan: '+plan['detail'])
+    for provider,version in versions.items():
+        if plan['add'].get(provider,plan['_before'].get(provider))!=version:raise RuntimeError('Selected provider version changed during review')
+    plan['provider_selection']=selection;plan['requested_targets']=original
+    return execution,plan
+
+
+def prepare_provider_checkpoint(envs,name):
+    if not configured_checkpoint():return None
+    container=ready_environment(envs,name);ident=environment_id(container)
+    transaction_preflight(envs['scope'],ident);stopped_environment(container,ident)
+    snaps=snapshot_registry(envs['scope']);sid=create_snapshot(envs,snaps,name)
+    return sid,snaps['snapshots'][sid]
+
+
+def execute_provider_plan(envs,name,targets,plan,checkpoint=None,display=True):
+    if display:print(json.dumps({'selection':plan['provider_selection'],'plan':{k:v for k,v in plan.items() if k!='_before'}},indent=2),flush=True)
+    if name=='default':
+        data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[],'apps':[]}
+        with primary_transaction(data,'install',targets,checkpoint=checkpoint,plan=plan):install_repository_primary(data,targets,refresh=False)
+    else:
+        if checkpoint:environment_mutation(envs,name,'install',targets,refresh=False,plan=plan,prepared_checkpoint=checkpoint)
+        else:environment_mutation(envs,name,'install',targets,refresh=False,plan=plan)
+
+
 def provider_command(args):
-    if len(args)!=5 or args[0]!='install' or args[-1]!='--apply':
-        raise RuntimeError('Usage: owo provider install ENV VIRTUAL_PACKAGE PROVIDER --apply')
+    usage='Usage: owo provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | resolve ENV TARGET... --apply'
+    if len(args)>=4 and args[0]=='resolve' and args[-1]=='--apply':
+        _,name,*targets=args[:-1]
+        if name!='default' and not valid_environment(name):raise RuntimeError(usage)
+        targets=packages(targets)
+        STATE.mkdir(parents=True,exist_ok=True)
+        with (STATE/'lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            envs=environment_registry(environment_scope());checkpoint=prepare_provider_checkpoint(envs,name);execution,plan=resolve_provider_plan(envs,name,targets)
+            print(json.dumps({'selection':plan['provider_selection'],'plan':{k:v for k,v in plan.items() if k!='_before'}},indent=2),flush=True)
+            if not sys.stdin.isatty() or input('Apply the reviewed provider and dependency plan? [y/N] ').strip().lower()!='y':
+                raise RuntimeError('Provider installation declined')
+            execute_provider_plan(envs,name,execution,plan,checkpoint=checkpoint,display=False)
+        return
+    if len(args)!=5 or args[0]!='install' or args[-1]!='--apply':raise RuntimeError(usage)
     _,name,virtual,provider,_=args
     if (name!='default' and not valid_environment(name)) or not valid(virtual) or not valid(provider):
         raise RuntimeError('Invalid provider selection')
-    if configured_checkpoint():raise RuntimeError('Checkpoints are enabled; select the provider explicitly in the normal checkpointed install route')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        envs=environment_registry(environment_scope())
+        envs=environment_registry(environment_scope());checkpoint=prepare_provider_checkpoint(envs,name)
         choices=dependency_plan(envs,name,[virtual],refresh=True)
         if choices['status']!='providers' or provider not in {row['package'] for row in choices.get('providers',[])}:
             raise RuntimeError('Selected package is not a verified provider of '+virtual+'; no package mutation started')
         plan=dependency_plan(envs,name,[provider])
         if plan['status']!='compatible' or plan['remove']:raise RuntimeError('Selected provider has no safe execution plan: '+plan['detail'])
         plan['provider_selection']={virtual:provider}
-        print(json.dumps({'selection':plan['provider_selection'],'plan':{k:v for k,v in plan.items() if k!='_before'}},indent=2),flush=True)
-        if name=='default':
-            data=json.loads(MAN.read_text()) if MAN.exists() else {'packages':[],'apps':[]}
-            with primary_transaction(data,'install',[provider],plan=plan):install_repository_primary(data,[provider],refresh=False)
-        else:environment_mutation(envs,name,'install',[provider],refresh=False,plan=plan)
+        execute_provider_plan(envs,name,[provider],plan,checkpoint=checkpoint)
 
 
 def bootstrap_planner(envs,name):
@@ -4058,6 +4214,20 @@ def snapshot_versions(image):
     if not versions: raise RuntimeError('Snapshot package inventory is empty')
     return versions
 
+def snapshot_optional_baseline(image):
+    if not ENV_ID.fullmatch(image):raise RuntimeError('Invalid snapshot image identity')
+    program='set -e; export LC_ALL=C; test ! -e /var/lib/pacman/db.lck; pacman -Dk >&2; printf "OWO_NOEXTRACT\n"; pacman-conf NoExtract; printf "OWO_MISSING\n"; code=0; pacman -Qkq || code=$?; test "$code" -le 1; printf "OWO_STATUS_%s\n" "$code"'
+    raw=call('podman','run','--rm','--pull=never','--network=none','--read-only','--image-volume=ignore',
+             '--security-opt=no-new-privileges','--cap-drop=all','--user','0','--entrypoint','/bin/sh',image,'-ec',program,capture=True)
+    lines=raw.splitlines()
+    if not lines or lines[0]!='OWO_NOEXTRACT' or lines.count('OWO_MISSING')!=1 or lines[-1] not in ('OWO_STATUS_0','OWO_STATUS_1'):
+        raise RuntimeError('Invalid snapshot integrity observation')
+    split=lines.index('OWO_MISSING');patterns=' '.join(lines[1:split]).split();missing=lines[split+1:-1]
+    if (lines[-1]=='OWO_STATUS_0')!= (not missing):raise RuntimeError('Inconsistent snapshot integrity observation')
+    rows=sorted([list(row) for row in documentation_missing_rows('\n'.join(missing))]) if missing else []
+    return PackageIntegrityBaseline(rows,patterns)
+
+
 def stopped_environment(container,ident):
     if environment_id(container)!=ident: raise RuntimeError('Snapshot source container identity changed')
     status=call('podman','container','inspect','--format','{{.State.Status}}',ident,capture=True).strip()
@@ -4180,6 +4350,8 @@ def environment_delete(data,name,yes=False):
     container=entry['container']; ident=entry['container_id']
     if entry['state'] not in ('ready','deleting') or ident is None:
         raise RuntimeError('Pending environment requires manual identity inspection; refusing deletion')
+    unresolved=pending_transactions(data['scope'],ident)
+    if unresolved:raise RuntimeError('Environment has unresolved package transaction(s): '+', '.join(row['id'] for row in unresolved)+'; recover before deletion')
     exists=resource_exists('container',container)
     if exists:
         if environment_id(container)!=ident: raise RuntimeError('Environment container identity changed; refusing deletion')
@@ -4188,7 +4360,9 @@ def environment_delete(data,name,yes=False):
         if entry['state']!='deleting': raise RuntimeError('Registered container missing; refusing to forget its identity automatically')
         if resource_exists('container',ident): raise RuntimeError('Registered container was renamed; refusing deletion')
     confirm_cleanup('Delete environment '+name+' ('+ident+') and its owned launchers? Snapshots and shared home remain intact.',yes)
-    entry['state']='deleting'; save_environments(data)
+    entry['state']='deleting'
+    if 'deletion_free_before' not in entry:entry['deletion_free_before']=storage_free_observation()
+    save_environments(data)
     if exists:
         stopped_environment(container,ident)
         # Exact immutable ID; Podman refuses running containers.
@@ -4200,6 +4374,7 @@ def environment_delete(data,name,yes=False):
     if changed and shutil.which('kbuildsycoca6'):
         sp.run(['kbuildsycoca6','--noincremental'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     print('[OwOffload] Deleted environment '+name+'; snapshots and shared data retained.',flush=True)
+    report_reclaim_delta('env',name,entry.get('deletion_free_before'))
 
 def snapshot_journal_references(scope):
     refs={}
@@ -4227,13 +4402,21 @@ def snapshot_dependents(image):
         if used==image: result.append(ident)
     return result
 
+def resolved_snapshot_reference(record):
+    return (record.get('state')=='complete' or
+            record.get('state')=='failed' and record.get('stage')=='aborted-without-mutation' and
+            record.get('mutation_started') is False and record.get('resolution')=='unchanged-inventory-and-integrity-verified' or
+            record.get('schema')==1 and record.get('resolution')=='legacy-checkpoint-inventory-and-integrity-verified' and
+            isinstance(record.get('legacy_checkpoint_evidence'),dict) and record['legacy_checkpoint_evidence'].get('snapshot')==record.get('snapshot'))
+
+
 def snapshot_delete(data,sid,yes=False,allow_history=False):
     tag=snapshot_tag(sid); entry=data['snapshots'].get(sid)
     if not entry or entry['state'] not in ('ready','deleting') or entry['image_id'] is None:
         raise RuntimeError('Snapshot is missing or incomplete; refusing deletion')
     image=entry['image_id']
     refs=snapshot_journal_references(data['scope']).get(sid,[])
-    if any(r['state']!='complete' for r in refs):
+    if any(not resolved_snapshot_reference(r) for r in refs):
         raise RuntimeError('Snapshot is a recovery point for a failed or pending transaction; retained')
     if refs and not allow_history:
         raise RuntimeError('Snapshot is referenced by completed transactions; pass --history to explicitly retire that recovery point')
@@ -4244,7 +4427,9 @@ def snapshot_delete(data,sid,yes=False,allow_history=False):
     elif entry['state']!='deleting':
         raise RuntimeError('Registered snapshot tag is missing; refusing to forget it automatically')
     confirm_cleanup('Delete snapshot '+sid+' ('+image+')? Any separate .owo bundle is retained.',yes)
-    entry['state']='deleting'; save_snapshots(data)
+    entry['state']='deleting'
+    if 'deletion_free_before' not in entry:entry['deletion_free_before']=storage_free_observation()
+    save_snapshots(data)
     if exists:
         if snapshot_inspect_image(tag)!=image: raise RuntimeError('Snapshot image identity changed during deletion')
         if snapshot_dependents(image): raise RuntimeError('Snapshot gained a dependent container during deletion')
@@ -4253,6 +4438,7 @@ def snapshot_delete(data,sid,yes=False,allow_history=False):
     if resource_exists('image',tag): raise RuntimeError('Snapshot tag removal not verified; registry retained')
     del data['snapshots'][sid]; save_snapshots(data)
     print('[OwOffload] Deleted snapshot '+sid+'; shared layers may remain in use.',flush=True)
+    report_reclaim_delta('snapshot',sid,entry.get('deletion_free_before'))
 
 def retention_candidates(data,keep,refs):
     if type(keep) is not int or not 1<=keep<=1000: raise RuntimeError('Retention must keep 1–1000 successful checkpoints per source container')
@@ -4284,6 +4470,114 @@ def snapshot_retention(data,keep,apply=False,yes=False):
         print('Preview only. Run again with --apply to retire these completed-transaction checkpoints.'); return
     confirm_cleanup('Retire '+str(len(eligible))+' old completed-transaction checkpoints?',yes)
     for sid in eligible: snapshot_delete(data,sid,yes=True,allow_history=True)
+
+def storage_free_observation():
+    try:return shutil.disk_usage(STORE).free
+    except OSError:return None
+
+
+def report_reclaim_delta(action,reference,before):
+    after=storage_free_observation()
+    if type(before) is not int or type(after) is not int:return
+    delta=after-before
+    print('[STORAGE] Observed filesystem available-byte change: '+str(delta)+' (includes concurrent external activity).',flush=True)
+    operation_event(action,'reclamation',reference=reference,available_before=before,available_after=after,observed_delta=delta)
+
+
+def graph_inspect(kind,ident):
+    if kind not in ('container','image') or not ENV_ID.fullmatch(ident):raise RuntimeError('Invalid graph resource identity')
+    args=['podman',kind,'inspect']
+    raw=json.loads(call(*args,ident,capture=True))
+    if not isinstance(raw,list) or len(raw)!=1:raise RuntimeError('Ambiguous graph resource inspection')
+    info=raw[0];actual=info.get('Id','').removeprefix('sha256:')
+    if actual!=ident:raise RuntimeError('Graph resource identity changed')
+    return info
+
+
+def overlay_layer_paths(info,graph):
+    driver=info.get('GraphDriver',{})
+    if driver.get('Name')!='overlay' or not isinstance(driver.get('Data'),dict):
+        raise RuntimeError('Physical reclaim estimate requires a verified overlay graph')
+    data=driver['Data'];upper=data.get('UpperDir');lower=data.get('LowerDir','')
+    if not isinstance(upper,str) or not isinstance(lower,str):raise RuntimeError('Invalid overlay layer identity')
+    paths=[upper,*([value for value in lower.split(':') if value] if lower else [])]
+    for value in paths:
+        path=Path(value)
+        if (not path.is_absolute() or str(path)!=value or path.name!='diff' or not ENV_ID.fullmatch(path.parent.name) or
+                path.parent.parent!=Path(graph)/'overlay'):
+            raise RuntimeError('Overlay layer escaped the verified graph')
+    if len(set(paths))!=len(paths):raise RuntimeError('Duplicate overlay layer path')
+    return upper,set(paths)
+
+
+def graph_layer_inventory(graph):
+    resources={}
+    for kind,args in (('container',['podman','ps','--all','--no-trunc','--format','{{.ID}}']),
+                      ('image',['podman','image','ls','--all','--no-trunc','--format','{{.ID}}'])):
+        for value in call(*args,capture=True).splitlines():
+            ident=value.removeprefix('sha256:')
+            if not ENV_ID.fullmatch(ident):raise RuntimeError('Invalid graph inventory identity')
+            key=(kind,ident)
+            if key in resources:continue
+            info=graph_inspect(kind,ident);upper,layers=overlay_layer_paths(info,graph)
+            resources[key]={'upper':upper,'layers':layers,'info':info}
+    return resources
+
+
+def allocated_overlay_bytes(path):
+    if call('podman','unshare','/usr/bin/readlink','-e','--',path,capture=True).strip()!=path:
+        raise RuntimeError('Overlay layer changed or uses symlinks')
+    row=call('podman','unshare','/usr/bin/du','-s','-x','--block-size=1','--',path,capture=True).rstrip('\n').split('\t')
+    if len(row)!=2 or not row[0].isdigit() or row[1]!=path:raise RuntimeError('Unexpected overlay allocated-size result')
+    return int(row[0])
+
+
+def reclaim_estimate(resources,key,only_upper=False):
+    if key not in resources:raise RuntimeError('Selected resource was not found in the verified graph')
+    item=resources[key];layers={item['upper']} if only_upper else item['layers']
+    shared=set().union(*(other['layers'] for other_key,other in resources.items() if other_key!=key))
+    unique=sorted(layers-shared)
+    allocated=sum(allocated_overlay_bytes(path) for path in unique)
+    return {'unique_overlay_layers':len(unique),'shared_overlay_layers':len(layers&shared),
+            'allocated_unique_layer_bytes':allocated,'estimated_reclaimable_bytes':allocated,
+            'note':'Allocated blocks in exclusively referenced overlay layers. Open files, external hard links, metadata, volumes and concurrent operations can affect the actual free-space change.'}
+
+
+def storage_reclaim_plan(scope,envs,snaps,kind,reference):
+    graph=scope['graph_root'];blockers=[];warnings=[]
+    if kind=='env':
+        if not valid_environment(reference):raise RuntimeError('Select a named managed environment')
+        entry=envs['environments'].get(reference)
+        if not entry or entry['state']!='ready':raise RuntimeError('Environment is missing or incomplete')
+        container=ready_environment(envs,reference);ident=environment_id(container);key=('container',ident)
+        transactions=pending_transactions(scope,ident)
+        if transactions:blockers.append('Unresolved package transactions: '+', '.join(row['id'] for row in transactions))
+        if graph_inspect('container',ident).get('State',{}).get('Running') is not False:blockers.append('Environment must be stopped')
+        warnings.append('Snapshots, shared image layers, volumes and home data remain intact.')
+    elif kind=='snapshot':
+        entry=ready_snapshot(snaps,reference);ident=entry['image_id'];key=('image',ident)
+        refs=snapshot_journal_references(scope).get(reference,[])
+        if any(not resolved_snapshot_reference(row) for row in refs):blockers.append('Pending or failed transaction recovery point')
+        elif refs:warnings.append('Explicit --history authorization is required.')
+        if snapshot_dependents(ident):blockers.append('Snapshot has dependent containers')
+    else:raise RuntimeError('Usage: owo storage reclaim-plan env NAME | snapshot ID')
+    report={'kind':kind,'reference':reference,'identity':ident,'blockers':blockers,'warnings':warnings,'eligible':not blockers,
+            'reclamation_scope':'managed graph filesystem; a preallocated backing image does not automatically shrink'}
+    try:
+        with progress('Inspect shared and exclusive overlay layers'):
+            resources=graph_layer_inventory(graph)
+            if kind=='snapshot' and key in resources:
+                tags=resources[key]['info'].get('RepoTags') or []
+                if set(tags)!={snapshot_tag(reference)}:
+                    report.update(estimated_reclaimable_bytes=0,note='Image has additional tags or tag inventory changed; removing this tag alone may retain all layers.')
+                    return report
+            report.update(reclaim_estimate(resources,key,only_upper=kind=='env'))
+        if kind=='env' and environment_id(container)!=ident:raise RuntimeError('Environment identity changed during layer accounting')
+        if kind=='snapshot' and snapshot_inspect_image(snapshot_tag(reference))!=ident:raise RuntimeError('Snapshot identity changed during layer accounting')
+    except (RuntimeError,OSError,sp.CalledProcessError,ValueError,KeyError) as error:
+        report.update(estimated_reclaimable_bytes=None,estimate_error=concise_error(error))
+    return report
+
 
 def storage_capacity_report(required):
     if type(required) is not int or required<0:raise RuntimeError('Invalid capacity estimate')
@@ -4339,7 +4633,14 @@ def storage_accounting(scope,envs,snaps):
     except (RuntimeError,OSError,sp.CalledProcessError) as exc:print('[WARN] Image capacity details unavailable: '+concise_error(exc),file=sys.stderr)
 
 def storage_command(args):
-    usage='Usage: owo storage | grow GiB [--apply] | forecast GiB'
+    usage='Usage: owo storage | grow GiB [--apply] | forecast GiB | reclaim-plan env NAME | reclaim-plan snapshot ID'
+    if len(args)==3 and args[0]=='reclaim-plan' and args[1] in ('env','snapshot'):
+        STATE.mkdir(parents=True,exist_ok=True)
+        with (STATE/'lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            scope=environment_scope();envs=environment_registry(scope);snaps=snapshot_registry(scope)
+            print(json.dumps(storage_reclaim_plan(scope,envs,snaps,args[1],args[2]),indent=2))
+        return
     if len(args)==2 and args[0]=='forecast' and args[1].isdigit() and 1<=int(args[1])<=4096:
         environment_scope();print(json.dumps(storage_capacity_report(int(args[1])*GIB),indent=2));return
     if args and (len(args) not in (2,3) or args[0]!='grow' or not re.fullmatch(r'[0-9]{1,4}',args[1]) or not 1<=int(args[1])<=4096 or (len(args)==3 and args[2]!='--apply')):
@@ -5010,7 +5311,7 @@ def check_manager_update(channel):
 
 # Logs are local, bounded and deliberately omit command output, environment and arbitrary arguments.
 LOG_LIMIT=4*1024**2
-LOG_ACTIONS={'transaction','place','bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
+LOG_ACTIONS={'repair','transaction','place','bundle','snapshot','env','flatpak','install','remove','uninstall','build','import','unimport','update','setup','self-update','sync-exports','export','autoremove','restore','host-track','host-forget','doctor','config','-S','-R','-Syu'}
 
 def operation_event(action,event,**details):
     try:
@@ -5296,6 +5597,12 @@ def gpu_nvidia_runtime_bridge(host,ident):
                 if resolved.parent!=path or not gpu_trusted_runtime_path(resolved):unsafe=True;break
                 info=resolved.stat()
                 if not stat.S_ISREG(info.st_mode):unsafe=True;break
+                stem=file.name.split('.so',1)[0]
+                version_file=path/(stem+'.so.'+version)
+                canonical=version_file.resolve(strict=True)
+                if canonical.parent!=path or not gpu_trusted_runtime_path(canonical):unsafe=True;break
+                version_info=canonical.stat()
+                if (info.st_dev,info.st_ino)!=(version_info.st_dev,version_info.st_ino):unsafe=True;break
                 names.append(file.name);expected.append(f'{info.st_dev}:{info.st_ino}:{info.st_size}')
             if unsafe:continue
             cuda=(path/'libcuda.so.1').stat();versioned=(path/('libcuda.so.'+version)).stat()
@@ -5303,7 +5610,7 @@ def gpu_nvidia_runtime_bridge(host,ident):
             for exposed in (str(Path('/run/host')/path.relative_to('/')),str(path)):
                 probe=gpu_run_probe(['podman','exec',ident,'stat','-Lc','%d:%i:%s','--',*[exposed+'/'+name for name in names]])
                 if probe['status']=='passed' and probe.get('stdout','').splitlines()==expected:
-                    return {'status':'verified-visible','host_path':str(path),'container_path':exposed,'driver_version':version,'library_count':len(names)}
+                    return {'status':'verified-visible','host_path':str(path),'container_path':exposed,'driver_version':version,'library_count':len(names),'capability_libraries':{'cuda':'libcuda.so.1' in names,'nvenc':'libnvidia-encode.so.1' in names,'nvdec':'libnvcuvid.so.1' in names}}
         except (OSError,ValueError):continue
     return unavailable
 
@@ -5336,6 +5643,26 @@ def gpu_capability_command(capability):
     raise RuntimeError('Unknown GPU capability: '+capability)
 
 
+def gpu_probe_diagnostics(name,capability,result):
+    if result.get('status')=='passed':return result
+    evidence=(result.get('stderr') or '')+'\n'+(result.get('stdout') or '')
+    required=[]
+    if result.get('returncode')==127 or re.search(r'(?:executable file .* not found|command not found)',evidence,re.I):
+        required={'cuda':['python'],'rocm':['python'],'vulkan':['python','gcc','glslang','vulkan-headers','vulkan-icd-loader'],
+                  'vulkan-graphics':['vulkan-tools'],'nvenc':['ffmpeg'],'nvdec':['ffmpeg']}.get(capability,[])
+    elif capability=='rocm' and re.search(r"No module named ['\"]torch['\"]",evidence):required=['python-pytorch-opt-rocm']
+    elif capability=='vulkan' and ('vulkan/vulkan.h' in evidence or 'glslangValidator' in evidence):
+        required=['vulkan-headers','glslang','vulkan-icd-loader','gcc']
+    if required:
+        command='owo install --primary ' if name=='default' else 'owo env install '+name+' '
+        return {**result,'status':'blocked','failure_category':'probe-prerequisite','required_managed_packages':required,
+                'guidance':'Review dependency and storage capacity before installing the missing probe prerequisites: '+command+' '.join(required)}
+    if capability in ('cuda','nvenc','nvdec') and re.search(r'(?:libcuda\.so|libnvidia-encode\.so|libnvcuvid\.so)',evidence,re.I) and re.search(r'(?:not found|cannot open|cannot load|not load)',evidence,re.I):
+        return {**result,'status':'blocked','failure_category':'runtime-library-missing',
+                'guidance':'Inspect the verified host driver library inventory and use only compatible driver-version runtime components.'}
+    return result
+
+
 def gpu_environment_report(envs,name,capabilities,host=None):
     if not capabilities or len(set(capabilities))!=len(capabilities) or any(x not in GPU_CAPABILITIES for x in capabilities):
         raise RuntimeError('Choose supported GPU capabilities: '+', '.join(GPU_CAPABILITIES))
@@ -5346,12 +5673,12 @@ def gpu_environment_report(envs,name,capabilities,host=None):
     tests={}
     for capability in capabilities:
         if capability in ('cuda','nvenc','nvdec') and not host['nvidia']['kernel_module_compatible']:
-            tests[capability]={'status':'blocked','detail':'NVIDIA kernel module missing or mismatched for '+host['kernel']};continue
+            tests[capability]={'status':'blocked','failure_category':'kernel-driver-unavailable','detail':'NVIDIA kernel module missing or mismatched for '+host['kernel']};continue
         if capability=='rocm' and not any(row['vendor']=='0x1002' and row['driver']=='amdgpu' for row in host['devices']):
             tests[capability]={'status':'blocked','detail':'No AMD GPU with active amdgpu driver observed'};continue
         extra=[]
         if capability in ('cuda','nvenc','nvdec') and bridge['status']=='verified-visible':extra=['--env','LD_LIBRARY_PATH='+bridge['container_path']]
-        tests[capability]=gpu_run_probe(['podman','exec','--env','LC_ALL=C',*extra,ident,*gpu_capability_command(capability)],timeout=60)
+        tests[capability]=gpu_probe_diagnostics(name,capability,gpu_run_probe(['podman','exec','--env','LC_ALL=C',*extra,ident,*gpu_capability_command(capability)],timeout=60))
     visibility=gpu_run_probe(['podman','exec','--env','LC_ALL=C',ident,'/bin/sh','-c',
         'for p in /dev/dri/renderD* /dev/kfd /dev/nvidia*; do if test -c "$p"; then ls -l "$p"; fi; done; command -v nvidia-smi || true; if command -v ldconfig >/dev/null 2>&1; then ldconfig -p | grep -E "libcuda.so|libnvidia-encode.so|libnvcuvid.so|libhsa-runtime64.so|libvulkan.so" || true; fi'])
     if environment_id(container)!=ident:raise RuntimeError('Environment identity changed during GPU checks')
@@ -5386,7 +5713,7 @@ def gpu_save_report(name,report):
         finally:os.close(fd)
 
 
-ROOT_GPU_ARTIFACT_INSPECT='#!/usr/bin/python3\n"""Read-only inspection of an existing approved NVIDIA compute runtime."""\nimport hashlib\nimport json\nimport os\nimport re\nimport stat\nimport subprocess\nimport sys\nfrom pathlib import Path\n\n\ndef secure(path,root,owner,regular=False):\n    resolved=Path(path).resolve(strict=True)\n    if resolved!=root and root not in resolved.parents:raise ValueError(\'Runtime artifact escapes its approved directory\')\n    for item in (resolved,*resolved.parents):\n        info=item.stat()\n        if item==resolved and regular:\n            if not stat.S_ISREG(info.st_mode):raise ValueError(\'Runtime artifact is not regular\')\n        elif not stat.S_ISDIR(info.st_mode):raise ValueError(\'Unsafe runtime directory\')\n        if info.st_uid!=owner or info.st_mode&0o022:raise ValueError(\'Runtime path is not protected by its trusted owner\')\n        if item==root:break\n    return resolved\n\n\ndef digest(path):\n    before=path.stat()\n    with path.open(\'rb\') as stream:value=hashlib.file_digest(stream,\'sha256\').hexdigest()\n    after=path.stat()\n    if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):\n        raise ValueError(\'Runtime file changed during verification\')\n    return value\n\n\ndef module_info(path):\n    program=Path(\'/usr/bin/modinfo\').resolve(strict=True)\n    for item in (program,*program.parents):\n        info=item.stat()\n        if info.st_uid!=0 or info.st_mode&0o022:raise ValueError(\'Unsafe modinfo executable\')\n    return {field:subprocess.run([str(program),\'-F\',field,str(path)],check=True,capture_output=True,text=True,timeout=30).stdout.strip()\n            for field in (\'vermagic\',\'version\')}\n\n\ndef inspect_runtime(runtime=Path(\'/home/.nvidia-runtime\'),kernel=None,owner=0,probe=module_info):\n    runtime=Path(runtime)\n    if runtime.resolve(strict=True)!=runtime:raise ValueError(\'Runtime root is symlinked\')\n    secure(runtime,runtime,owner)\n    if owner==0:\n        for parent in runtime.parents:\n            info=parent.stat()\n            if info.st_uid!=0 or info.st_mode&0o022:raise ValueError(\'Runtime parent directory is unsafe\')\n    kernel=os.uname().release if kernel is None else kernel\n    if not re.fullmatch(r\'[A-Za-z0-9_.+-]{1,160}\',kernel):raise ValueError(\'Invalid kernel release\')\n    candidate=runtime/\'candidates\'/kernel/\'rethunk\'\n    if os.path.lexists(candidate/\'approved\'):\n        if candidate.resolve(strict=True)!=candidate:raise ValueError(\'Approved runtime candidate is symlinked\')\n        secure(candidate,runtime,owner)\n        secure(candidate/\'approved\',candidate,owner,regular=True)\n        selected=candidate;manifests=(\'SHA256SUMS\',\'LOADER.sha256\');approval=\'kernel-specific-approved-candidate\'\n    else:\n        recorded=secure(runtime/\'kernel-version\',runtime,owner,regular=True)\n        if recorded.read_text().strip()!=kernel:raise ValueError(\'No approved runtime artifact for the current kernel\')\n        selected=runtime;manifests=(\'runtime.sha256\',);approval=\'original-kernel-runtime\'\n    files={};manifest_digests={}\n    for name in manifests:\n        manifest=secure(selected/name,selected,owner,regular=True)\n        if manifest.stat().st_size>1024*1024:raise ValueError(\'Runtime manifest exceeds inspection limit\')\n        manifest_digests[name]=digest(manifest)\n        for line in manifest.read_text().splitlines():\n            match=re.fullmatch(r\'([a-f0-9]{64}) [ *](.+)\',line)\n            if not match:raise ValueError(\'Invalid runtime SHA-256 entry\')\n            expected,relative=match.groups();parts=Path(relative).parts\n            if not parts or Path(relative).is_absolute() or \'..\' in parts or any(not c.isprintable() for c in relative):\n                raise ValueError(\'Unsafe runtime manifest path\')\n            path=secure(selected/relative,selected,owner,regular=True)\n            if digest(path)!=expected:raise ValueError(\'Runtime SHA-256 mismatch: \'+relative)\n            files[relative]={\'sha256\':expected,\'resolved\':str(path)}\n        if digest(manifest)!=manifest_digests[name]:raise ValueError(\'Runtime integrity manifest changed during inspection\')\n    modules={}\n    for relative,info in files.items():\n        match=re.fullmatch(r\'(nvidia(?:-uvm|_uvm)?)\\.ko(?:\\.(?:zst|xz|gz))?\',Path(relative).name)\n        if not match:continue\n        key=match.group(1).replace(\'_\',\'-\')\n        if key in modules:raise ValueError(\'Ambiguous NVIDIA kernel module\')\n        metadata=probe(Path(info[\'resolved\']));magic=metadata.get(\'vermagic\',\'\').split()\n        if not magic or magic[0]!=kernel:raise ValueError(\'Module vermagic differs from the running kernel\')\n        modules[key]={**metadata,\'sha256\':info[\'sha256\'],\'path\':info[\'resolved\']}\n    if set(modules)!={\'nvidia\',\'nvidia-uvm\'} or not modules[\'nvidia\'][\'version\'] or modules[\'nvidia\'][\'version\']!=modules[\'nvidia-uvm\'][\'version\']:\n        raise ValueError(\'Missing or inconsistent approved NVIDIA kernel modules\')\n    return {\'status\':\'verified\',\'kernel\':kernel,\'selection\':approval,\'runtime\':str(runtime),\'candidate\':str(selected),\n            \'manifest_sha256\':manifest_digests,\'verified_files\':len(files),\'modules\':modules,\n            \'provenance\':\'Existing root-owned approval and integrity manifests; publisher authenticity is independently unverified.\'}\n\n\nif __name__==\'__main__\':\n    try:\n        if os.geteuid()!=0 or len(sys.argv)!=1:raise ValueError(\'Run through OwO sudo artifact inspection\')\n        print(json.dumps(inspect_runtime(),indent=2))\n    except (ValueError,OSError,KeyError,subprocess.SubprocessError) as exc:\n        print(\'NVIDIA artifact verification failed: \'+str(exc)[:800],file=sys.stderr);sys.exit(1)\n'
+ROOT_GPU_ARTIFACT_INSPECT='#!/usr/bin/python3\n"""Inspect approved NVIDIA artifacts and journal explicitly delegated maintenance."""\nimport hashlib\nimport fcntl\nimport secrets\nimport tempfile\nimport time\nimport json\nimport os\nimport re\nimport stat\nimport subprocess\nimport sys\nfrom pathlib import Path\n\n\ndef secure(path,root,owner,regular=False):\n    resolved=Path(path).resolve(strict=True)\n    if resolved!=root and root not in resolved.parents:raise ValueError(\'Runtime artifact escapes its approved directory\')\n    for item in (resolved,*resolved.parents):\n        info=item.stat()\n        if item==resolved and regular:\n            if not stat.S_ISREG(info.st_mode):raise ValueError(\'Runtime artifact is not regular\')\n        elif not stat.S_ISDIR(info.st_mode):raise ValueError(\'Unsafe runtime directory\')\n        if info.st_uid!=owner or info.st_mode&0o022:raise ValueError(\'Runtime path is not protected by its trusted owner\')\n        if item==root:break\n    return resolved\n\n\ndef digest(path):\n    before=path.stat()\n    with path.open(\'rb\') as stream:value=hashlib.file_digest(stream,\'sha256\').hexdigest()\n    after=path.stat()\n    if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):\n        raise ValueError(\'Runtime file changed during verification\')\n    return value\n\n\ndef module_info(path):\n    entry=Path(\'/usr/bin/modinfo\');program=entry.resolve(strict=True)\n    if entry.lstat().st_uid!=0:raise ValueError(\'Unsafe modinfo entry point\')\n    for item in (program,*program.parents,*entry.parents):\n        info=item.stat()\n        if info.st_uid!=0 or info.st_mode&0o022:raise ValueError(\'Unsafe modinfo executable\')\n    return {field:subprocess.run([str(entry),\'-F\',field,str(path)],check=True,capture_output=True,text=True,timeout=30).stdout.strip()\n            for field in (\'vermagic\',\'version\')}\n\n\ndef inspect_runtime(runtime=Path(\'/home/.nvidia-runtime\'),kernel=None,owner=0,probe=module_info):\n    runtime=Path(runtime)\n    if runtime.resolve(strict=True)!=runtime:raise ValueError(\'Runtime root is symlinked\')\n    secure(runtime,runtime,owner)\n    if owner==0:\n        for parent in runtime.parents:\n            info=parent.stat()\n            if info.st_uid!=0 or info.st_mode&0o022:raise ValueError(\'Runtime parent directory is unsafe\')\n    kernel=os.uname().release if kernel is None else kernel\n    if not re.fullmatch(r\'[A-Za-z0-9_.+-]{1,160}\',kernel):raise ValueError(\'Invalid kernel release\')\n    candidate=runtime/\'candidates\'/kernel/\'rethunk\'\n    if os.path.lexists(candidate/\'approved\'):\n        if candidate.resolve(strict=True)!=candidate:raise ValueError(\'Approved runtime candidate is symlinked\')\n        secure(candidate,runtime,owner)\n        secure(candidate/\'approved\',candidate,owner,regular=True)\n        selected=candidate;manifests=(\'SHA256SUMS\',\'LOADER.sha256\');approval=\'kernel-specific-approved-candidate\'\n    else:\n        recorded=secure(runtime/\'kernel-version\',runtime,owner,regular=True)\n        if recorded.read_text().strip()!=kernel:raise ValueError(\'No approved runtime artifact for the current kernel\')\n        selected=runtime;manifests=(\'runtime.sha256\',);approval=\'original-kernel-runtime\'\n    files={};manifest_digests={}\n    for name in manifests:\n        manifest=secure(selected/name,selected,owner,regular=True)\n        if manifest.stat().st_size>1024*1024:raise ValueError(\'Runtime manifest exceeds inspection limit\')\n        manifest_digests[name]=digest(manifest)\n        for line in manifest.read_text().splitlines():\n            match=re.fullmatch(r\'([a-f0-9]{64}) [ *](.+)\',line)\n            if not match:raise ValueError(\'Invalid runtime SHA-256 entry\')\n            expected,relative=match.groups();parts=Path(relative).parts\n            if not parts or Path(relative).is_absolute() or \'..\' in parts or any(not c.isprintable() for c in relative):\n                raise ValueError(\'Unsafe runtime manifest path\')\n            path=secure(selected/relative,selected,owner,regular=True)\n            if digest(path)!=expected:raise ValueError(\'Runtime SHA-256 mismatch: \'+relative)\n            files[relative]={\'sha256\':expected,\'resolved\':str(path)}\n        if digest(manifest)!=manifest_digests[name]:raise ValueError(\'Runtime integrity manifest changed during inspection\')\n    modules={}\n    for relative,info in files.items():\n        match=re.fullmatch(r\'(nvidia(?:-uvm|_uvm)?)\\.ko(?:\\.(?:zst|xz|gz))?\',Path(relative).name)\n        if not match:continue\n        key=match.group(1).replace(\'_\',\'-\')\n        if key in modules:raise ValueError(\'Ambiguous NVIDIA kernel module\')\n        metadata=probe(Path(info[\'resolved\']));magic=metadata.get(\'vermagic\',\'\').split()\n        if not magic or magic[0]!=kernel:raise ValueError(\'Module vermagic differs from the running kernel\')\n        modules[key]={**metadata,\'sha256\':info[\'sha256\'],\'path\':info[\'resolved\']}\n    if set(modules)!={\'nvidia\',\'nvidia-uvm\'} or not modules[\'nvidia\'][\'version\'] or modules[\'nvidia\'][\'version\']!=modules[\'nvidia-uvm\'][\'version\']:\n        raise ValueError(\'Missing or inconsistent approved NVIDIA kernel modules\')\n    return {\'status\':\'verified\',\'kernel\':kernel,\'selection\':approval,\'runtime\':str(runtime),\'candidate\':str(selected),\n            \'manifest_sha256\':manifest_digests,\'verified_files\':len(files),\'modules\':modules,\n            \'provenance\':\'Existing root-owned approval and integrity manifests; publisher authenticity is independently unverified.\'}\n\n\nMAINTENANCE_INPUTS=(\'maintain.sh\',\'SHA256SUMS\',\'source.tar.gz\',\'rethunk.patch\',\'boot-select.sh\',\'loader.template\',\'cuda-test.py\')\nMAINTENANCE_STATE=Path(\'/home/.owo-gpu-state\')\nMAINTENANCE_UNIT=Path(\'/etc/systemd/system/nvidia-auto.service\')\n\n\ndef trusted_program(path):\n    path=Path(path)\n    resolved=secure(path,Path(\'/usr/bin\'),0,regular=True)\n    for parent in resolved.parents:\n        info=parent.stat()\n        if info.st_uid!=0 or info.st_mode&0o022:raise ValueError(\'Unsafe system program parent\')\n    return str(resolved)\n\n\ndef service_properties(unit):\n    result=subprocess.run([trusted_program(\'/usr/bin/systemctl\'),\'show\',unit,\n                           \'-p\',\'Id,LoadState,ActiveState,SubState,Result,FragmentPath,DropInPaths,ExecStart,User,Group,Type,NeedDaemonReload,ExecCondition,ExecStartPre,ExecStartPost,ExecStop,ExecStopPost,EnvironmentFiles\'],\n                          check=True,capture_output=True,text=True,timeout=30)\n    return dict(line.split(\'=\',1) for line in result.stdout.splitlines() if \'=\' in line)\n\n\ndef inspect_maintenance(runtime=Path(\'/home/.nvidia-runtime\'),unit=MAINTENANCE_UNIT,owner=0,service_probe=service_properties):\n    runtime=Path(runtime);unit=Path(unit);auto=runtime/\'auto\'\n    if runtime.resolve(strict=True)!=runtime or auto.resolve(strict=True)!=auto or unit.resolve(strict=True)!=unit:\n        raise ValueError(\'Symlinked NVIDIA maintenance path\')\n    secure(auto,runtime,owner);secure(unit,unit.parent,owner,regular=True)\n    if owner==0:\n        for directory in (*runtime.parents,*unit.parents):\n            info=directory.stat()\n            if info.st_uid!=owner or info.st_mode&0o022:raise ValueError(\'Unsafe maintenance parent directory\')\n    files={}\n    for name in MAINTENANCE_INPUTS:\n        path=secure(auto/name,auto,owner,regular=True)\n        if path!=auto/name or path.stat().st_size>(1024**3 if name==\'source.tar.gz\' else 1024**2):\n            raise ValueError(\'Unsafe NVIDIA maintenance input: \'+name)\n        files[name]=digest(path)\n    manifest=auto/\'SHA256SUMS\';declared={}\n    for line in manifest.read_text().splitlines():\n        match=re.fullmatch(r\'([a-f0-9]{64}) [ *](source\\.tar\\.gz|rethunk\\.patch)\',line)\n        if not match or match[2] in declared:raise ValueError(\'Invalid maintenance source integrity manifest\')\n        declared[match[2]]=match[1]\n    if set(declared)!={\'source.tar.gz\',\'rethunk.patch\'} or any(files[name]!=expected for name,expected in declared.items()):\n        raise ValueError(\'NVIDIA maintenance source integrity mismatch\')\n    if digest(manifest)!=files[\'SHA256SUMS\']:raise ValueError(\'Maintenance source manifest changed\')\n    service=service_probe(\'nvidia-auto.service\')\n    executable=str(auto/\'maintain.sh\')\n    command=service.get(\'ExecStart\',\'\')\n    if (service.get(\'Id\')!=\'nvidia-auto.service\' or service.get(\'LoadState\')!=\'loaded\' or service.get(\'Type\')!=\'oneshot\' or\n            service.get(\'FragmentPath\')!=str(unit) or service.get(\'NeedDaemonReload\')==\'yes\' or\n            any(service.get(field) for field in (\'DropInPaths\',\'ExecCondition\',\'ExecStartPre\',\'ExecStartPost\',\'ExecStop\',\'ExecStopPost\',\'EnvironmentFiles\')) or service.get(\'User\') not in (\'\',\'root\',None) or\n            service.get(\'Group\') not in (\'\',\'root\',None) or \'path=\'+executable+\' ;\' not in command or\n            \'argv[]=\'+executable+\' ;\' not in command or command.count(\'path=\')!=1):\n        raise ValueError(\'Existing maintenance service differs from the supported root-owned definition\')\n    identity={\'runtime\':str(runtime),\'unit\':str(unit),\'unit_sha256\':digest(unit),\'inputs_sha256\':files,\n              \'provenance\':\'Existing administrator-owned source manifest and service. Publisher authenticity is independently unverified.\'}\n    fingerprint=hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(\',\',\':\')).encode()).hexdigest()\n    return {\'identity\':identity,\'fingerprint\':fingerprint,\'service\':service,\'kernel\':os.uname().release}\n\n\ndef state_directory(path,owner=0,create=False):\n    path=Path(path)\n    if create:path.mkdir(mode=0o700,exist_ok=True)\n    if not os.path.lexists(path):return None\n    if path.resolve(strict=True)!=path or not path.is_dir():raise ValueError(\'Unsafe GPU maintenance state directory\')\n    info=path.stat()\n    if info.st_uid!=owner or stat.S_IMODE(info.st_mode)!=0o700:raise ValueError(\'GPU maintenance state is not owner-protected\')\n    parent=path.parent.stat()\n    if parent.st_uid!=owner or parent.st_mode&0o022:raise ValueError(\'Unsafe GPU maintenance state parent\')\n    return path\n\n\ndef read_state(path,owner=0):\n    if not os.path.lexists(path):return None\n    path=Path(path);info=path.lstat()\n    if not stat.S_ISREG(info.st_mode) or info.st_uid!=owner or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size>1024**2:\n        raise ValueError(\'Unsafe GPU maintenance journal\')\n    data=json.loads(path.read_text())\n    if not isinstance(data,dict) or data.get(\'schema\')!=1:raise ValueError(\'Invalid GPU maintenance journal\')\n    return data\n\n\ndef publish_state(path,record,owner=0,replace=False):\n    path=Path(path);state_directory(path.parent,owner)\n    if replace:read_state(path,owner)\n    fd,temp=tempfile.mkstemp(prefix=\'.gpu-\',dir=path.parent)\n    try:\n        with os.fdopen(fd,\'w\') as stream:\n            os.fchmod(stream.fileno(),0o600);json.dump(record,stream,sort_keys=True);stream.write(\'\\n\');stream.flush();os.fsync(stream.fileno())\n        if replace:os.replace(temp,path)\n        else:os.link(temp,path,follow_symlinks=False)\n        directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)\n        try:os.fsync(directory)\n        finally:os.close(directory)\n    finally:\n        if os.path.lexists(temp):os.unlink(temp)\n\n\ndef maintenance_approval(plan,state=MAINTENANCE_STATE,owner=0,create=False):\n    fingerprint=plan[\'fingerprint\']\n    if not re.fullmatch(r\'[a-f0-9]{64}\',fingerprint):raise ValueError(\'Invalid maintenance fingerprint\')\n    directory=state_directory(state,owner,create)\n    if directory is None:return None\n    path=directory/(\'approval-\'+fingerprint+\'.json\')\n    record=read_state(path,owner)\n    if record:\n        if record.get(\'fingerprint\')!=fingerprint or record.get(\'identity\')!=plan[\'identity\']:\n            raise ValueError(\'Maintenance approval differs from current inspected inputs\')\n        return record\n    if not create:return None\n    record={\'schema\':1,\'fingerprint\':fingerprint,\'identity\':plan[\'identity\'],\'approved_at\':time.strftime(\'%Y-%m-%dT%H:%M:%SZ\',time.gmtime())}\n    publish_state(path,record,owner)\n    return record\n\n\ndef maintenance_candidate(plan):\n    runtime=Path(plan[\'identity\'][\'runtime\']);kernel=plan[\'kernel\']\n    if not re.fullmatch(r\'[A-Za-z0-9_.+-]{1,160}\',kernel):raise ValueError(\'Invalid current kernel\')\n    directory=runtime/\'candidates\'/kernel;candidate=directory/\'rethunk\'\n    if os.path.lexists(directory/\'trial-attempted\'):return {\'status\':\'quarantined\',\'path\':str(candidate)}\n    if os.path.lexists(candidate/\'approved\'):\n        try:return {\'status\':\'verified\',\'artifact\':inspect_runtime(runtime,kernel)}\n        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:return {\'status\':\'invalid-approved\',\'detail\':str(exc)[:600],\'path\':str(candidate)}\n    if os.path.lexists(candidate):\n        if candidate.resolve(strict=True)!=candidate:raise ValueError(\'Unsafe unapproved candidate path\')\n        secure(candidate,runtime,0)\n        return {\'status\':\'unapproved-retained\',\'path\':str(candidate)}\n    recorded=runtime/\'kernel-version\'\n    if os.path.lexists(recorded) and secure(recorded,runtime,0,regular=True).read_text().strip()==kernel:\n        try:return {\'status\':\'verified\',\'artifact\':inspect_runtime(runtime,kernel)}\n        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:return {\'status\':\'invalid-approved\',\'detail\':str(exc)[:600],\'path\':str(runtime)}\n    return {\'status\':\'missing\',\'path\':str(candidate)}\n\n\ndef maintenance_status(plan,state=MAINTENANCE_STATE,owner=0,candidate_probe=maintenance_candidate):\n    directory=state_directory(state,owner)\n    last=read_state(directory/\'current.json\',owner) if directory else None\n    return {**plan,\'approval\':maintenance_approval(plan,state,owner),\'last_request\':last,\'candidate\':candidate_probe(plan),\n            \'logs\':\'journalctl -u nvidia-auto.service -u nvidia-compute.service\'}\n\n\ndef require_update_idle():\n    if os.path.lexists(\'/run/rauc/active-timers\'):raise ValueError(\'SteamOS update timer recovery is pending\')\n    result=subprocess.run([trusted_program(\'/usr/bin/busctl\'),\'--system\',\'--no-pager\',\'get-property\',\n                           \'de.pengutronix.rauc\',\'/\',\'de.pengutronix.rauc.Installer\',\'Operation\'],\n                          capture_output=True,timeout=15,check=True)\n    if not re.fullmatch(rb\'\\s*s\\s+"idle"\\s*\',result.stdout):raise ValueError(\'SteamOS update operation is not idle\')\n\n\ndef start_service():\n    require_update_idle()\n    if Path(\'/sys/module/nvidia\').exists() or Path(\'/sys/module/nouveau\').exists():\n        raise ValueError(\'A GPU kernel driver is already loaded; refusing replacement while workloads may be active\')\n    subprocess.run([trusted_program(\'/usr/bin/systemctl\'),\'start\',\'--no-block\',\'nvidia-auto.service\'],\n                   stdin=subprocess.DEVNULL,check=True,timeout=30)\n\n\ndef request_maintenance(plan,state=MAINTENANCE_STATE,owner=0,candidate_probe=maintenance_candidate,start=start_service):\n    directory=state_directory(state,owner)\n    if directory is None or not maintenance_approval(plan,state,owner):raise ValueError(\'Current maintenance inputs require explicit approval\')\n    lock=os.open(directory/\'lock\',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)\n    try:\n        info=os.fstat(lock)\n        if not stat.S_ISREG(info.st_mode) or info.st_uid!=owner or info.st_nlink!=1 or stat.S_IMODE(info.st_mode)!=0o600:\n            raise ValueError(\'Unsafe GPU maintenance lock\')\n        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)\n        status=maintenance_status(plan,state,owner,candidate_probe)\n        candidate=status[\'candidate\'][\'status\']\n        if candidate==\'verified\':raise ValueError(\'Current kernel already has an approved candidate; use GPU runtime recovery\')\n        if candidate in (\'quarantined\',\'invalid-approved\'):raise ValueError(\'Candidate requires administrator review; automatic rebuild refused\')\n        if status[\'service\'].get(\'ActiveState\') in (\'active\',\'activating\',\'reloading\'):return {**status,\'request\':\'already-running\'}\n        last=status[\'last_request\']\n        if last and last.get(\'kernel\')==plan[\'kernel\'] and last.get(\'fingerprint\')==plan[\'fingerprint\'] and last.get(\'phase\') in (\'requested\',\'submitted\'):\n            record=dict(last);record[\'attempts\']=record.get(\'attempts\',1)+1;record[\'phase\']=\'requested\'\n        else:\n            record={\'schema\':1,\'id\':secrets.token_hex(16),\'kernel\':plan[\'kernel\'],\'fingerprint\':plan[\'fingerprint\'],\n                    \'phase\':\'requested\',\'attempts\':1,\'created\':time.strftime(\'%Y-%m-%dT%H:%M:%SZ\',time.gmtime())}\n        if not re.fullmatch(r\'[a-f0-9]{32}\',record[\'id\']):raise ValueError(\'Invalid maintenance transaction ID\')\n        journal=directory/(\'run-\'+record[\'id\']+\'.json\')\n        publish_state(journal,record,owner,replace=journal.exists())\n        publish_state(directory/\'current.json\',record,owner,replace=(directory/\'current.json\').exists())\n        start()\n        record[\'phase\']=\'submitted\';publish_state(journal,record,owner,replace=True)\n        publish_state(directory/\'current.json\',record,owner,replace=True)\n        return {**status,\'last_request\':record,\'request\':\'submitted\'}\n    finally:os.close(lock)\n\n\nif __name__==\'__main__\':\n    try:\n        if os.geteuid()!=0:raise ValueError(\'Run through OwO sudo artifact inspection\')\n        args=sys.argv[1:]\n        if not args:result=inspect_runtime()\n        elif args in ([\'maintenance-plan\'],[\'maintenance-status\']):\n            result=maintenance_status(inspect_maintenance())\n        elif len(args)==2 and args[0] in (\'maintenance-approve\',\'maintenance-run\'):\n            plan=inspect_maintenance()\n            if plan[\'fingerprint\']!=args[1]:raise ValueError(\'NVIDIA maintenance inputs changed after review\')\n            if args[0]==\'maintenance-approve\':result={\'approval\':maintenance_approval(plan,create=True),\'fingerprint\':plan[\'fingerprint\']}\n            else:result=request_maintenance(plan)\n        else:raise ValueError(\'Unknown NVIDIA artifact operation\')\n        print(json.dumps(result,indent=2))\n    except (ValueError,OSError,KeyError,subprocess.SubprocessError) as exc:\n        print(\'NVIDIA artifact operation failed: \'+str(exc)[:800],file=sys.stderr);sys.exit(1)\n'
 
 
 def gpu_inspect_artifacts(persist=True):
@@ -5395,6 +5722,71 @@ def gpu_inspect_artifacts(persist=True):
     if result.get('status')!='verified' or result.get('kernel')!=os.uname().release:raise RuntimeError('Current NVIDIA kernel artifact was not verified')
     if persist:atomic_bytes(STATE/'gpu-driver-artifacts.json',(json.dumps(result,indent=2)+'\n').encode())
     return result
+
+
+def gpu_profile_evidence(profiles,boot=None):
+    if not isinstance(profiles,dict):raise RuntimeError('Invalid GPU profiles')
+    kernel=os.uname().release;boot=gpu_read_value('/proc/sys/kernel/random/boot_id') if boot is None else boot
+    summary={}
+    for name,profile in profiles.items():
+        last=gpu_saved_report(name)
+        current=bool(last and boot and last.get('host',{}).get('boot_id')==boot and
+                     last.get('host',{}).get('kernel')==kernel and last.get('container_id')==profile.get('container_id') and last.get('ready') and
+                     all(last.get('capabilities',{}).get(cap,{}).get('status')=='passed' for cap in profile.get('capabilities',[])))
+        summary[name]={'current_kernel':kernel,'profile':profile,'last_verified_kernel':last.get('host',{}).get('kernel') if last else None,
+                       'last_evidence_matches_boot_and_profile':current,'requires_functional_recheck':True}
+    return summary
+
+
+def gpu_maintenance_observation():
+    path=STATE/'gpu-maintenance.json'
+    if not os.path.lexists(path):return None
+    info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o022 or info.st_size>1024**2:
+        raise RuntimeError('Unsafe GPU maintenance observation')
+    record=json.loads(path.read_text())
+    if not isinstance(record,dict) or not re.fullmatch(r'[a-f0-9]{64}',record.get('fingerprint','')):
+        raise RuntimeError('Invalid GPU maintenance observation')
+    return {'recorded_kernel':record.get('kernel'),'current_kernel':os.uname().release,'action':record.get('action'),
+            'fingerprint':record['fingerprint'],'root_audit_required':True,'command':'owo gpu maintenance-status'}
+
+
+def gpu_maintenance_report(action,*arguments):
+    with progress('Inspect NVIDIA maintenance inputs' if action in ('maintenance-plan','maintenance-status') else 'Submit reviewed NVIDIA maintenance operation'):
+        raw=call('sudo','/usr/bin/python3','-I','-c',ROOT_GPU_ARTIFACT_INSPECT,action,*arguments,capture=True)
+    result=json.loads(raw)
+    if not isinstance(result,dict):raise RuntimeError('Invalid GPU maintenance report')
+    return result
+
+
+def gpu_maintenance_command(action,apply=False):
+    plan=gpu_maintenance_report('maintenance-status' if action=='maintenance-status' else 'maintenance-plan')
+    print(json.dumps(plan,indent=2))
+    if action in ('maintenance-plan','maintenance-status'):
+        host=gpu_host_inventory()
+        print(json.dumps({'loaded_module_version':host['nvidia']['loaded_module_version'],
+                          'kernel_module_compatible':host['nvidia']['kernel_module_compatible'],
+                          'profiles':gpu_profile_evidence(settings().get('gpu_profiles',{}),host.get('boot_id'))},indent=2))
+        return
+    if not apply:raise RuntimeError('GPU maintenance changes require explicit --apply')
+    fingerprint=plan.get('fingerprint','')
+    if not re.fullmatch(r'[a-f0-9]{64}',fingerprint) or plan.get('kernel')!=os.uname().release:
+        raise RuntimeError('Current NVIDIA maintenance plan is unavailable')
+    if action=='maintenance-approve':
+        if not sys.stdin.isatty() or input('Approve these exact existing root-owned NVIDIA maintenance inputs? [y/N] ').strip().lower()!='y':
+            raise RuntimeError('NVIDIA maintenance approval declined')
+    elif action=='maintenance-run':
+        if not plan.get('approval'):raise RuntimeError('Current maintenance inputs require approval; run owo gpu maintenance-approve --apply')
+        if plan.get('candidate',{}).get('status') not in ('missing','unapproved-retained'):
+            raise RuntimeError('Current candidate must be resolved before driver maintenance')
+        if not sys.stdin.isatty() or input('Delegate a kernel-specific build and tested activation to this existing maintenance service? [y/N] ').strip().lower()!='y':
+            raise RuntimeError('NVIDIA maintenance declined')
+        replication_update_guard()
+    else:raise RuntimeError('Unknown NVIDIA maintenance command')
+    result=gpu_maintenance_report(action,fingerprint)
+    atomic_bytes(STATE/'gpu-maintenance.json',(json.dumps({'kernel':plan['kernel'],'fingerprint':fingerprint,'action':action,'result':result},indent=2)+'\n').encode())
+    print(json.dumps(result,indent=2))
+    if action=='maintenance-run':print('[GPU] Use owo gpu maintenance-status to inspect the durable request; verify each environment when activation completes.')
 
 
 def gpu_restore_existing_runtime():
@@ -5493,7 +5885,7 @@ def gpu_service_status(unit,name,capabilities,health_url=None):
 
 
 def gpu_command(args):
-    usage='Usage: owo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout SECONDS] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]'
+    usage='Usage: owo gpu inspect | artifacts | host-smi | recover-nvidia --apply | maintenance-plan | maintenance-status | maintenance-approve --apply | maintenance-run --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout SECONDS] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]'
     if len(args)>=4 and args[0] in ('service-plan','service-configure','service-status'):
         action,unit,name,*caps=args
         if action=='service-configure':
@@ -5515,6 +5907,10 @@ def gpu_command(args):
         return
     if args==['recover-nvidia','--apply']:
         gpu_restore_existing_runtime();return
+    if args in (['maintenance-plan'],['maintenance-status']):
+        gpu_maintenance_command(args[0]);return
+    if len(args)==2 and args[0] in ('maintenance-approve','maintenance-run') and args[1]=='--apply':
+        gpu_maintenance_command(args[0],apply=True);return
     if len(args)<2 or args[0] not in ('profile','verify','wait','status'):raise RuntimeError(usage)
     action,name,*caps=args
     if name!='default' and not valid_environment(name):raise RuntimeError('Invalid GPU environment')
@@ -5556,7 +5952,8 @@ def gpu_command(args):
             envs=environment_registry(environment_scope())
             if environment_id(ready_environment(envs,name))!=ident:raise RuntimeError('GPU environment identity changed')
             report=gpu_environment_report(envs,name,caps);gpu_save_report(name,report)
-        if report['ready'] or action!='wait' or time.monotonic()>=deadline:break
+        permanent_blocker=any(result.get('failure_category')=='probe-prerequisite' for result in report['capabilities'].values())
+        if report['ready'] or permanent_blocker or action!='wait' or time.monotonic()>=deadline:break
         time.sleep(min(5,max(0,deadline-time.monotonic())))
     print(json.dumps(report,indent=2))
     if not report['ready']:raise RuntimeError('Requested GPU capabilities failed; inspect owo gpu status '+name)
@@ -5693,6 +6090,12 @@ def doctor(args):
                 report('Package transaction recovery',not unresolved,', '.join(r['id'] for r in unresolved) if unresolved else 'No unresolved protected transactions')
             except (RuntimeError,OSError,ValueError,sp.CalledProcessError) as e:
                 report('Package transaction recovery',False,str(e))
+        if d.get('gpu_profiles'):
+            try:
+                for name,profile in gpu_profile_evidence(d['gpu_profiles']).items():
+                    current=profile['last_evidence_matches_boot_and_profile']
+                    report('GPU profile '+name,current,'Saved functional evidence for this boot; run owo doctor --gpu '+name+' for a fresh test' if current else 'Run owo doctor --gpu '+name+' for current functional readiness')
+            except (RuntimeError,OSError,ValueError) as exc:report('GPU readiness evidence',False,concise_error(exc))
         if present & NTSYNC_TARGETS:
             try:
                 ok,detail=ntsync_access()
@@ -6112,19 +6515,14 @@ def system_update_readiness():
     path['rauc_operation']=inspect_rauc_operation()
     boot=inspect_update_boot_identity()
     host_recovery=adoption_host_recovery_inventory()
-    reasons=[];gpu_profiles={}
+    reasons=[];gpu_profiles={};gpu_maintenance=None
     try:
-        profiles=settings().get('gpu_profiles',{})
-        if not isinstance(profiles,dict):raise RuntimeError('Invalid GPU profiles')
-        for name,profile in profiles.items():
-            last=gpu_saved_report(name);kernel=os.uname().release
-            gpu_profiles[name]={'current_kernel':kernel,'profile':profile,'last_verified_kernel':last.get('host',{}).get('kernel') if last else None,
-                                'requires_functional_recheck':True}
-            if (not last or not boot.get('boot_id') or last.get('host',{}).get('boot_id')!=boot['boot_id'] or
-                    last.get('host',{}).get('kernel')!=kernel or last.get('container_id')!=profile.get('container_id') or not last.get('ready') or
-                    any(last.get('capabilities',{}).get(cap,{}).get('status')!='passed' for cap in profile.get('capabilities',[]))):
-                reasons.append('GPU profile '+name+' needs fresh functional verification.')
+        gpu_profiles=gpu_profile_evidence(settings().get('gpu_profiles',{}),boot.get('boot_id',''))
+        for name,profile in gpu_profiles.items():
+            if not profile['last_evidence_matches_boot_and_profile']:reasons.append('GPU profile '+name+' needs fresh functional verification.')
     except (RuntimeError,ValueError,OSError):reasons.append('GPU profile recovery state is unavailable.')
+    try:gpu_maintenance=gpu_maintenance_observation()
+    except (RuntimeError,ValueError,OSError):reasons.append('GPU maintenance observation is unavailable.')
     try: update_inspection_projection(path)
     except (ValueError,TypeError,KeyError): reasons.append('RAUC service, config, or handler inventory is incomplete.')
     if slots.get('status')!='observed': reasons.append('RAUC slot status is unavailable or ambiguous.')
@@ -6157,7 +6555,7 @@ def system_update_readiness():
                                    'durable staging outcome','post-boot account and storage checks']}
     return {'readiness':'blocked','real_update_blocking_enabled':False,
             'meaning':'Diagnostic denial only; SteamOS updates are not intercepted.',
-            'reasons':reasons,'recovery':recovery,'host_storage_recovery':host_recovery,'gpu_profiles':gpu_profiles,'boot':boot,'rauc_slots':slots,'update_path':path}
+            'reasons':reasons,'recovery':recovery,'host_storage_recovery':host_recovery,'gpu_profiles':gpu_profiles,'gpu_maintenance':gpu_maintenance,'boot':boot,'rauc_slots':slots,'update_path':path}
 
 
 def system_update_advisory(readiness=None,baseline=None):
@@ -11145,7 +11543,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]\nowo doctor [--repair|--gpu ENV|--package-files ENV] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo repair [--env ENV] PACKAGE [--fetch-archive] --apply\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | maintenance-plan | maintenance-status | maintenance-approve --apply | maintenance-run --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]\nowo doctor [--repair|--gpu ENV|--package-files ENV] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | verify-baseline ID --apply | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE [--fetch-archive] --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo repair [--env ENV] PACKAGE [--fetch-archive] --apply\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | reclaim-plan env NAME | reclaim-plan snapshot ID | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | provider resolve ENV TARGET... --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
@@ -11174,7 +11572,19 @@ def main():
         call('sudo','--',HOST,action,*packages(args)); return
     if action in ('host-list','host-track','host-forget','restore'):
         mode={'host-list':'list','host-track':'track','host-forget':'forget','restore':'restore'}[action]
-        call('sudo','--',HOST,mode,*(packages(args) if mode in ('track','forget') else [])); return
+        call('sudo','--',HOST,mode,*(packages(args) if mode in ('track','forget') else []))
+        if mode=='restore':
+            profiles=settings().get('gpu_profiles',{})
+            if profiles:
+                try:
+                    summary=gpu_profile_evidence(profiles)
+                    for name,evidence in summary.items():
+                        if not evidence['last_evidence_matches_boot_and_profile']:print('[GPU] Verify the restored environment with owo gpu verify '+name)
+                    if any(set(profile['capabilities'])&{'cuda','nvenc','nvdec'} for profile in profiles.values()):
+                        if not gpu_host_inventory()['nvidia']['kernel_module_compatible']:
+                            print('[GPU] NVIDIA kernel runtime unavailable; inspect owo gpu maintenance-plan and owo gpu artifacts')
+                except (RuntimeError,OSError,ValueError) as error:print('[GPU] Readiness observation unavailable: '+concise_error(error),file=sys.stderr)
+        return
     if action not in ('install','remove','search','update','sync-exports','export','orphans','autoremove','build','import','unimport'): raise RuntimeError('Unknown action; run owo help')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
