@@ -46,7 +46,15 @@ def concise_error(error):
 def call(*args, capture=False):
     return sp.run([str(x) for x in args],check=True,text=True,stdout=sp.PIPE if capture else None).stdout
 
-def box(*args): return call('distrobox','enter',BOX,'--',*args)
+ISOLATED_BUILDER=None
+
+def build_user_prefix():
+    if ISOLATED_BUILDER is None:return ['distrobox','enter',BOX,'--']
+    return ['podman','exec','--user',f'{os.getuid()}:{os.getgid()}',BOX]
+
+def box(*args):
+    if ISOLATED_BUILDER is not None and args and args[0]=='sudo':return rootbox(*args[1:])
+    return call(*build_user_prefix(),*args)
 def capture(*args): return call('podman','exec',BOX,*args,capture=True)
 # New installations have their own rootless Podman graph, not the user's default one.
 # Legacy installations intentionally retain their existing mount and registry paths.
@@ -694,6 +702,7 @@ def guarded_pacman(*args,exact_inventory=None):
         options=[x for directory in [*dirs,d] for x in ('--hookdir',directory)]
         record=ACTIVE_PACKAGE_TRANSACTION
         expected=None
+        if exact_inventory is not None and args[0]=='-Su':expected=exact_inventory
         if record is not None and args[0]=='-Su' and record.get('plan_kind')=='repository':
             if package_versions()!=record['planned_before']:raise RuntimeError('Package inventory changed after dependency resolution')
             expected=record['expected_inventory']
@@ -719,7 +728,8 @@ def guarded_pacman(*args,exact_inventory=None):
         transaction_stage('package-mutation',mutation=True)
         box('sudo','pacman',*options,*args)
         if expected is not None:
-            actual=package_versions();record['observed_inventory']=actual;write_transaction(record)
+            actual=package_versions()
+            if record is not None:record['observed_inventory']=actual;write_transaction(record)
             if actual!=expected:raise RuntimeError('Installed inventory differs from the reviewed package plan; recovery required')
     finally:
         try: rootbox('rm','-rf','--',d)
@@ -758,7 +768,7 @@ def aur_container_command(args,*,input_bytes=None,timeout=60):
     """Run a bounded noninteractive key/metadata operation as the Distrobox user."""
     try:
         stdin_options={'stdin':sp.DEVNULL} if input_bytes is None else {'input':input_bytes}
-        result=sp.run(['distrobox','enter',BOX,'--',*args],stdout=sp.PIPE,stderr=sp.PIPE,
+        result=sp.run([*build_user_prefix(),*args],stdout=sp.PIPE,stderr=sp.PIPE,
                       timeout=timeout,check=False,**stdin_options)
     except (OSError,sp.TimeoutExpired) as exc:
         raise RuntimeError('AUR key operation failed or timed out') from exc
@@ -971,7 +981,7 @@ def verify_container_recipe_tree(work,manifest):
 
 def aur_makepkg_once(work,out,syncdeps=True,source_only=False,holdver=False):
     """Forward makepkg output, collecting only explicit unknown-key IDs."""
-    cmd=['distrobox','enter',BOX,'--','/bin/bash','-ec',
+    cmd=[*build_user_prefix(),'/bin/bash','-ec',
          'test "$(id -u)" != 0; cd "$1"; export PKGDEST="$2" LC_ALL=C; '+
          ('export HOME="$3/home" GNUPGHOME="$3/gnupg" XDG_CONFIG_HOME="$3/home/.config" XDG_CACHE_HOME="$3/home/.cache" XDG_DATA_HOME="$3/home/.local/share" SRCDEST="$1" LOGDEST="$1"; ' if ACTIVE_PACKAGE_TRANSACTION is not None else '')+'makepkg '+
          ('--verifysource --log' if source_only else (('--syncdeps ' if syncdeps else '')+('--holdver ' if holdver else '')+'--cleanbuild --log')),
@@ -1050,7 +1060,8 @@ def review_build_sources(record,package,source,work):
     review=record['recipe_reviews'][package]
     revisions=build_source_revisions(work)
     srcinfo=source.parent/'.SRCINFO'
-    git_source=srcinfo.is_file() and bool(re.search(r'(?m)^\s*source(?:_[^ ]+)? = (?:[^\n]*::)?git\+',srcinfo.read_text()))
+    metadata=record.get('generated_srcinfo','') or (srcinfo.read_text() if srcinfo.is_file() else '')
+    git_source=bool(re.search(r'(?m)^\s*source(?:_[^ ]+)? = (?:[^\n]*::)?git\+',metadata))
     if git_source and not revisions:raise RuntimeError('Cannot identify a reviewed Git source revision after acquisition')
     prior=review.get('source_revisions',review.get('prior_source_revisions'))
     if revisions and prior!=revisions:
@@ -1066,8 +1077,12 @@ def source_recipe_dependencies(source,package):
     info=source.parent/'.SRCINFO'
     if not info.is_file() or info.is_symlink():raise RuntimeError('Reviewed AUR recipe has no safe .SRCINFO; review dependency metadata before building')
     if info.stat().st_size>1024**2:raise RuntimeError('Recipe dependency metadata is oversized')
+    return parse_source_recipe_dependencies(info.read_text(),package)
+
+
+def parse_source_recipe_dependencies(metadata,package):
     section=None;outputs={};base=[];build=[];arch=os.uname().machine
-    for line in info.read_text().splitlines():
+    for line in metadata.splitlines():
         key,separator,value=line.strip().partition(' = ')
         if not separator:continue
         if key=='pkgbase':section=None
@@ -1080,9 +1095,9 @@ def source_recipe_dependencies(source,package):
             if key.startswith(('make','check')):build.append(value)
             elif section is None:base.append(value)
             else:outputs[section].append(value)
-    if package not in outputs:raise RuntimeError('Requested package is missing from reviewed .SRCINFO')
+    if not outputs or (package is not None and package not in outputs):raise RuntimeError('Requested package is missing from reviewed .SRCINFO')
     def dep_name(value):return re.split('[<>=]',value,maxsplit=1)[0]
-    selected={package};queue=[package]
+    selected={package} if package is not None else set(outputs);queue=list(selected)
     while queue:
         name=queue.pop()
         for dep in base+outputs[name]:
@@ -1106,7 +1121,25 @@ def missing_build_dependencies(dependencies):
 
 
 def build_recipe(data,source,aur=False,approved=None,registry=None,resume=False):
-    # Work inside the container, never execute recipes on the host.
+    if ACTIVE_PACKAGE_TRANSACTION is not None:
+        if approved is None:
+            if aur:raise RuntimeError('AUR recipes require prior explicit approval')
+            source=source.resolve(strict=True)
+            manifest=recipe_tree_manifest(source.parent);digest=manifest['PKGBUILD']['sha256']
+            revision=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()
+            transaction_stage('recipe-review')
+            recipe_text=source.read_text(errors='replace')
+            print('[REVIEW] Local recipe '+str(source)+'\n'+''.join(c if c.isprintable() or c in '\n\t' else '?' for c in recipe_text),flush=True)
+            print(json.dumps(manifest,indent=2),flush=True)
+            if not sys.stdin.isatty() or input('Approve this local recipe tree for isolated building and installation? [y/N] ').strip().lower()!='y':
+                raise RuntimeError('Local recipe review declined')
+            if recipe_tree_manifest(source.parent)!=manifest:raise RuntimeError('Local recipe changed during review')
+            approved=('local-recipe',revision,digest)
+            APPROVED_RECIPE_TREES[(str(source),revision)]=manifest
+            ACTIVE_PACKAGE_TRANSACTION['local_source_recipe']=True
+            write_transaction(ACTIVE_PACKAGE_TRANSACTION)
+        return isolated_build_recipe(data,source,approved,registry=registry,resume=resume)
+    # Compatibility path for local source projects; never execute recipes on the host.
     transaction_stage('build-preparation')
     if approved and ACTIVE_PACKAGE_TRANSACTION is not None and not resume:
         source=preserve_build_recipe(ACTIVE_PACKAGE_TRANSACTION,source,approved)
@@ -1202,6 +1235,280 @@ def build_recipe(data,source,aur=False,approved=None,registry=None,resume=False)
         print('[KEEP] Build files/logs in '+BOX+':'+d,file=sys.stderr); raise
     else:
         print('[KEEP] Built packages and logs in '+BOX+':'+d)
+BUILDER_LABEL='io.owo.build.transaction'
+BUILDER_NAME=re.compile(r'owo-build-[a-f0-9]{16}-[a-f0-9]{16}\Z')
+
+
+def builder_identity(builder,record):
+    ident=builder.get('id');name=builder.get('name')
+    if not isinstance(ident,str) or not ENV_ID.fullmatch(ident) or not isinstance(name,str) or not BUILDER_NAME.fullmatch(name):
+        raise RuntimeError('Builder has no verified container identity; no container will be removed or adopted')
+    raw=json.loads(call('podman','inspect','--type','container',ident,capture=True))
+    if not isinstance(raw,list) or len(raw)!=1:raise RuntimeError('Cannot verify builder container')
+    info=raw[0];config=info.get('Config',{});host=info.get('HostConfig',{})
+    if (info.get('Id')!=ident or info.get('Name')!=name or info.get('Image')!=builder.get('image') or
+            config.get('Labels',{}).get(BUILDER_LABEL)!=record['id']):raise RuntimeError('Builder identity or transaction ownership changed')
+    return info
+
+
+def builder_inspect(builder,record):
+    info=builder_identity(builder,record);host=info.get('HostConfig',{})
+    if (host.get('Privileged') is not False or info.get('Mounts') or host.get('Binds') or host.get('Devices') or
+            host.get('PidMode')!='private' or host.get('IpcMode')!='private' or host.get('UTSMode')!='private' or
+            not isinstance(host.get('UsernsMode'),str) or not host['UsernsMode'].startswith('keep-id') or 'no-new-privileges' not in (host.get('SecurityOpt') or []) or
+            host.get('PidsLimit')!=512):raise RuntimeError('Builder isolation configuration differs from the reviewed policy')
+    return info
+
+
+@contextmanager
+def isolated_builder_box(builder,record):
+    global ISOLATED_BUILDER
+    builder_inspect(builder,record);previous=ISOLATED_BUILDER;ISOLATED_BUILDER=builder['id']
+    try:
+        with environment_box(builder['id']):yield
+    finally:ISOLATED_BUILDER=previous
+
+
+def builder_check_runtime(builder,record,offline=False):
+    info=builder_inspect(builder,record)
+    if info.get('State',{}).get('Running') is not True:raise RuntimeError('Builder is not running')
+    rootbox('/bin/sh','-ec','test ! -e /run/host; test ! -e "$1"; test ! -e /dev/nvidia0; test ! -e /dev/dri; test ! -e /dev/kfd; test ! -e /dev/kvm; test ! -e /dev/ntsync','sh',str(H))
+    if offline:
+        if info.get('NetworkSettings',{}).get('Networks'):raise RuntimeError('Builder network remains connected')
+        routes=capture('cat','/proc/net/route').splitlines()
+        if len(routes)>1:raise RuntimeError('Builder still has an IPv4 network route')
+        ipv6=capture('cat','/proc/net/ipv6_route').splitlines()
+        if any(row.split()[-1]!='lo' for row in ipv6 if row.split()):raise RuntimeError('Builder still has a non-loopback IPv6 route')
+    status=call(*build_user_prefix(),'cat','/proc/self/status',capture=True)
+    if not re.search(r'(?m)^NoNewPrivs:\s+1$',status) or not re.search(r'(?m)^CapEff:\s+0+$',status):
+        raise RuntimeError('Build user has unexpected process privileges')
+
+
+def create_isolated_builder(record,target):
+    if call('podman','info','--format','{{.Host.Security.Rootless}}',capture=True).strip()!='true':raise RuntimeError('Source builds require the managed rootless Podman graph')
+    if environment_id(target)!=record['container_id']:raise RuntimeError('Target container identity changed before build')
+    image=call('podman','inspect','--type','container','--format','{{.Image}}',target,capture=True).strip()
+    if not re.fullmatch(r'(?:sha256:)?[a-f0-9]{64}',image):raise RuntimeError('Cannot pin target base image identity')
+    image=image.removeprefix('sha256:')
+    storage_preflight(1024**3)
+    builder={'name':'owo-build-'+record['id']+'-'+secrets.token_hex(8),'id':None,'image':image,'phase':'creation-planned'}
+    record.setdefault('builders',[]).append(builder);record['isolated_build']=True;write_transaction(record)
+    if sp.run(['podman','container','exists',builder['name']]).returncode!=1:raise RuntimeError('Builder name is not available')
+    args=['podman','create','--pull=never','--name',builder['name'],'--label',BUILDER_LABEL+'='+record['id'],
+          '--network=bridge','--userns=keep-id','--user=0:0','--security-opt=no-new-privileges',
+          '--cap-drop=NET_RAW','--cap-drop=NET_ADMIN','--cap-drop=SYS_ADMIN','--cap-drop=SYS_PTRACE','--cap-drop=SYS_MODULE','--cap-drop=SYS_BOOT',
+          '--ipc=private','--pid=private','--uts=private','--image-volume=ignore','--http-proxy=false','--pids-limit=512',
+          '--entrypoint=/usr/bin/sleep',image,'infinity']
+    ident=call(*args,capture=True).strip()
+    if not ENV_ID.fullmatch(ident):raise RuntimeError('Unexpected builder container identity')
+    builder['id']=ident;builder['phase']='created';write_transaction(record)
+    try:
+        info=builder_inspect(builder,record);networks=info.get('NetworkSettings',{}).get('Networks',{})
+        if not isinstance(networks,dict) or len(networks)!=1:raise RuntimeError('Builder has an unexpected acquisition network')
+        builder['network']=next(iter(networks));write_transaction(record)
+        call('podman','start',ident)
+        # Create a private non-root identity within the pinned image.
+        with isolated_builder_box(builder,record):
+            uid=str(os.getuid());gid=str(os.getgid())
+            rootbox('/bin/sh','-ec','getent group "$2" >/dev/null || groupadd -g "$2" owo-build; getent passwd "$1" >/dev/null || useradd -M -u "$1" -g "$2" -d /tmp -s /bin/bash owo-build','sh',uid,gid)
+            builder_check_runtime(builder,record)
+        builder['phase']='acquisition';write_transaction(record)
+        return builder
+    except BaseException:
+        try:stop_isolated_builder(builder,record,'failed-retained')
+        except (RuntimeError,OSError,sp.CalledProcessError) as exc:print('[WARN] Builder stop requires review: '+concise_error(exc),file=sys.stderr)
+        raise
+
+
+def isolate_builder_network(builder,record):
+    builder_inspect(builder,record)
+    call('podman','network','disconnect',builder['network'],builder['id'])
+    builder_check_runtime(builder,record,offline=True)
+    builder['phase']='offline-build';write_transaction(record)
+
+
+def reconcile_isolated_builder(builder,record):
+    if builder.get('phase') in ('removed','creation-aborted'):return False
+    if not builder.get('id'):
+        name=builder.get('name')
+        if not isinstance(name,str) or not BUILDER_NAME.fullmatch(name) or not name.startswith('owo-build-'+record['id']+'-'):
+            raise RuntimeError('Unverified interrupted builder creation')
+        exists=sp.run(['podman','container','exists',name]).returncode
+        if exists==1:
+            builder['phase']='creation-aborted';write_transaction(record);return False
+        if exists!=0:raise RuntimeError('Cannot inspect interrupted builder creation')
+        candidate=call('podman','inspect','--type','container','--format','{{.Id}}',name,capture=True).strip()
+        provisional={**builder,'id':candidate}
+        builder_identity(provisional,record)
+        builder['id']=candidate;builder['phase']='created';write_transaction(record)
+    if builder.get('phase')=='cleanup-authorized':
+        exists=sp.run(['podman','container','exists',builder['id']]).returncode
+        if exists==1:
+            builder['phase']='removed';write_transaction(record);return False
+        if exists!=0:raise RuntimeError('Cannot verify interrupted builder cleanup')
+    return True
+
+
+def quiesce_transaction_builders(record):
+    for builder in record.get('builders',[]):
+        if reconcile_isolated_builder(builder,record):
+            stop_isolated_builder(builder,record,'failed-retained' if builder.get('phase')!='artifacts-saved' else 'artifacts-saved')
+
+
+def stop_isolated_builder(builder,record,phase):
+    if not reconcile_isolated_builder(builder,record):return
+    info=builder_identity(builder,record)
+    if info.get('State',{}).get('Running'):
+        call('podman','stop','--time','10',builder['id'])
+        if builder_identity(builder,record).get('State',{}).get('Running'):raise RuntimeError('Isolated builder did not stop')
+    builder['phase']=phase;write_transaction(record)
+
+
+def copy_builder_artifacts(builder,record,artifacts):
+    # A recipe can leave background processes. Only export after the builder
+    # is stopped, and verify each newly created host file against its digest.
+    stop_isolated_builder(builder,record,'artifacts-stopped')
+    root=build_recovery_directory(record,create=True)/'artifacts'/builder['name'];root.mkdir(parents=True,mode=0o700,exist_ok=False)
+    if shutil.disk_usage(root).free<sum(entry['size'] for entry in artifacts)+MIN_STATE_BYTES:
+        raise RuntimeError('Insufficient home-side space to preserve reviewed build artifacts')
+    result=[]
+    for entry in artifacts:
+        name=Path(entry['path']).name
+        if not PACKAGE_FILE.fullmatch(name):raise RuntimeError('Invalid built archive filename')
+        destination=root/name
+        call('podman','cp',builder['id']+':'+entry['path'],destination)
+        info=destination.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.getuid() or info.st_size!=entry['size']:raise RuntimeError('Unsafe exported built artifact')
+        with destination.open('rb') as stream:digest=hashlib.file_digest(stream,'sha256').hexdigest()
+        if digest!=entry['sha256']:raise RuntimeError('Built artifact digest changed during export')
+        destination.chmod(0o600);result.append({**entry,'host_path':str(destination),'size':info.st_size})
+    record['isolated_artifacts']=result;builder['phase']='artifacts-saved';write_transaction(record)
+    return result
+
+
+def install_isolated_artifacts(data,record,artifacts,registry=None):
+    if environment_id(BOX)!=record['container_id']:raise RuntimeError('Original target container changed before artifact installation')
+    if not artifacts:raise RuntimeError('No reviewed artifact outputs available')
+    expected=record.get('reviewed_package_outputs')
+    if not isinstance(expected,list) or len(artifacts)!=len(expected) or sorted(a['package'] for a in artifacts)!=sorted(expected):
+        raise RuntimeError('Saved artifacts do not match reviewed requested outputs')
+    names=[];paths=[];stage_dir=stage()
+    for artifact in artifacts:
+        if not re.fullmatch(r'[a-f0-9]{64}',artifact['sha256']) or type(artifact['size']) is not int or artifact['size']<=0:
+            raise RuntimeError('Invalid saved artifact metadata')
+        path=Path(artifact['host_path']);root=build_recovery_directory(record)/'artifacts'
+        if root not in path.parents or path.resolve()!=path or path.is_symlink() or not path.is_file():raise RuntimeError('Unsafe saved artifact path')
+        info=path.lstat()
+        if info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_size!=artifact['size']:raise RuntimeError('Saved artifact identity changed')
+        with path.open('rb') as stream:
+            if hashlib.file_digest(stream,'sha256').hexdigest()!=artifact['sha256']:raise RuntimeError('Saved artifact digest changed')
+        destination=stage_dir+'/'+path.name;cp_into(path,destination)
+        if capture('pacman','-Qp','--',destination).strip().split()!=[artifact['package'],artifact['version']] or capture('sha256sum',destination).split()[0]!=artifact['sha256']:
+            raise RuntimeError('Staged package differs from reviewed artifact')
+        names.append(artifact['package']);paths.append(destination)
+    if len(names)!=len(set(names)) or set(names)&set(data.get('portable',{})):raise RuntimeError('Unexpected artifact package identity')
+    record['target_artifact_stage']=stage_dir;write_transaction(record)
+    # Arch does not support partial upgrades. Preserve the existing full
+    # upgrade policy, without installing build-only dependencies into target.
+    storage_preflight(sum(item['size'] for item in artifacts)*4)
+    ensure_ntsync(names)
+    observed=package_versions()
+    if record.get('artifact_target_prepared')!=observed:
+        direct_package_preflight(update=True);guarded_pacman('-Su')
+        record['artifact_target_prepared']=package_versions();write_transaction(record)
+    invalidate_export_packages(data,names)
+    if registry is None:save(data)
+    else:save_environments(registry)
+    guarded_pacman('-U','--',*paths)
+    if registry is None:track(data,names)
+    else:
+        if not set(names)<=local_packages():raise RuntimeError('Built package installation could not be verified')
+        data['packages']=sorted(set(data['packages'])|set(names))
+    review=record['recipe_reviews'][record['build_package']]
+    record_package_origins(data,names,'recipe' if record.get('local_source_recipe') else 'aur',record['build_package'],review['upstream_commit'])
+    if registry is None:save(data)
+    else:save_environments(registry)
+
+
+def isolated_build_recipe(data,source,approved,registry=None,resume=False):
+    record=ACTIVE_PACKAGE_TRANSACTION;target=BOX;package=approved[0]
+    transaction_stage('build-preparation')
+    if not resume:source=preserve_build_recipe(record,source,approved)
+    local=record.get('local_source_recipe') is True
+    dependency_package=None if local else package
+    metadata=source.parent/'.SRCINFO'
+    if local and not metadata.exists():dependencies,wanted,declared=[],set(),set()
+    else:dependencies,wanted,declared=source_recipe_dependencies(source,dependency_package)
+    target_before=package_versions()
+    record['build_target_inventory']=target_before
+    for key in ('artifact_target_prepared','isolated_artifacts','artifacts','target_artifact_stage'):record.pop(key,None)
+    record['build_package']=package;record['reviewed_build_dependencies']=dependencies;record['reviewed_package_outputs']=sorted(wanted)
+    builder=create_isolated_builder(record,target)
+    try:
+        with isolated_builder_box(builder,record):
+            d=stage();work=d+'/recipe';out=d+'/out';record['build_directory']=d;builder['work']=work;write_transaction(record)
+            box('mkdir','-p',out);box('mkdir','-m','0700','--',d+'/home',d+'/gnupg')
+            rootbox('mkdir','-p',work);cp_into(str(source.parent)+'/.',work);rootbox('chown','-hR',f'{os.getuid()}:{os.getgid()}',work)
+            verify_container_recipe_tree(work,record['recipe_reviews'][package]['approved_manifest'])
+            isolate_builder_network(builder,record)
+            generated=call(*build_user_prefix(),'/bin/bash','-ec','cd "$1"; export HOME="$2/home" GNUPGHOME="$2/gnupg" LC_ALL=C; makepkg --printsrcinfo','bash',work,d,capture=True)
+            if len(generated)>1024**2:raise RuntimeError('Generated recipe metadata is oversized')
+            verify_container_recipe_tree(work,record['recipe_reviews'][package]['approved_manifest'])
+            actual=parse_source_recipe_dependencies(generated,dependency_package)
+            if actual!=(dependencies,wanted,declared):
+                print('[REVIEW] Generated package metadata differs: '+json.dumps({'dependencies':actual[0],'requested':sorted(actual[1]),'outputs':sorted(actual[2])},indent=2),flush=True)
+                if not sys.stdin.isatty() or input('Approve the generated dependency and output plan? [y/N] ').strip().lower()!='y':raise RuntimeError('Generated recipe metadata review declined')
+                dependencies,wanted,declared=actual
+                record['reviewed_build_dependencies']=dependencies;record['reviewed_package_outputs']=sorted(wanted)
+            record['generated_srcinfo']=generated;write_transaction(record)
+            call('podman','network','connect',builder['network'],builder['id'])
+            builder['phase']='acquisition';write_transaction(record)
+            transaction_stage('dependency-resolution')
+            # Mutations here apply solely to the disposable builder. Store its
+            # exact repository plan separately from the original target plan.
+            missing=missing_build_dependencies(dependencies);requirements=list(dict.fromkeys(['base-devel','git',*missing]))
+            with active_package_transaction(None):
+                planned=direct_package_preflight(requirements);expected={**package_versions(),**planned}
+                builder['expected_inventory']=expected;write_transaction(record)
+                guarded_pacman('-Su','--needed','--',*requirements,exact_inventory=expected)
+            builder['prepared_inventory']=package_versions();write_transaction(record)
+            transaction_stage('source-acquisition')
+            aur_makepkg_with_key_review(work,out,d,approved[2],allow_review=True,syncdeps=False,source_only=True)
+            revisions=review_build_sources(record,package,source,work)
+            isolate_builder_network(builder,record)
+            transaction_stage('build-execution')
+            aur_makepkg_with_key_review(work,out,d,approved[2],allow_review=True,syncdeps=False,holdver=True)
+            builder_check_runtime(builder,record,offline=True)
+            if build_source_revisions(work)!=revisions or package_versions()!=builder['prepared_inventory']:
+                raise RuntimeError('Isolated source revision or builder package inventory changed')
+            transaction_stage('artifact-validation')
+            paths=sorted(x for x in capture('find',out,'-maxdepth','1','-type','f','-printf','%p\n').splitlines() if PACKAGE_FILE.fullmatch(Path(x).name))
+            names=package_names(paths);artifacts=[]
+            for path,name in zip(paths,names):
+                if Path(path).parent!=Path(out):raise RuntimeError('Built archive escaped its output directory')
+                row=capture('pacman','-Qp','--',path).strip().split();digest=capture('sha256sum',path).split()[0]
+                if len(row)!=2 or row[0]!=name or not re.fullmatch(r'[a-f0-9]{64}',digest):raise RuntimeError('Invalid built artifact metadata')
+                size=capture('stat','-c','%s',path).strip()
+                if not size.isdigit() or int(size)<=0:raise RuntimeError('Invalid built artifact size')
+                artifacts.append({'path':path,'package':name,'version':row[1],'sha256':digest,'size':int(size)})
+            unexpected=sorted(set(names)-declared)
+            if unexpected:
+                print('[REVIEW] Undeclared archives retained in builder: '+', '.join(unexpected),flush=True)
+                if not sys.stdin.isatty() or input('Continue with only reviewed outputs? [y/N] ').strip().lower()!='y':raise RuntimeError('Unexpected artifact review declined')
+            selected=[entry for entry in artifacts if entry['package'] in wanted]
+            if len(selected)!=len(wanted) or {entry['package'] for entry in selected}!=wanted:raise RuntimeError('Missing or duplicate requested build outputs')
+            record['artifacts']=artifacts;record['ignored_artifacts']=unexpected;write_transaction(record)
+        exported=copy_builder_artifacts(builder,record,selected)
+        transaction_stage('artifact-validation')
+        if package_versions()!=target_before:raise RuntimeError('Target changed during isolated build')
+        print('[REVIEW] Isolated build artifacts: '+json.dumps(exported,indent=2),flush=True)
+        install_isolated_artifacts(data,record,exported,registry)
+    except BaseException:
+        try:stop_isolated_builder(builder,record,'failed-retained')
+        except (RuntimeError,OSError,sp.CalledProcessError) as exc:print('[WARN] Builder stop requires review: '+concise_error(exc),file=sys.stderr)
+        raise
+
+
 def portable_guard():
     guard()
     if ISOLATED: return
@@ -1635,6 +1942,7 @@ def direct_package_preflight(targets=(),update=False):
         record['estimated_download_bytes']=total
         write_transaction(record)
     storage_preflight(total*4)
+    return additions
 
 def install_repository_primary(data,targets,refresh=True):
     ensure_ntsync(targets)
@@ -1788,8 +2096,8 @@ def read_transaction(tid):
     return validate_transaction_record(record,tid)
 
 def transaction_command(args):
-    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | repair ID PACKAGE --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
-    if len(args)>=2 and args[0] in ('diff','verify','recover','abort','retry','resume-build','repair','save-override'):
+    usage='Usage: owo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV'
+    if len(args)>=2 and args[0] in ('diff','verify','recover','abort','retry','resume-build','repair','save-override','install-artifacts','cleanup-builder','source-file','source-diff','source-patch'):
         transaction_recovery_command(args); return
     if args==['list']:
         path=transaction_dir()
@@ -2109,7 +2417,8 @@ def transaction_barrier(scope,ident):
     if len(rows)==1:
         record=rows[0]
         if (record.get('schema')==TX_SCHEMA and record.get('state')=='pending' and record.get('mutation_started') is False and
-                record.get('stage') in ('dependency-resolution','source-acquisition','recipe-review','build-preparation')):
+                (record.get('stage') in ('dependency-resolution','source-acquisition','recipe-review','build-preparation') or
+             record.get('isolated_build') is True and record.get('stage') in ('build-execution','signature-verification','artifact-validation'))):
             try:
                 with environment_box(scope['primary']):
                     envs=environment_registry(scope);container=ready_environment(envs,record['environment'])
@@ -2231,9 +2540,11 @@ def fail_record(record,error,container=None):
     record['failure_detail']=concise_error(error)
     # Only a stage that explicitly promises no package mutation can clear
     # the barrier automatically, and only after identity, DB and files agree.
-    if (record.get('mutation_started') is False and record.get('stage') in ('dependency-resolution','source-acquisition','recipe-review','build-preparation')
+    if (record.get('mutation_started') is False and (record.get('stage') in ('dependency-resolution','source-acquisition','recipe-review','build-preparation') or
+             record.get('isolated_build') is True and record.get('stage') in ('build-execution','signature-verification','artifact-validation'))
             and isinstance(record.get('integrity_before'),list)):
         try:
+            quiesce_transaction_builders(record)
             with environment_box(record['scope']['primary']):
                 if environment_scope()!=record['scope']:raise RuntimeError('Environment storage changed')
             with environment_box(container or BOX):
@@ -2386,6 +2697,7 @@ def abort_package_record(record,envs):
         raise RuntimeError('Abort requires a journal proving no package mutation began; use verification or checkpoint recovery')
     container=ready_environment(envs,record['environment'])
     if environment_id(container)!=record['container_id']:raise RuntimeError('Original container identity changed')
+    quiesce_transaction_builders(record)
     with environment_box(container):
         box('true'); after=package_versions(); integrity=package_health(baseline=True)
     if after!=record['before'] or integrity!=record['integrity_before'] or getattr(integrity,'patterns',[])!=record.get('integrity_no_extract',[]) or environment_scope()!=record['scope'] or environment_id(container)!=record['container_id']:
@@ -2449,14 +2761,17 @@ def show_recipe_review(record,show_diff=False):
 def resume_build_transaction(record,envs):
     # A failed makepkg may have installed dependency packages. Resume only
     # where the current state exactly matches the last verified preparation.
-    if (record.get('state')!='failed' or record.get('resolution') or record.get('action')!='external-install' or
-            record.get('failure_stage') not in ('source-acquisition','build-execution','signature-verification','artifact-validation') or
-            len(record.get('targets',[]))!=1 or not isinstance(record.get('build_prepared_inventory'),dict)):
+    isolated=record.get('isolated_build') is True
+    local=record.get('local_source_recipe') is True
+    if (record.get('state')!='failed' or (record.get('resolution') and not (isolated and record.get('mutation_started') is False and record.get('resolution')=='unchanged-inventory-and-integrity-verified')) or record.get('action') not in (('build','external-install') if local else ('external-install',)) or
+            record.get('failure_stage') not in ('dependency-resolution','build-preparation','source-acquisition','build-execution','signature-verification','artifact-validation') or
+            (not local and len(record.get('targets',[]))!=1) or not isinstance(record.get('before') if isolated else record.get('build_prepared_inventory'),dict)):
         raise RuntimeError('Build resume requires a single failed reviewed AUR build and recorded prepared inventory')
-    name=record['environment'];package=record['targets'][0];container=ready_environment(envs,name)
+    name=record['environment'];package='local-recipe' if local else record['targets'][0];container=ready_environment(envs,name)
     ident=environment_id(container)
     if ident!=record['container_id'] or any(r['id']!=record['id'] for r in pending_transactions(envs['scope'],ident)):
         raise RuntimeError('Original environment changed or has other unresolved transactions')
+    quiesce_transaction_builders(record)
     review=record.get('recipe_reviews',{}).get(package)
     if not isinstance(review,dict):raise RuntimeError('No preserved approved recipe for this build')
     path=build_recovery_directory(record,package)/'working';current=recipe_tree_manifest(path)
@@ -2467,11 +2782,13 @@ def resume_build_transaction(record,envs):
     data=(json.loads(MAN.read_text()) if MAN.exists() else {'packages':[],'apps':[]}) if name=='default' else envs['environments'][name]
     with environment_box(container):
         box('true'); observed=package_versions()
-        if observed!=record['build_prepared_inventory'] or not set(record['tracked_before'])<=observed.keys():
+        prepared=record['before'] if isolated else record['build_prepared_inventory']
+        if observed!=prepared or not set(record['tracked_before'])<=observed.keys():
             raise RuntimeError('Build dependency mutation differs from verified preparation; inspect transaction and recover from checkpoint')
         verify_transaction_files(record)
         record.setdefault('attempts',[]).append({key:record.get(key) for key in ('failure_stage','failure_detail','build_directory','build_diagnostics')})
         review['approved_manifest']=current;record.update(state='pending',stage='recipe-review',protected=True)
+        record.pop('resolution',None);record.pop('resolved_at',None)
         write_transaction(record)
         try:
             with active_package_transaction(record):
@@ -2479,7 +2796,7 @@ def resume_build_transaction(record,envs):
                              registry=None if name=='default' else envs,resume=True)
             record['stage']='verification';write_transaction(record)
             verify_transaction_files(record);after=package_versions()
-            if package not in after or not set(record['tracked_before'])<=after.keys() or environment_id(container)!=ident:
+            if not set(record.get('reviewed_package_outputs',[package]))<=after.keys() or not set(record['tracked_before'])<=after.keys() or environment_id(container)!=ident:
                 raise RuntimeError('Resumed installation inventory is incomplete')
             record['after']=after
         except BaseException as error:
@@ -2549,13 +2866,127 @@ def transaction_exact_repair(record,envs,package):
     transaction_verify(record,envs,accept=inventory!=record['before'])
 
 
+def transaction_install_saved_artifacts(record,envs):
+    if (record.get('isolated_build') is not True or record['state']!='failed' or (record.get('local_source_recipe') is not True and len(record.get('targets',[]))!=1) or
+            not isinstance(record.get('isolated_artifacts'),list) or not record['isolated_artifacts']):
+        raise RuntimeError('Artifact continuation requires a failed isolated single-package build with preserved outputs')
+    name=record['environment'];container=ready_environment(envs,name);ident=environment_id(container)
+    if ident!=record['container_id'] or any(row['id']!=record['id'] for row in pending_transactions(envs['scope'],ident)):
+        raise RuntimeError('Original installation environment changed or has other unresolved transactions')
+    data=(json.loads(MAN.read_text()) if MAN.exists() else {'packages':[],'apps':[]}) if name=='default' else envs['environments'][name]
+    with environment_box(container):
+        box('true');before=package_versions()
+        allowed=record.get('artifact_target_prepared',record['before'])
+        if before!=allowed:raise RuntimeError('Current inventory differs from the recorded artifact installation boundary')
+        verify_transaction_files(record)
+        print(json.dumps(record['isolated_artifacts'],indent=2))
+        if not sys.stdin.isatty() or input('Install these preserved exact artifacts in the original environment? [y/N] ').strip().lower()!='y':
+            raise RuntimeError('Artifact installation declined')
+        record.pop('resolution',None);record.pop('resolved_at',None);record.update(state='pending',stage='artifact-validation',protected=True);write_transaction(record)
+        try:
+            with active_package_transaction(record):install_isolated_artifacts(data,record,record['isolated_artifacts'],None if name=='default' else envs)
+            record['stage']='verification';write_transaction(record);verify_transaction_files(record);record['after']=package_versions()
+            if not set(record['tracked_before']+record['reviewed_package_outputs'])<=record['after'].keys():raise RuntimeError('Recovered artifact inventory is incomplete')
+        except BaseException as error:
+            fail_record(record,error,container=container);raise
+    try:
+        guard()
+        if environment_scope()!=envs['scope'] or environment_id(container)!=ident:raise RuntimeError('Original environment identity changed during export integration')
+        record['stage']='export-integration';write_transaction(record)
+        if name=='default':sync(data)
+        else:sync_environment_exports(envs,name)
+        record.update(state='complete',stage='completion');write_transaction(record)
+    except BaseException as error:
+        fail_record(record,error,container=container);raise
+
+
+def transaction_source_file(record,ident,relative):
+    if not ENV_ID.fullmatch(ident) or not relative.startswith('src/') or not all(
+            re.fullmatch(r'[A-Za-z0-9_.@+ -]{1,200}',part) and part not in ('.','..') for part in relative.split('/')):
+        raise RuntimeError('Select a relative source file under src/ in an exact retained builder')
+    builders=[builder for builder in record.get('builders',[]) if builder.get('id')==ident]
+    if len(builders)!=1 or record['state']=='pending':raise RuntimeError('Source inspection requires a retained builder and a non-pending transaction')
+    builder=builders[0];info=builder_identity(builder,record)
+    if info.get('State',{}).get('Running'):raise RuntimeError('Stop the recorded builder before source inspection')
+    work=builder.get('work','')
+    if not re.fullmatch(re.escape(INPUTS)+r'/job\.[A-Za-z0-9]+/recipe',work):raise RuntimeError('Invalid recorded builder source directory')
+    key=hashlib.sha256((ident+'\n'+relative).encode()).hexdigest()[:16]
+    root=build_recovery_directory(record,create=True)/'source-files'
+    root.mkdir(mode=0o700,exist_ok=True)
+    directory=root/key
+    if os.path.lexists(directory):raise RuntimeError('Source file already preserved; inspect transaction info')
+    directory.mkdir(mode=0o700)
+    original=directory/'original';working=directory/'working'
+    call('podman','cp',ident+':'+work+'/'+relative,original)
+    st=original.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid() or st.st_size>2*1024**2:
+        raise RuntimeError('Source file is not a bounded regular file; retained for review')
+    raw=original.read_bytes()
+    if b'\x00' in raw:raise RuntimeError('Source editing supports UTF-8 text files')
+    raw.decode('utf-8')
+    original.chmod(0o400);atomic_bytes(working,raw)
+    record.setdefault('source_files',{})[key]={'builder':ident,'relative':relative,'original_sha256':hashlib.sha256(raw).hexdigest(),
+                                              'original':str(original),'working':str(working)}
+    write_transaction(record);print(json.dumps({'source_id':key,**record['source_files'][key]},indent=2))
+
+
+def transaction_source_diff(record,key,save_patch=False):
+    import difflib
+    if not TX_ID.fullmatch(key):raise RuntimeError('Invalid preserved source file identity')
+    item=record.get('source_files',{}).get(key)
+    if not isinstance(item,dict):raise RuntimeError('No such preserved source file')
+    directory=build_recovery_directory(record)/'source-files'/key
+    original=directory/'original';working=directory/'working'
+    for path in (original,working):
+        if path.resolve()!=path or path.is_symlink() or not path.is_file() or path.stat().st_size>2*1024**2:
+            raise RuntimeError('Unsafe source file input')
+    raw=original.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=item['original_sha256']:raise RuntimeError('Preserved original source was modified')
+    relative=item['relative'].removeprefix('src/')
+    patch=''.join(difflib.unified_diff(raw.decode().splitlines(True),working.read_text().splitlines(True),'a/'+relative,'b/'+relative))
+    print(''.join(c if c.isprintable() or c in '\n\t' else '?' for c in patch),end='')
+    if not save_patch:return
+    package=record.get('build_package')
+    if not valid(package) or package not in record.get('recipe_reviews',{}):raise RuntimeError('No matching preserved recipe')
+    if not patch:raise RuntimeError('Source file is unchanged')
+    if not sys.stdin.isatty() or input('Preserve this displayed patch as a working recipe input? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('Source patch declined')
+    target=build_recovery_directory(record,package)/'working'/('owo-source-'+key+'.patch')
+    if os.path.lexists(target):raise RuntimeError('Patch already exists; edit the working recipe copy explicitly')
+    atomic_bytes(target,patch.encode())
+    item['patch']=str(target);item['patch_sha256']=hashlib.sha256(patch.encode()).hexdigest();write_transaction(record)
+    print('[REVIEW] Patch saved at '+str(target)+'. Add its checksum and explicit application step to working PKGBUILD, then review and resume.')
+
+
+def transaction_builder_cleanup(record,ident):
+    if not ENV_ID.fullmatch(ident):raise RuntimeError('Select the full recorded builder container ID')
+    if record['state']=='pending':raise RuntimeError('Cannot remove a builder while its transaction is pending')
+    builders=[builder for builder in record.get('builders',[]) if builder.get('id')==ident]
+    if len(builders)!=1:raise RuntimeError('Builder identity is not uniquely recorded in this transaction')
+    builder=builders[0]
+    if not reconcile_isolated_builder(builder,record):return
+    info=builder_identity(builder,record)
+    if info.get('State',{}).get('Running'):raise RuntimeError('Builder is running; it must be stopped before reclamation')
+    print('[REVIEW] Removing stopped isolated builder '+builder['name']+'; its in-container source and build files will be lost.',flush=True)
+    if not sys.stdin.isatty() or input('Remove this verified disposable builder, keeping host recipe copies, artifacts and logs? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('Builder cleanup declined')
+    builder['phase']='cleanup-authorized';write_transaction(record)
+    builder_identity(builder,record);call('podman','rm',ident)
+    if sp.run(['podman','container','exists',ident]).returncode!=1:raise RuntimeError('Builder removal could not be verified')
+    builder['phase']='removed';write_transaction(record)
+
+
 def transaction_recovery_command(args):
     action,tid,*rest=args
     if action=='diff' and rest: raise RuntimeError('Usage: owo transaction diff ID')
     if action=='verify' and (len(set(rest))!=len(rest) or any(x not in ('--accept','--allow-missing-docs') for x in rest)): raise RuntimeError('Usage: owo transaction verify ID [--accept] [--allow-missing-docs]')
     if action=='recover' and len(rest)!=1: raise RuntimeError('Usage: owo transaction recover ID NEW_ENV')
-    if action in ('abort','retry','resume-build') and rest!=['--apply']:raise RuntimeError('Usage: owo transaction '+action+' ID --apply')
+    if action in ('abort','retry','resume-build','install-artifacts') and rest!=['--apply']:raise RuntimeError('Usage: owo transaction '+action+' ID --apply')
     if action in ('repair','save-override') and (len(rest)!=2 or rest[1]!='--apply' or not valid(rest[0])):raise RuntimeError('Usage: owo transaction '+action+' ID PACKAGE --apply')
+    if action=='source-file' and (len(rest)!=3 or rest[-1]!='--apply'):raise RuntimeError('Usage: owo transaction source-file ID CONTAINER_ID src/PATH --apply')
+    if action=='source-diff' and len(rest)!=1:raise RuntimeError('Usage: owo transaction source-diff ID SOURCE_ID')
+    if action=='source-patch' and (len(rest)!=2 or rest[-1]!='--apply'):raise RuntimeError('Usage: owo transaction source-patch ID SOURCE_ID --apply')
+    if action=='cleanup-builder' and (len(rest)!=2 or rest[1]!='--apply' or not ENV_ID.fullmatch(rest[0])):raise RuntimeError('Usage: owo transaction cleanup-builder ID CONTAINER_ID --apply')
     STATE.mkdir(parents=True,exist_ok=True)
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
@@ -2566,6 +2997,10 @@ def transaction_recovery_command(args):
         elif action=='abort':abort_package_record(record,envs)
         elif action=='retry':retry_repository_install(record,envs)
         elif action=='resume-build':resume_build_transaction(record,envs)
+        elif action=='install-artifacts':transaction_install_saved_artifacts(record,envs)
+        elif action=='cleanup-builder':transaction_builder_cleanup(record,rest[0])
+        elif action=='source-file':transaction_source_file(record,*rest[:2])
+        elif action in ('source-diff','source-patch'):transaction_source_diff(record,rest[0],save_patch=action=='source-patch')
         elif action=='repair':transaction_exact_repair(record,envs,rest[0])
         elif action=='save-override':save_recipe_override(record,rest[0])
         else:
@@ -4726,8 +5161,95 @@ def gpu_restore_existing_runtime():
     print('[GPU] Kernel driver observed; run owo gpu verify ENV to establish functional readiness.')
 
 
+GPU_SERVICE_DROPIN='90-owo-gpu-readiness.conf'
+GPU_SERVICE_MARK='# OwO managed GPU readiness v1'
+
+
+def gpu_service_plan(unit,name,capabilities):
+    if not re.fullmatch(r'[A-Za-z0-9_.@:-]{1,220}\.service',unit) or unit.startswith(('.', '-')):
+        raise RuntimeError('Select an exact user systemd service unit')
+    if name!='default' and not valid_environment(name):raise RuntimeError('Invalid GPU environment')
+    if not capabilities or len(set(capabilities))!=len(capabilities) or any(c not in GPU_CAPABILITIES for c in capabilities):
+        raise RuntimeError('Select explicit GPU capabilities')
+    envs=environment_registry(environment_scope());ident=environment_id(ready_environment(envs,name))
+    properties=call('systemctl','--user','show',unit,'--property=Id,LoadState,ActiveState,SubState,FragmentPath',capture=True)
+    status=dict(line.split('=',1) for line in properties.splitlines() if '=' in line)
+    if status.get('LoadState')!='loaded' or status.get('Id')!=unit or not status.get('FragmentPath'):
+        raise RuntimeError('Selected user service does not have an exact loaded unit definition')
+    root=H/'.config/systemd/user';path=root/(unit+'.d')/GPU_SERVICE_DROPIN
+    for parent in (root,root.parent,root.parent.parent,path.parent):
+        if os.path.lexists(parent):
+            info=parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o022:
+                raise RuntimeError('Unsafe user systemd directory: '+str(parent))
+    command=' '.join(systemd_arg(value) for value in (EXE,'gpu','wait',name,*capabilities,'--container-id',ident,'--timeout','300'))
+    content=GPU_SERVICE_MARK+'\n# Environment container: '+ident+'\n[Service]\nExecStartPre='+command+'\nTimeoutStartSec=600\n'
+    existing=None
+    if os.path.lexists(path):
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode&0o022 or info.st_size>16384:
+            raise RuntimeError('Unsafe existing GPU service drop-in')
+        existing=path.read_text()
+        if not existing.startswith(GPU_SERVICE_MARK+'\n'):raise RuntimeError('Existing service drop-in is not OwO-managed')
+    return {'unit':unit,'environment':name,'container_id':ident,'capabilities':capabilities,'service':status,'path':str(path),
+            'existing':existing,'proposed':content,'note':'The pre-start probe must pass before the application starts. Service restart policy and application configuration remain as configured.'}
+
+
+def gpu_service_configure(unit,name,capabilities,apply=False):
+    plan=gpu_service_plan(unit,name,capabilities)
+    print(json.dumps(plan,indent=2))
+    if not apply:return
+    if not sys.stdin.isatty() or input('Publish the displayed user-service readiness drop-in? [y/N] ').strip().lower()!='y':
+        raise RuntimeError('GPU service configuration declined')
+    if gpu_service_plan(unit,name,capabilities)!=plan:raise RuntimeError('Service or environment changed during review')
+    if not EXE.is_file():raise RuntimeError('OwO service executable is unavailable')
+    atomic_bytes(Path(plan['path']),plan['proposed'].encode(),mode=0o644)
+    call('systemctl','--user','daemon-reload')
+    print('[GPU] Readiness configured for next service start. Existing process was preserved.')
+
+
+def gpu_application_health(url):
+    import http.client
+    parsed=urllib.parse.urlsplit(url)
+    if (parsed.scheme!='http' or parsed.hostname not in ('127.0.0.1','::1') or not parsed.port or
+            parsed.username or parsed.password or parsed.fragment or not parsed.path.startswith('/')):
+        raise RuntimeError('Application readiness probe requires an explicit loopback HTTP health endpoint')
+    connection=http.client.HTTPConnection(parsed.hostname,parsed.port,timeout=5)
+    try:
+        connection.request('GET',parsed.path+('?' + parsed.query if parsed.query else ''))
+        result=connection.getresponse()
+        return {'status':'passed' if 200<=result.status<300 else 'failed','http_status':result.status}
+    except (OSError,http.client.HTTPException) as exc:
+        return {'status':'failed','detail':type(exc).__name__}
+    finally:connection.close()
+
+
+def gpu_service_status(unit,name,capabilities,health_url=None):
+    plan=gpu_service_plan(unit,name,capabilities)
+    saved=gpu_saved_report(name);host=gpu_host_inventory()
+    current=bool(saved and saved.get('container_id')==plan['container_id'] and saved.get('host',{}).get('boot_id') and
+                 saved['host']['boot_id']==host.get('boot_id') and saved['host'].get('kernel')==host['kernel'] and
+                 all(saved.get('capabilities',{}).get(c,{}).get('status')=='passed' for c in capabilities))
+    print(json.dumps({'unit':unit,'process_active':plan['service'].get('ActiveState')=='active',
+                      'readiness_configured':plan['existing']==plan['proposed'],'kernel':host['kernel'],
+                      'nvidia_kernel_compatible':host['nvidia']['kernel_module_compatible'],
+                      'last_functional_gpu_probe_passed_this_boot':current,
+                      'application_functional_readiness':gpu_application_health(health_url) if health_url else {'status':'unverified'},'last_report':saved},indent=2))
+
+
 def gpu_command(args):
-    usage='Usage: owo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--timeout SECONDS] | status ENV'
+    usage='Usage: owo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout SECONDS] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]'
+    if len(args)>=4 and args[0] in ('service-plan','service-configure','service-status'):
+        action,unit,name,*caps=args
+        if action=='service-configure':
+            if caps.pop()!='--apply':raise RuntimeError(usage)
+            gpu_service_configure(unit,name,caps,apply=True)
+        elif action=='service-plan':gpu_service_configure(unit,name,caps)
+        else:
+            health_url=None
+            if len(caps)>=2 and caps[-2]=='--health-url':health_url=caps[-1];caps=caps[:-2]
+            gpu_service_status(unit,name,caps,health_url=health_url)
+        return
     if args==['inspect']:
         print(json.dumps(gpu_host_inventory(),indent=2));return
     if args==['artifacts']:
@@ -4741,10 +5263,13 @@ def gpu_command(args):
     if len(args)<2 or args[0] not in ('profile','verify','wait','status'):raise RuntimeError(usage)
     action,name,*caps=args
     if name!='default' and not valid_environment(name):raise RuntimeError('Invalid GPU environment')
-    wait=120
+    wait=120;expected_container=None
     if action=='wait' and '--timeout' in caps:
         if len(caps)<2 or caps[-2]!='--timeout' or not caps[-1].isdigit() or not 1<=int(caps[-1])<=600:raise RuntimeError(usage)
         wait=int(caps[-1]);caps=caps[:-2]
+    if action=='wait' and '--container-id' in caps:
+        if len(caps)<2 or caps[-2]!='--container-id' or not ENV_ID.fullmatch(caps[-1]):raise RuntimeError(usage)
+        expected_container=caps[-1];caps=caps[:-2]
     if action=='status':
         if caps:raise RuntimeError(usage)
         previous=gpu_saved_report(name);current=os.uname().release
@@ -4755,6 +5280,7 @@ def gpu_command(args):
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         envs=environment_registry(environment_scope());container=ready_environment(envs,name);ident=environment_id(container)
+        if expected_container is not None and ident!=expected_container:raise RuntimeError('Pinned GPU service environment identity changed')
         config=settings();profiles=config.get('gpu_profiles',{})
         if not isinstance(profiles,dict):raise RuntimeError('Invalid GPU profile registry')
         if action=='profile':
@@ -5326,7 +5852,9 @@ def system_update_readiness():
             last=gpu_saved_report(name);kernel=os.uname().release
             gpu_profiles[name]={'current_kernel':kernel,'profile':profile,'last_verified_kernel':last.get('host',{}).get('kernel') if last else None,
                                 'requires_functional_recheck':True}
-            if not last or last.get('host',{}).get('kernel')!=kernel or not last.get('ready'):
+            if (not last or not boot.get('boot_id') or last.get('host',{}).get('boot_id')!=boot['boot_id'] or
+                    last.get('host',{}).get('kernel')!=kernel or last.get('container_id')!=profile.get('container_id') or not last.get('ready') or
+                    any(last.get('capabilities',{}).get(cap,{}).get('status')!='passed' for cap in profile.get('capabilities',[]))):
                 reasons.append('GPU profile '+name+' needs fresh functional verification.')
     except (RuntimeError,ValueError,OSError):reasons.append('GPU profile recovery state is unavailable.')
     try: update_inspection_projection(path)
@@ -10347,7 +10875,7 @@ def main():
         if not UUID: print('OwO is not configured. Run owo install PACKAGE to choose storage.'); return
         activate_storage(settings()); status(); return
     if action=='help':
-        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--timeout N] | status ENV\nowo doctor [--repair|--gpu ENV|--package-files ENV] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | repair ID PACKAGE --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
+        print('owo install [--host|--offload] PACKAGE... | remove/uninstall [--host|--offload] PACKAGE... | search [--host|--offload] TEXT | search --aur PACKAGE\nowo install ./PACKAGE.pkg.tar.zst | owo install aur:NAME | owo build PATH/PKGBUILD\nowo install ./APP.AppImage | owo import NAME FILE | owo unimport NAME | owo launch NAME [ARGS...]\nowo orphans | autoremove | status | storage-path\nowo run COMMAND... | shell | update [--all] | sync-exports | export PACKAGE...\nowo host-list | host-track PACKAGE... | host-forget PACKAGE... | restore\nowo setup | version | config [auto-update on/off | auto-isolate on/off | auto-grow on/off | checkpoints on/off | snapshot-keep N | storage-uuid UUID] | self-update [stable|nightly|rollback|check [stable|nightly]]\nowo replication protected | self-test MOUNT [REPLICA] | inspect|compare SOURCE REPLICA | prepare SOURCE REPLICA DESTINATION_IMAGE --apply | prepare-resume ID --apply | prepare-status ID | prepare-finish ID --apply | sync SOURCE REPLICA [--offline --prune] --apply | sync-self-test MOUNT | sync-jobs | sync-job ID | sync-log ID [ATTEMPT] [--verify] | sync-resume ID --apply | sync-abandon ID --keep-files | copy-missing SOURCE REPLICA --apply | stage-image SOURCE REPLICA RELATIVE_IMAGE [--to DESTINATION] --apply | copy-snapshot SOURCE REPLICA RELATIVE_FILE [--to DESTINATION] [--manifest FILE] [--check-filesystem] [--offline] --apply | jobs | job ID | resume ID --apply | abandon ID --keep-files | forget-temporary ID NAME --keep-files\nowo gpu inspect | artifacts | host-smi | recover-nvidia --apply | profile ENV CAPABILITY... --apply | verify ENV [CAPABILITY...] | wait ENV [CAPABILITY...] [--container-id ID] [--timeout N] | status ENV | service-plan UNIT ENV CAPABILITY... | service-configure UNIT ENV CAPABILITY... --apply | service-status UNIT ENV CAPABILITY... [--health-url URL]\nowo doctor [--repair|--gpu ENV|--package-files ENV] | logs [N] | system-update start | install-launcher | compatibility|log [--baseline FILE] | log [--save FILE] | rehearsal start|status | readiness | self-test | inspect | timers | compare BASELINE.json\nowo flatpak setup | status | install [--host|--offload] APP_ID...\nowo env list | info NAME | create NAME [--gpu nvidia|amd|vulkan] | stop NAME | delete NAME [--yes] | export NAME | update NAME [--checkpoint] | install/remove NAME [--checkpoint] PACKAGE... | run NAME COMMAND...\nowo transaction list | info ID | diff ID | verify ID [--accept] [--allow-missing-docs] | abort ID --apply | retry ID --apply | recipe ID | recipe-diff ID | build-logs ID | resume-build ID --apply | install-artifacts ID --apply | cleanup-builder ID CONTAINER_ID --apply | source-file ID CONTAINER_ID src/PATH --apply | source-diff ID SOURCE_ID | source-patch ID SOURCE_ID --apply | repair ID PACKAGE --apply | save-override ID PACKAGE --apply | recover ID NEW_ENV\nowo snapshot list | info ID | create [ENV] | restore ID NEW_ENV | delete ID [--history] [--yes] | retain [--keep N] [--apply] [--yes]\nowo storage | relocate plan|prepare|copy|stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE [--apply] | relocate prepare-resume|seal|cancel|finalize --apply | relocate status | relocate copy-jobs | relocate copy-job ID | relocate resume-copy ID --apply | switch stage SOURCE_MOUNT DESTINATION_MOUNT DESTINATION_IMAGE --apply | switch status | switch cancel|finalize --apply | grow GiB [--apply] | forecast GiB | adopt inspect PATH | adopt check IMAGE | adopt discover MOUNTPOINT [--under RELATIVE_DIRECTORY] [--max-entries N] | adopt use-copy SOURCE_MOUNT DESTINATION_MOUNT IMAGE --accept-older-copy [--original-disconnected] --apply | adopt compare-images IMAGE1 IMAGE2 | image-check IMAGE | image-manifest create|verify IMAGE MANIFEST | metadata export|inspect|compare FILE | unpack FILE NEW_DIRECTORY | restore-file FILE ENTRY --apply | restore-all FILE --apply | restore-status | restore-abandon --keep-files | plan FILE IMAGE | provenance\nowo plan [--env NAME] PACKAGE... | provider install ENV VIRTUAL_PACKAGE PROVIDER --apply | install [--auto-isolate|--primary] PACKAGE...\nowo place NAME... [--new NAME] [--apply] -- PACKAGE...\nowo bundle inspect FILE.owo | export SNAPSHOT_ID FILE.owo | import FILE.owo NAME --trust'); return
     if action=='launch':
         setup_for_launch(); launch_portable(args); return
     if action=='desktop-exec':
