@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 
-def render_fstab(original, root, old_mount, new_mount, candidate, old_uuid, new_uuid):
+def render_fstab(original, root, old_mount, new_mount, candidate, old_uuid, new_uuid, relocate=False):
     """Render an fstab switching an unmounted image to a checked replica."""
     def clean_path(value):
         return (isinstance(value,str) and value.startswith('/') and value!='/' and
@@ -60,7 +60,7 @@ def render_fstab(original, root, old_mount, new_mount, candidate, old_uuid, new_
         if not all(vals) or len(vals)!=len(set(vals)) or len(set(vals)&{'rw','ro'})!=1:
             raise ValueError('Ambiguous mount options')
         return ','.join(mode if x in ('rw','ro') else x for x in vals)
-    if 'rw' not in old[3].split(',') or 'ro' not in new[3].split(','):
+    if not relocate and ('rw' not in old[3].split(',') or 'ro' not in new[3].split(',')):
         raise ValueError('Fstab does not designate the selected source as writable and destination as read-only')
     image_opts=image[3].split(',')
     if ('loop' not in image_opts or 'rw' not in image_opts or 'ro' in image_opts or
@@ -69,7 +69,8 @@ def render_fstab(original, root, old_mount, new_mount, candidate, old_uuid, new_
     if dependencies!=['x-systemd.requires-mounts-for='+old_mount]:
         raise ValueError('Unexpected software image mount dependency')
     image_options=','.join('x-systemd.requires-mounts-for='+new_mount if x==dependencies[0] else x for x in image_opts)
-    changes={old_mount:{3:options(old[3],'ro')},new_mount:{3:options(new[3],'rw')},
+    old_mode=next((x for x in old[3].split(',') if x in ('ro','rw')),None)
+    changes={old_mount:{3:options(old[3],old_mode if relocate else 'ro')},new_mount:{3:options(new[3],'rw')},
              root:{0:candidate,3:image_options}}
     for target,(_,_,fields) in binds.items():
         entry='x-systemd.requires='+unit
@@ -214,7 +215,7 @@ def selected_fstab(original,root,old_mount,new_mount):
     return entries[root][0],a[5:],b[5:],dependents
 
 
-def switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid):
+def mount_rows():
     raw=Path('/proc/self/mountinfo').read_bytes()
     if not raw or len(raw)>4*1024*1024:raise ValueError('Mount table unavailable')
     rows=[]
@@ -224,6 +225,11 @@ def switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid):
         if re.search(r'\\(?!040|011|012|134)',f[4]):raise ValueError('Invalid mount escape')
         target=re.sub(r'\\(040|011|012|134)',lambda m:{'040':' ','011':'\t','012':'\n','134':'\\'}[m.group(1)],f[4])
         rows.append((target,f[2],f[3],set(f[5].split(','))))
+    return rows
+
+
+def switch_mounts(old_mount,new_mount,root,dependents,old_uuid,new_uuid):
+    rows=mount_rows()
     for target,device,fsroot,mode in rows:
         if target==root or target in dependents:raise ValueError('Stop the software mount and its dependent mounts/automounts first')
         if target.startswith(old_mount+'/') or target.startswith(new_mount+'/'):raise ValueError('Backing filesystem contains nested mounts')
@@ -398,10 +404,17 @@ def trusted_record(path,uid,owner=0):
     if not isinstance(record,dict):raise ValueError('Invalid switch journal')
     version=record.get('version')
     if version==2:fields=fields|{'selection'}
-    if (set(record)!=fields or version not in (1,2) or
+    if version==3:fields=fields|{'selection','original_role','candidate_inode','candidate_size','image_sha256'}
+    if version==4:fields=fields|{'selection','original_role','destination_initial_role','phase'}
+    if (set(record)!=fields or version not in (1,2,3,4) or
+            (version==4 and (record.get('selection')!='relocation_preparation' or record.get('original_role') not in ('rw','ro') or
+             record.get('destination_initial_role') not in ('rw','ro') or record.get('phase') not in ('planned','quiescing','mount-preparation','copy-ready','sealing','verification-ready'))) or
+            (version==3 and (record.get('selection')!='relocation' or record.get('original_role') not in ('ro','rw') or
+             any(type(record.get(k)) is not int or record[k]<=0 for k in ('candidate_inode','candidate_size')) or
+             not isinstance(record.get('image_sha256'),str) or not re.fullmatch(r'[a-f0-9]{64}',record['image_sha256']))) or
             (version==2 and record.get('selection') not in ('explicit_copy','identical_images','disconnected_copy')) or
             type(record['uid']) is not int or record['uid']!=uid or
-            any(not isinstance(record[k],str) for k in fields-{'version','uid','dependents'}) or
+            any(not isinstance(record[k],str) for k in fields-{'version','uid','dependents','candidate_inode','candidate_size'}) or
             not isinstance(record['dependents'],list) or not all(isinstance(x,str) and x.startswith('/') for x in record['dependents']) or
             not re.fullmatch(r'[a-f0-9]{32}',record['id']) or
             not re.fullmatch(r'[0-9a-f-]{36}',record['boot_id']) or
@@ -515,6 +528,8 @@ def verify_active(record):
         raise ValueError('Active image identity is unsafe')
     if str(os.major(image_stat.st_dev))+':'+str(os.minor(image_stat.st_dev))!=drive.get('maj:min'):
         raise ValueError('Active image is not on the selected backing filesystem')
+    if record.get('selection')=='relocation' and (image_stat.st_nlink!=1 or image_stat.st_ino!=record['candidate_inode'] or image_stat.st_size!=record['candidate_size']):
+        raise ValueError('Active relocation image differs from the verified destination inode or size')
     dev=drive.get('maj:min');node=os.stat('/dev/disk/by-uuid/'+record['new_uuid'])
     if not stat.S_ISBLK(node.st_mode) or dev!=str(os.major(node.st_rdev))+':'+str(os.minor(node.st_rdev)):
         raise ValueError('Selected drive UUID points to a different device')
@@ -526,6 +541,8 @@ def verify_active(record):
     if (len(matches)!=1 or str(matches[0].get('back-ino'))!=str(image_stat.st_ino) or
             matches[0].get('back-maj:min')!=dev):raise ValueError('Active loop does not reference the selected image inode')
     old_node='/dev/disk/by-uuid/'+record['old_uuid']
+    if record.get('selection')=='relocation' and not os.path.exists(old_node):
+        raise ValueError('Original relocation drive is unavailable')
     if os.path.exists(old_node):
         old=os.stat(old_node)
         if not stat.S_ISBLK(old.st_mode):raise ValueError('Original drive UUID is invalid')
@@ -539,9 +556,12 @@ def verify_active(record):
             if not sep or len(fields)<6 or len(right.split())<3:raise ValueError('Invalid mount table')
             if fields[2]==old_dev:
                 old_mounted=True
-                if set(fields[5].split(','))&{'ro','rw'}!={'ro'}:
-                    raise ValueError('The original drive has a writable mount; resolve before finalizing')
+                expected_role=record.get('original_role','ro')
+                if set(fields[5].split(','))&{'ro','rw'}!={expected_role}:
+                    raise ValueError('Original drive mount role differs from the recorded final policy')
                 if fields[4]==record['old_mount']:old_at_expected=True
+        if record.get('selection')=='relocation' and not old_mounted:
+            raise ValueError('Original relocation drive is not mounted')
         if old_mounted:
             if not old_at_expected:raise ValueError('Original drive is mounted at an unexpected location')
             if os.path.realpath(record['old_image'])!=record['old_image']:raise ValueError('Original image path is unsafe')
@@ -549,6 +569,24 @@ def verify_active(record):
             if not stat.S_ISREG(original.st_mode) or str(os.major(original.st_dev))+':'+str(os.minor(original.st_dev))!=old_dev:
                 raise ValueError('Original image cannot be identified')
             switch_loops([original])
+
+
+def verify_relocation_dependents(record,original):
+    entries=relocation_fstab_modes(original,record)
+    image=find_mount(record['root']);device=image.get('maj:min')
+    if not isinstance(device,str) or not re.fullmatch(r'[0-9]+:[0-9]+',device):raise ValueError('Cannot identify active software device for dependent mounts')
+    for target in record['dependents']:
+        fields=entries[target];auto='x-systemd.automount' in fields[3].split(',')
+        result=subprocess.run([check_program('/usr/bin/findmnt'),'--json','--list','--output','TARGET,UUID,FSTYPE,FSROOT,MAJ:MIN','--mountpoint',target],capture_output=True,timeout=15,check=False)
+        if result.returncode==1 and not result.stdout.strip() and auto:continue
+        if result.returncode or len(result.stdout)>1024*1024:raise ValueError('Cannot inspect dependent software mount: '+target)
+        rows=json.loads(result.stdout).get('filesystems')
+        if not isinstance(rows,list) or any(row.get('target')!=target for row in rows):raise ValueError('Dependent mount inventory changed: '+target)
+        real=[row for row in rows if row.get('fstype')!='autofs']
+        if not real and auto:continue
+        relative=fields[0][len(record['root']):] or '/'
+        if (len(real)!=1 or real[0].get('uuid')!=record['image_uuid'] or real[0].get('maj:min')!=device or real[0].get('fsroot')!=relative):
+            raise ValueError('Dependent mount is not backed by the relocated image: '+target)
 
 
 def check_update_idle():
@@ -562,6 +600,123 @@ def check_update_idle():
 
 def switch_reload():
     subprocess.run([check_program('/usr/bin/systemctl'),'daemon-reload'],stdin=subprocess.DEVNULL,check=True,timeout=60)
+
+
+def shutil_disk_free(path):
+    usage=os.statvfs(path);return usage.f_bavail*usage.f_frsize
+
+
+def relocation_fstab_modes(original,record):
+    entries={}
+    for line in original.decode('utf-8').splitlines():
+        words=line.split()
+        if words and not words[0].startswith('#'):
+            entries[words[1]]=words
+    for path in (record['old_mount'],record['new_mount']):
+        fields=entries[path]
+        if fields[2] in ('ntfs','ntfs3') and set(fields[3].split(','))&{'force','remove_hiberfile','recover'}:
+            raise ValueError('Unsafe NTFS mount preparation options in fstab: '+path)
+    return entries
+
+
+def relocation_volume(record,mount,uuid,filesystem,mode):
+    """Unmount and mount an explicit UUID-backed fstab volume without force."""
+    node=os.stat('/dev/disk/by-uuid/'+uuid)
+    if not stat.S_ISBLK(node.st_mode):raise ValueError('Backing UUID is not a block device')
+    device=str(os.major(node.st_rdev))+':'+str(os.minor(node.st_rdev))
+    def observe():
+        rows=mount_rows();matches=[row for row in rows if row[0]==mount]
+        if any(row[0].startswith(mount+'/') for row in rows):raise ValueError('Backing volume contains nested mounts')
+        if any(row[1]==device and row[0]!=mount for row in rows):raise ValueError('Backing device has a mount alias')
+        if len(matches)>1 or (matches and (matches[0][1]!=device or matches[0][2]!='/')):
+            raise ValueError('Selected mount is occupied by a different filesystem')
+        if not matches:return None
+        observed=find_mount(mount)
+        if observed.get('uuid')!=uuid or observed.get('fstype')!=filesystem:raise ValueError('Backing UUID or driver changed')
+        current=matches[0][3]&{'rw','ro'}
+        if len(current)!=1:raise ValueError('Backing mount role is ambiguous')
+        return next(iter(current))
+    current=observe()
+    if current==mode:return device
+    if current is not None:
+        subprocess.run([check_program('/usr/bin/umount'),'--',mount],check=True,timeout=120,stdin=subprocess.DEVNULL)
+        if observe() is not None:raise ValueError('Backing filesystem did not unmount')
+    # Use the selected fstab entry and explicitly override only ro/rw. No
+    # NTFS force, recovery or repair flags are introduced.
+    subprocess.run([check_program('/usr/bin/mount'),'-o',mode,'--',mount],check=True,timeout=120,stdin=subprocess.DEVNULL)
+    if observe()!=mode:raise ValueError('Backing filesystem did not mount with the requested safe role')
+    return device
+
+
+def relocation_stop_mount_units(original,record):
+    entries=relocation_fstab_modes(original,record)
+    software=[*record['dependents'],record['root']]
+    backing=[record['old_mount'],record['new_mount']]
+    def unit(path,suffix):
+        name=subprocess.run([check_program('/usr/bin/systemd-escape'),'--path','--suffix='+suffix,path],capture_output=True,text=True,check=True,timeout=15).stdout.strip()
+        if not re.fullmatch(r'[A-Za-z0-9_:.\\-]+\.'+suffix,name):raise ValueError('Invalid systemd mount unit')
+        return name
+    def stop(names):
+        if names:subprocess.run([check_program('/usr/bin/systemctl'),'stop',*names],check=True,timeout=120,stdin=subprocess.DEVNULL)
+    stop([unit(path,'automount') for path in software+backing if 'x-systemd.automount' in entries[path][3].split(',')])
+    for path in software:
+        if any(row[0]==path for row in mount_rows()):stop([unit(path,'mount')])
+    if any(row[0] in software for row in mount_rows()):raise ValueError('Software or dependent mount is still active')
+
+
+def verify_relocation_source_active(record,source_info):
+    rows=[row for row in mount_rows() if row[0]==record['root']]
+    if not rows:return
+    image=find_mount(record['root']);loop=image.get('source','')
+    if image.get('fstype')!='ext4' or image.get('uuid')!=record['image_uuid'] or not re.fullmatch(r'/dev/loop[0-9]+',loop):
+        raise ValueError('Active software mount differs from the configured image')
+    sysloop=Path('/sys/class/block')/Path(loop).name/'loop'
+    if ((sysloop/'offset').read_text().strip()!='0' or (sysloop/'sizelimit').read_text().strip()!='0' or
+            os.path.realpath((sysloop/'backing_file').read_text().rstrip('\n'))!=record['old_image']):
+        raise ValueError('Active loop differs from the configured source path or geometry')
+    result=subprocess.run([check_program('/usr/bin/losetup'),'--list','--json','--output','NAME,BACK-INO,BACK-MAJ:MIN'],capture_output=True,check=True,timeout=15)
+    if len(result.stdout)>4*1024*1024:raise ValueError('Loop inventory too large')
+    matches=[row for row in json.loads(result.stdout).get('loopdevices',[]) if row.get('name')==loop]
+    device=str(os.major(source_info.st_dev))+':'+str(os.minor(source_info.st_dev))
+    if len(matches)!=1 or str(matches[0].get('back-ino'))!=str(source_info.st_ino) or matches[0].get('back-maj:min')!=device:
+        raise ValueError('Active loop differs from the configured source inode')
+
+
+def verify_relocation_source_detached(record,device):
+    fd,info=open_switch_image(record['old_image'],record['old_mount'],device,record['uid'])
+    try:switch_loops([info])
+    finally:os.close(fd)
+
+
+def relocation_prepare_mounts(original,record,save_phase):
+    entries=relocation_fstab_modes(original,record)
+    save_phase('quiescing');relocation_stop_mount_units(original,record)
+    save_phase('mount-preparation')
+    source=relocation_volume(record,record['old_mount'],record['old_uuid'],entries[record['old_mount']][2],'ro')
+    verify_relocation_source_detached(record,source)
+    relocation_volume(record,record['new_mount'],record['new_uuid'],entries[record['new_mount']][2],'rw')
+    save_phase('copy-ready')
+
+
+def relocation_seal_mounts(original,record,save_phase):
+    entries=relocation_fstab_modes(original,record)
+    save_phase('sealing')
+    if any(row[0] in [record['root'],*record['dependents']] for row in mount_rows()):raise ValueError('Software mount became active')
+    relocation_volume(record,record['new_mount'],record['new_uuid'],entries[record['new_mount']][2],'ro')
+    devices=switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])
+    files=[]
+    try:
+        for path,mount,device in ((record['old_image'],record['old_mount'],devices[0]),(record['candidate'],record['new_mount'],devices[1])):
+            files.append(open_switch_image(path,mount,device,record['uid']))
+        switch_loops([info for _,info in files])
+    finally:
+        for fd,_ in files:os.close(fd)
+    save_phase('verification-ready')
+
+
+def relocation_record_update(path,record,owner):
+    previous,info=read_regular(path,owner=owner)
+    atomic_publish(path,encode_record(record),0o600,owner,info.st_gid,replace=True,expected=previous)
 
 
 def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcdir=Path('/etc'),owner=0):
@@ -579,7 +734,53 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             raise ValueError('Unsafe storage switch lock')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         pending=trusted_pending(marker,owner) if os.path.lexists(marker) else None
-        if action in ('stage','stage-pinned','stage-selected-copy','stage-disconnected-copy'):
+        if pending and action in ('relocate-prepare','relocate-seal','stage-relocate'):
+            journal=directory/pending['id'];check_owned_directory(journal,owner,0o700)
+            record=trusted_record(journal/'record.json',uid,owner)
+            if record.get('selection')!='relocation_preparation' or record['id']!=pending['id']:
+                raise ValueError('Pending switch is not a relocation preparation')
+            if boot_id()!=record['boot_id']:raise ValueError('Boot changed during relocation preparation; cancel and inspect the retained copy')
+            original,info=read_regular(fstab,owner=owner)
+            if hashlib.sha256(original).hexdigest()!=record['original_sha256']:raise ValueError('Fstab changed during relocation preparation')
+            saved,_=read_regular(journal/'original',owner=owner);proposed,_=read_regular(journal/'proposed',owner=owner)
+            if saved!=original or hashlib.sha256(proposed).hexdigest()!=record['proposed_sha256']:raise ValueError('Relocation journal is damaged')
+            check_update_idle()
+            def save_phase(phase):
+                check_update_idle();current,_=read_regular(fstab,owner=owner)
+                if current!=original:raise ValueError('Fstab changed during relocation preparation')
+                record['phase']=phase;relocation_record_update(journal/'record.json',record,owner)
+            if action=='relocate-prepare':
+                if arguments or record['phase'] not in ('planned','quiescing','mount-preparation','copy-ready'):raise ValueError('Relocation cannot prepare in this phase')
+                relocation_prepare_mounts(original,record,save_phase)
+                return {'result':'copy-ready','id':record['id'],'candidate':record['candidate']}
+            if action=='relocate-seal':
+                if arguments or record['phase'] not in ('copy-ready','sealing','verification-ready'):raise ValueError('Relocation cannot seal in this phase')
+                relocation_seal_mounts(original,record,save_phase)
+                return {'result':'verification-ready','id':record['id'],'candidate':record['candidate']}
+            if arguments!=[record[k] for k in ('old_mount','new_mount','candidate','root','image_uuid')] or record['phase']!='verification-ready':
+                raise ValueError('Relocation stage must match the sealed preparation and original selection')
+            check_backing_types(original,record['old_mount'],record['new_mount'])
+            digest,images=verify_pair(record)
+            # Reuse the prepared root journal and marker. A crash after record
+            # publication but before fstab replacement remains cancellable.
+            final=dict(record);final.pop('phase');final.pop('destination_initial_role')
+            final.update(version=3,selection='relocation',candidate_inode=images[1].st_ino,candidate_size=images[1].st_size,image_sha256=digest)
+            check_update_idle()
+            if boot_id()!=record['boot_id']:raise ValueError('Boot changed during relocation verification')
+            devices=switch_mounts(record['old_mount'],record['new_mount'],record['root'],record['dependents'],record['old_uuid'],record['new_uuid'])
+            fresh=[]
+            try:
+                for path,mount,device,expected in zip((record['old_image'],record['candidate']),(record['old_mount'],record['new_mount']),devices,images):
+                    fd,current=open_switch_image(path,mount,device,uid);fresh.append((fd,current));stable_file(fd,path,expected)
+                switch_loops([current for _,current in fresh])
+                if os.listxattr(fstab,follow_symlinks=False):raise ValueError('Fstab has extended attributes; cannot preserve safely')
+                relocation_record_update(journal/'record.json',final,owner)
+                atomic_publish(fstab,proposed,stat.S_IMODE(info.st_mode),info.st_uid,info.st_gid,replace=True,expected=original)
+                switch_reload()
+            finally:
+                for fd,_ in fresh:os.close(fd)
+            return {'result':'scheduled','id':record['id'],'image_sha256':digest,'selection':'relocation','next_step':'Reboot, then run owo storage relocate finalize --apply.'}
+        if action in ('stage','stage-pinned','stage-selected-copy','stage-disconnected-copy','stage-relocate','relocate-begin'):
             expected_count=8 if action=='stage-pinned' else 5
             if len(arguments)!=expected_count:raise ValueError('Expected source mount, destination mount, new image, software root and image UUID')
             if pending:raise ValueError('A storage switch is already pending')
@@ -589,13 +790,34 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             old_image,old_uuid,new_uuid,dependents=selected_fstab(original,root,old_mount,new_mount)
             if action=='stage-pinned' and [old_uuid,new_uuid,old_image]!=arguments[5:]:
                 raise ValueError('Fstab source or backing UUIDs changed since final data verification')
-            proposed=render_fstab(original,root,old_mount,new_mount,candidate,old_uuid,new_uuid)
+            relocate=action in ('stage-relocate','relocate-begin')
+            proposed=render_fstab(original,root,old_mount,new_mount,candidate,old_uuid,new_uuid,relocate=True) if relocate else render_fstab(original,root,old_mount,new_mount,candidate,old_uuid,new_uuid)
             if not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',expected_uuid):raise ValueError('Invalid configured image UUID')
             identifier=secrets.token_hex(16)
             record={'version':1,'id':identifier,'uid':uid,'boot_id':boot_id(),'old_mount':old_mount,'new_mount':new_mount,
                     'root':root,'old_image':old_image,'candidate':candidate,'old_uuid':old_uuid,'new_uuid':new_uuid,
                     'image_uuid':expected_uuid,'dependents':dependents,'original_sha256':hashlib.sha256(original).hexdigest(),
                     'proposed_sha256':hashlib.sha256(proposed).hexdigest()}
+            if action=='relocate-begin':
+                check_backing_types(original,old_mount,new_mount)
+                entries=relocation_fstab_modes(original,record)
+                role=lambda path:next(x for x in entries[path][3].split(',') if x in ('ro','rw'))
+                for mount,uuid in ((old_mount,old_uuid),(new_mount,new_uuid)):
+                    observed=find_mount(mount)
+                    if observed.get('uuid')!=uuid or observed.get('fsroot')!='/':raise ValueError('Backing mount identity changed')
+                if os.path.lexists(candidate) or os.path.realpath(str(Path(candidate).parent))!=str(Path(candidate).parent):
+                    raise ValueError('Relocation copy destination exists or traverses a symlink')
+                source=find_mount(old_mount)
+                fd,source_info=open_switch_image(old_image,old_mount,source['maj:min'],uid);os.close(fd)
+                verify_relocation_source_active(record,source_info)
+                if shutil_disk_free(new_mount)<source_info.st_size+2*1024**3:raise ValueError('Insufficient backing volume space for relocation')
+                record.update(version=4,selection='relocation_preparation',phase='planned',original_role=role(old_mount),destination_initial_role=role(new_mount))
+                journal=directory/identifier;create_directory(journal,owner,0o700)
+                atomic_publish(journal/'original',original,0o600,owner,os.getegid())
+                atomic_publish(journal/'proposed',proposed,0o600,owner,os.getegid())
+                atomic_publish(journal/'record.json',encode_record(record),0o600,owner,os.getegid())
+                atomic_publish(marker,encode_record({'version':1,'id':identifier}),0o644,owner,os.getegid())
+                return {'result':'planned','id':identifier,'selection':'relocation_preparation','candidate':candidate}
             disconnected=action=='stage-disconnected-copy'
             if action=='stage-selected-copy':record.update(version=2,selection='explicit_copy')
             if disconnected:record.update(version=2,selection='disconnected_copy')
@@ -603,6 +825,11 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             else:check_backing_types(original,old_mount,new_mount)
             digest,images=(verify_disconnected_copy(record) if disconnected else
                            verify_selected_copy(record) if action=='stage-selected-copy' else verify_pair(record))
+            if relocate:
+                old_options=next(line.split()[3].split(',') for line in original.decode().splitlines()
+                                 if line.strip() and not line.lstrip().startswith('#') and line.split()[1]==old_mount)
+                record.update(version=3,selection='relocation',original_role=next(x for x in old_options if x in ('rw','ro')),
+                              candidate_inode=images[1].st_ino,candidate_size=images[1].st_size,image_sha256=digest)
             journal=directory/identifier;create_directory(journal,owner,0o700)
             def publish_marker_and_recheck():
                 atomic_publish(marker,encode_record({'version':1,'id':identifier}),0o644,owner,os.getegid())
@@ -637,8 +864,15 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             return {'result':'pending','id':record['id'],'origin_boot':record['boot_id'],'current_boot':boot_id(),
                     'fstab_state':'switched' if hashlib.sha256(current).hexdigest()==record['proposed_sha256'] else ('original' if hashlib.sha256(current).hexdigest()==record['original_sha256'] else 'changed'),
                     'old_mount':record['old_mount'],'new_mount':record['new_mount'],'candidate':record['candidate'],
-                    'selection':record.get('selection','identical_images')}
+                    'selection':record.get('selection','identical_images'),
+                    **({'original_role':record['original_role'],'destination_role':'rw','image_sha256':record['image_sha256']} if record.get('selection')=='relocation' else {}),
+                    **({'phase':record['phase'],'original_role':record['original_role'],'destination_role':'rw','old_image':record['old_image']} if record.get('selection')=='relocation_preparation' else {})}
         if action=='cancel':
+            if record.get('selection')=='relocation_preparation':
+                current,_=read_regular(fstab,owner=owner)
+                if hashlib.sha256(current).hexdigest()!=record['original_sha256']:raise ValueError('Fstab changed; refusing to cancel relocation preparation')
+                os.unlink(marker);sync_directory(home)
+                return {'result':'cancelled','fstab':'unchanged','note':'Original boot configuration retained. Reboot to restore the configured mount roles. Any copied files were retained.'}
             if boot_id()!=record['boot_id']:raise ValueError('Cannot cancel after reboot; selected image may contain new data')
             # Recheck the mounts and attached loops before restoring the old boot selection.
             if record.get('selection')=='disconnected_copy':
@@ -657,12 +891,16 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             os.unlink(marker);sync_directory(home)
             return {'result':'cancelled','fstab':result,'note':'Mounts were not changed; original backup retained in root-owned journal.'}
         if action=='finalize':
+            if record.get('selection')=='relocation_preparation':raise ValueError('Relocation preparation has not committed fstab; finish or cancel it')
             if boot_id()==record['boot_id']:raise ValueError('Reboot before finalizing this switch')
             current,_=read_regular(fstab,owner=owner)
             if hashlib.sha256(current).hexdigest()!=record['proposed_sha256']:raise ValueError('Fstab differs from the selected switch; inspect before proceeding')
             verify_active(record)
+            if record.get('selection')=='relocation':verify_relocation_dependents(record,current)
             os.unlink(marker);sync_directory(home)
-            return {'result':'finalized','active_image':record['candidate'],'note':'Original fstab backup retained in root-owned journal.'}
+            return {'result':'finalized','active_image':record['candidate'],
+                    'note':('Original image retained as a potentially stale detached recovery copy; never activate it automatically.'
+                            if record.get('selection')=='relocation' else 'Original fstab backup retained in root-owned journal.')}
         raise ValueError('Unknown storage switch action')
     finally:os.close(lock)
 
@@ -673,6 +911,13 @@ if __name__=='__main__':
         if len(sys.argv)<2:raise ValueError('Missing storage switch action')
         result=run_switch(sys.argv[1],sys.argv[2:]);print(json.dumps(result,indent=2))
     except (ValueError,OSError,subprocess.SubprocessError,UnicodeError,KeyError,TypeError) as exc:
-        print('owo storage switch: '+str(exc),file=sys.stderr)
+        message=('command failed (exit '+str(exc.returncode)+')' if isinstance(exc,subprocess.CalledProcessError) else str(exc))
+        action=sys.argv[1] if len(sys.argv)>1 else 'unknown'
+        identifier=''
+        try:
+            marker=Path('/home/.owo-switch-pending.json')
+            if os.path.lexists(marker):identifier=' transaction '+trusted_pending(marker)['id']
+        except (ValueError,OSError,KeyError):pass
+        print('owo storage '+action+identifier+': '+message[:1000],file=sys.stderr)
         print('If a switch is pending, inspect it with owo storage switch status; do not reboot or write either image until the state is understood.',file=sys.stderr)
         sys.exit(1)

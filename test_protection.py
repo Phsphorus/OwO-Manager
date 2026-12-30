@@ -49,7 +49,7 @@ class ProtectionTests(unittest.TestCase):
                 m.parse_dependency_plan(json.dumps({'status':'compatible','detail':'test','add':{},'remove':{},'required_bytes':size}))
     def test_primary_journal_written_before_mutation(self):
         data={'packages':['htop'],'apps':[]}
-        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'guard'),patch.object(m,'package_health'),patch.object(m,'package_versions',side_effect=[{'htop':'1'},{'htop':'1','vim':'1'}]),patch.object(m,'sync'):
+        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'guard'),patch.object(m,'package_health',return_value=[]),patch.object(m,'package_versions',side_effect=[{'htop':'1'},{'htop':'1','vim':'1'}]),patch.object(m,'sync'):
             with m.primary_transaction(data,'install',['vim']):
                 rows=list(m.transaction_dir().glob('*.json'))
                 self.assertEqual(len(rows),1)
@@ -58,22 +58,22 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(m.read_transaction(rows[0].stem)['state'],'complete')
     def test_interruption_blocks_retry(self):
         data={'packages':['htop'],'apps':[]}
-        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'htop':'1'}):
+        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'package_health',return_value=[]),patch.object(m,'package_versions',return_value={'htop':'1'}):
             with self.assertRaises(KeyboardInterrupt):
                 with m.primary_transaction(data,'install',['vim']): raise KeyboardInterrupt()
             with self.assertRaisesRegex(RuntimeError,'Unresolved'):
                 with m.primary_transaction(data,'install',['vim']): self.fail('mutation started')
     def test_checkpoint_inventory_drift_blocks_mutation(self):
-        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'htop':'2'}):
+        with patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'storage_preflight'),patch.object(m,'package_health',return_value=[]),patch.object(m,'package_versions',return_value={'htop':'2'}):
             with self.assertRaisesRegex(RuntimeError,'changed after checkpoint'):
                 with m.primary_transaction({'packages':['htop']},'install',['vim'],('c'*16,{'container_id':self.ident,'versions':{'htop':'1'}})): self.fail('mutation started')
     def test_changed_recovery_requires_explicit_acceptance(self):
         r=self.record()
-        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'box'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'htop':'1','vim':'1'}):
+        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'box'),patch.object(m,'package_health',return_value=[]),patch.object(m,'package_versions',return_value={'htop':'1','vim':'1'}):
             with self.assertRaisesRegex(RuntimeError,'inventory changed'): m.transaction_verify(r,{'scope':self.scope,'environments':{}})
     def test_verify_does_not_accept_missing_tracked_package(self):
         r=self.record()
-        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'box'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'vim':'1'}):
+        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'box'),patch.object(m,'package_health',return_value=[]),patch.object(m,'package_versions',return_value={'vim':'1'}):
             with self.assertRaisesRegex(RuntimeError,'tracked packages'): m.transaction_verify(r,{'scope':self.scope,'environments':{}},True)
     def test_transaction_diff_is_read_only_and_reports_changed_inventory(self):
         r=self.record(state='failed',before={'htop':'1','old':'1','updated':'1'})
@@ -96,7 +96,7 @@ class ProtectionTests(unittest.TestCase):
 
     def test_old_transaction_state_kept_after_verification(self):
         r=self.record(state='failed')
-        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'box'),patch.object(m,'package_health'),patch.object(m,'package_versions',return_value={'htop':'1'}),patch.object(m,'sync'):
+        with patch.object(m,'environment_id',return_value=self.ident),patch.object(m,'environment_scope',return_value=self.scope),patch.object(m,'box'),patch.object(m,'package_health',return_value=[]),patch.object(m,'package_versions',return_value={'htop':'1'}),patch.object(m,'sync'):
             m.transaction_verify(r,{'scope':self.scope,'environments':{}})
         self.assertEqual(m.read_transaction(r['id'])['state'],'failed')
         m.transaction_barrier(self.scope,self.ident)

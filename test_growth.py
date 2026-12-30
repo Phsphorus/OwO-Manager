@@ -55,9 +55,9 @@ class GrowthTests(unittest.TestCase):
     def test_pending_journal_roundtrip(self):
         r=self.plan(); m.save_growth_record(r); self.assertEqual(m.load_growth_record(),r)
     def test_no_growth_when_capacity_sufficient(self):
-        with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=20*m.GIB)),patch.object(m,'growth_identity') as identity,patch.object(m,'execute_growth') as execute:
+        with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=20*m.GIB)),patch.object(m,'growth_identity',return_value=self.identity) as identity,patch.object(m,'execute_growth') as execute:
             m.ensure_offload_capacity(10*m.GIB)
-        identity.assert_not_called(); execute.assert_not_called()
+        identity.assert_called_once(); execute.assert_not_called()
     def test_preview_does_not_write_or_resize(self):
         with patch.object(m,'guard'),patch.object(m.shutil,'disk_usage',return_value=SimpleNamespace(free=10*m.GIB,total=31*m.GIB)),patch.object(m,'growth_identity',return_value=self.identity),patch.object(m,'execute_growth') as execute:
             m.ensure_offload_capacity(18*m.GIB,preview=True)

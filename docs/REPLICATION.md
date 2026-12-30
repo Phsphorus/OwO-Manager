@@ -87,3 +87,60 @@ The current `.owo` bundle is a **single stopped-environment snapshot**, imported
 - Persistence across SteamOS A/B updates requires validation of actual update hooks and keep rules. Current OwO RAUC diagnostics do **not** enforce or block updates, so update protection cannot currently be counted on for replication state.
 
 FilesA, FilesB and game partitions are examples, not built-in names. No installation, data movement, or root changes occur until the corresponding implementation and its validation exist.
+
+## Relocate the software image without changing primary data-drive roles
+
+Use `owo storage relocate` when the primary data drive should retain its configured role while a second writable drive becomes the active software-image host. The operation is independent of failover. It uses the existing root-owned switch state and offline replication copy rather than syncing normal data or reversing the source drive's role.
+
+The supported configuration is a legacy UUID-based fstab layout with an ext4 image, an explicit `ro` or `rw` mode for each backing filesystem and a software mount dependency on the source backing mount. Standalone generated image units without corresponding compatible fstab entries are refused. Existing destination images are never overwritten. An earlier detached image requires a separate explicit review if it is selected for recovery.
+
+### FilesA to FilesB example
+
+Before starting, review the code and use the same development OwO executable throughout. Make and verify an independent backup of software and metadata, close applications, suspend the external replication task and configure it to exclude the entire `db/Software/Software/Linux/` directory from transfer, overwrite and deletion on **both** trees. For an rsync-based mirror, an anchored `--exclude='/db/Software/Software/Linux/'` rule protects the directory during ordinary `--delete`; do not use `--delete-excluded` or a separate prune rule that ignores the exclusion. OwO cannot fence an external script, raw-device writer or another mount namespace. Audit any independent delete logic before enabling the mirror again.
+
+```bash
+A=/run/media/deck/FilesA
+B=/run/media/deck/FilesB
+IMG="$B/db/Software/Software/Linux/Software.img"
+owo storage relocate plan "$A" "$B" "$IMG"
+```
+
+Review the exact observed mount UUIDs, software loop, image bytes, free backing space, package journals, active containers and dependent binds. The source final role must be `rw`, the destination final role must be `rw`, and the destination file must be absent. `plan` does not change mounts or copy data.
+
+```bash
+owo storage relocate prepare "$A" "$B" "$IMG" --apply
+owo storage relocate status
+```
+
+The first preparatory action publishes the root-owned transaction and the exact original and proposed fstab bytes. Running Flatpaks must be closed. The manager gracefully requests container shutdown, stops selected systemd automount and mount units, unmounts the backing volumes where necessary and mounts the source read-only and the destination read/write. It refuses unknown aliases, nested mounts, wrong UUIDs, unsafe NTFS options, dirty/hibernated mount failures and unexpected live loop attachments. It never force-mounts NTFS or performs metadata repair. `copy-ready` must be reported before starting the copy. If preparation is interrupted or a normal mount command fails, inspect the transaction and kernel/systemd diagnostics, resolve the cause and run `owo storage relocate prepare-resume --apply`. If normal safe writable mounting remains unavailable, cancel.
+
+```bash
+owo storage relocate copy "$A" "$B" "$IMG" --apply
+```
+
+This uses the existing offline image-copy job, manifest, SHA-256 and read-only ext4 integrity check. It may read the full 72 GiB image multiple times. The destination file is published without replacing an existing file. If interrupted, use `owo storage relocate copy-jobs`, `owo storage relocate copy-job ID` and `owo storage relocate resume-copy ID --apply`; do not write either image or remove recorded temporary files. The source must remain detached and read-only for the entire copy.
+
+```bash
+owo storage relocate seal --apply
+owo storage relocate stage "$A" "$B" "$IMG" --apply
+owo storage relocate status
+```
+
+`seal` safely unmounts and mounts the destination read-only. `stage` rechecks both backing devices, checks loop detachment, the ext4 UUID and filesystem, matching image sizes and SHA-256 digests, and then atomically publishes fstab. Confirm that the recorded selection is `relocation`, the fstab state is `switched` and both intended final roles are writable for this example. Wait for verification before rebooting. Do not manually mount or use either image while the transaction is pending.
+
+```bash
+sudo systemctl reboot
+# On the next boot, using the same reviewed OwO executable:
+owo storage relocate status
+owo storage relocate finalize --apply
+owo doctor
+owo storage
+```
+
+Finalization proves the active loop path, backing device, inode, image UUID and size, verifies the source's independent intended mount role and refuses an attached original image. The original image on FilesA remains a potentially stale recovery copy once FilesB is activated. Never automatically select it after FilesB has received writes. Review application readiness (including GPU-dependent services) before resuming the external mirror with the protected directory exclusion.
+
+Before fstab is committed, or after commit but before reboot, `owo storage relocate cancel --apply` retains both images and the root journal. Reboot to restore the original configured mount roles. For an unfinished copy abandoned after cancellation, use the normal `owo replication abandon ID --keep-files` only after reviewing its job and retained temporary files. A copied image left after cancellation may be stale; choose a new destination or explicitly review it rather than overwriting it. After a committed switch has rebooted, cancellation is refused because the destination may already contain new writes; inspect and preserve both copies if finalization fails.
+
+The manager enrolls the relocation image directories in `replication_protected_paths`; inspect them with `owo replication protected`. Managed copies and rsync synchronization exclude these paths after relocation and cancellation. Current managed data sync still requires the active software image on its selected source; it refuses a FilesA-to-FilesB sync when the active software image is on FilesB. The requested external FilesA-to-FilesB mirror is therefore an independent workflow and its exclusions remain the operator's responsibility.
+
+The relocation mount-preparation, interruption and fstab publication paths have mocked and temporary-fixture regression tests. A full physical NTFS relocation and reboot on this machine has not been performed during development.

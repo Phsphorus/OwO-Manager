@@ -164,7 +164,7 @@ class HostRecoveryTests(unittest.TestCase):
         d=self.state/'transactions';d.mkdir()
         for i,state in enumerate(('pending','failed','complete')):
             tid=(str(i+1)*16)
-            (d/(tid+'.json')).write_text(json.dumps({'schema':M['TX_SCHEMA'],'id':tid,'state':state}))
+            (d/(tid+'.json')).write_text(json.dumps({'schema':1,'id':tid,'state':state}))
         report=M['adoption_host_recovery_inventory']()
         self.assertEqual([r['state'] for r in report['transactions']['unresolved']],['pending','failed'])
 
