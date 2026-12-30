@@ -53,6 +53,17 @@ def namespace_case():
     assert switch.run_switch('cancel',[],**kwargs)['result']=='cancelled'
     assert fstab.read_bytes()==original
     assert Path('/tmp/old/image').read_bytes()==Path('/tmp/new/image').read_bytes()
+    result=switch.run_switch('stage-relocate',[str(old),str(new),'/tmp/new/image','/tmp/software','fixture'],**kwargs)
+    assert result['selection']=='relocation'
+    status=switch.run_switch('status',[],**kwargs)
+    assert status['original_role']=='rw' and status['destination_role']=='rw'
+    proposed=fstab.read_bytes()
+    assert proposed.splitlines()[0]==original.splitlines()[0]
+    assert b'UUID=BBBB /tmp/new ext4 rw,nofail' in proposed
+    assert switch.run_switch('cancel',[],**kwargs)['result']=='cancelled'
+    assert fstab.read_bytes()==original
+    assert Path('/tmp/old/image').read_bytes()==Path('/tmp/new/image').read_bytes()
+    print('namespace independent relocation passed')
     subprocess.run(['mount','-o','remount,bind,rw','/tmp/new'],check=True)
     Path('/tmp/new/image').write_bytes(b'older copy with different content')
     subprocess.run(['mount','-o','remount,bind,ro','/tmp/new'],check=True)

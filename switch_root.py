@@ -398,14 +398,32 @@ def trusted_pending(path,owner=0):
     return obj
 
 
+def relocation_service_plan_valid(rows):
+    if not isinstance(rows,list) or len(rows)>64:raise ValueError('Invalid relocation user-service inventory')
+    names=set()
+    for row in rows:
+        if (not isinstance(row,dict) or set(row)!={'unit','fingerprint'} or not isinstance(row['unit'],str) or
+                row['unit'].startswith(('-', '.')) or not re.fullmatch(r'(?:[A-Za-z0-9_.@:-]|\\x[0-9a-fA-F]{2}){1,220}\.(?:service|timer|socket|path)',row['unit']) or
+                row['unit'] in names or not isinstance(row['fingerprint'],str) or not re.fullmatch(r'[a-f0-9]{64}',row['fingerprint'])):
+            raise ValueError('Invalid relocation user-service identity')
+        names.add(row['unit'])
+    return names
+
+
 def trusted_record(path,uid,owner=0):
-    raw,_=read_regular(path,owner=owner,max_size=16384);record=json.loads(raw)
+    raw,_=read_regular(path,owner=owner,max_size=65536);record=json.loads(raw)
     fields={'version','id','uid','boot_id','old_mount','new_mount','root','old_image','candidate','old_uuid','new_uuid','image_uuid','original_sha256','proposed_sha256','dependents'}
     if not isinstance(record,dict):raise ValueError('Invalid switch journal')
     version=record.get('version')
     if version==2:fields=fields|{'selection'}
     if version==3:fields=fields|{'selection','original_role','candidate_inode','candidate_size','image_sha256'}
     if version==4:fields=fields|{'selection','original_role','destination_initial_role','phase'}
+    if version in (3,4) and ('user_services' in record or 'quiesced_services' in record):
+        fields=fields|{'user_services','quiesced_services'}
+        names=relocation_service_plan_valid(record.get('user_services'))
+        stopped=record.get('quiesced_services')
+        if not isinstance(stopped,list) or not all(isinstance(unit,str) and unit in names for unit in stopped) or len(stopped)!=len(set(stopped)):
+            raise ValueError('Invalid relocation service quiescence journal')
     if (set(record)!=fields or version not in (1,2,3,4) or
             (version==4 and (record.get('selection')!='relocation_preparation' or record.get('original_role') not in ('rw','ro') or
              record.get('destination_initial_role') not in ('rw','ro') or record.get('phase') not in ('planned','quiescing','mount-preparation','copy-ready','sealing','verification-ready'))) or
@@ -414,7 +432,7 @@ def trusted_record(path,uid,owner=0):
              not isinstance(record.get('image_sha256'),str) or not re.fullmatch(r'[a-f0-9]{64}',record['image_sha256']))) or
             (version==2 and record.get('selection') not in ('explicit_copy','identical_images','disconnected_copy')) or
             type(record['uid']) is not int or record['uid']!=uid or
-            any(not isinstance(record[k],str) for k in fields-{'version','uid','dependents','candidate_inode','candidate_size'}) or
+            any(not isinstance(record[k],str) for k in fields-{'version','uid','dependents','candidate_inode','candidate_size','user_services','quiesced_services'}) or
             not isinstance(record['dependents'],list) or not all(isinstance(x,str) and x.startswith('/') for x in record['dependents']) or
             not re.fullmatch(r'[a-f0-9]{32}',record['id']) or
             not re.fullmatch(r'[0-9a-f-]{36}',record['boot_id']) or
@@ -734,7 +752,7 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
             raise ValueError('Unsafe storage switch lock')
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         pending=trusted_pending(marker,owner) if os.path.lexists(marker) else None
-        if pending and action in ('relocate-prepare','relocate-seal','stage-relocate'):
+        if pending and action in ('relocate-prepare','relocate-seal','stage-relocate','relocate-service-plan','relocate-service-stopped'):
             journal=directory/pending['id'];check_owned_directory(journal,owner,0o700)
             record=trusted_record(journal/'record.json',uid,owner)
             if record.get('selection')!='relocation_preparation' or record['id']!=pending['id']:
@@ -749,7 +767,31 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                 check_update_idle();current,_=read_regular(fstab,owner=owner)
                 if current!=original:raise ValueError('Fstab changed during relocation preparation')
                 record['phase']=phase;relocation_record_update(journal/'record.json',record,owner)
+            if action=='relocate-service-plan':
+                if len(arguments)!=1 or len(arguments[0])>14000:raise ValueError('Expected a bounded reviewed user-service plan')
+                rows=json.loads(arguments[0]);relocation_service_plan_valid(rows)
+                if record['phase'] not in ('planned','quiescing','mount-preparation','copy-ready'):
+                    raise ValueError('Relocation service planning is unavailable in this phase')
+                approved={row['unit']:row for row in record.get('user_services',[])}
+                for row in rows:
+                    if row['unit'] in approved and approved[row['unit']]!=row:raise ValueError('Previously reviewed service identity changed; cancel or review manually')
+                    approved[row['unit']]=row
+                record['user_services']=list(approved.values());relocation_service_plan_valid(record['user_services'])
+                record.setdefault('quiesced_services',[])
+                relocation_record_update(journal/'record.json',record,owner)
+                return {'result':'user-services-planned','id':record['id'],'user_services':record['user_services']}
+            if action=='relocate-service-stopped':
+                if len(arguments)!=2 or not any(row['unit']==arguments[0] and row['fingerprint']==arguments[1] for row in record.get('user_services',[])):
+                    raise ValueError('User service completion differs from reviewed identity')
+                if record['phase'] not in ('planned','quiescing','mount-preparation','copy-ready'):
+                    raise ValueError('Relocation service completion is unavailable in this phase')
+                stopped=record.setdefault('quiesced_services',[])
+                if arguments[0] not in stopped:stopped.append(arguments[0])
+                relocation_record_update(journal/'record.json',record,owner)
+                return {'result':'user-service-quiesced','id':record['id'],'unit':arguments[0]}
             if action=='relocate-prepare':
+                if set(row['unit'] for row in record.get('user_services',[]))!=set(record.get('quiesced_services',[])):
+                    raise ValueError('Reviewed user services have not all been quiesced')
                 if arguments or record['phase'] not in ('planned','quiescing','mount-preparation','copy-ready'):raise ValueError('Relocation cannot prepare in this phase')
                 relocation_prepare_mounts(original,record,save_phase)
                 return {'result':'copy-ready','id':record['id'],'candidate':record['candidate']}
@@ -865,6 +907,7 @@ def run_switch(action,arguments,home=Path('/home'),fstab=Path('/etc/fstab'),etcd
                     'fstab_state':'switched' if hashlib.sha256(current).hexdigest()==record['proposed_sha256'] else ('original' if hashlib.sha256(current).hexdigest()==record['original_sha256'] else 'changed'),
                     'old_mount':record['old_mount'],'new_mount':record['new_mount'],'candidate':record['candidate'],
                     'selection':record.get('selection','identical_images'),
+                    **({'user_services':record['user_services'],'quiesced_services':record['quiesced_services']} if 'user_services' in record else {}),
                     **({'original_role':record['original_role'],'destination_role':'rw','image_sha256':record['image_sha256']} if record.get('selection')=='relocation' else {}),
                     **({'phase':record['phase'],'original_role':record['original_role'],'destination_role':'rw','old_image':record['old_image']} if record.get('selection')=='relocation_preparation' else {})}
         if action=='cancel':

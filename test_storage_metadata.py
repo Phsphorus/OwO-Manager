@@ -38,6 +38,57 @@ class MetadataBackupTests(unittest.TestCase):
             M['metadata_export'](str(self.out))
         return json.loads(output.getvalue())
 
+    def test_recovery_archive_v5_preserves_recipe_modes_and_excludes_artifacts(self):
+        tid='a'*16;source_id='b'*16
+        base=self.state/'build-recovery'/tid
+        recipe=base/'sample'/'working'/'tool.sh';recipe.parent.mkdir(parents=True);recipe.write_bytes(b'#!/bin/sh\nexit 0\n');recipe.chmod(0o755)
+        original=base/'source-files'/source_id/'original';original.parent.mkdir(parents=True);original.write_bytes(b'original');original.chmod(0o400)
+        log=base/('makepkg-'+'c'*16+'.log');log.write_text('build log')
+        artifacts=base/'artifacts'/('owo-build-'+tid+'-'+'d'*16);artifacts.mkdir(parents=True);(artifacts/'sample.pkg.tar.zst').write_bytes(b'archive')
+        gpu=self.state/'gpu-readiness'/'default.json';gpu.parent.mkdir();gpu.write_text('{"ready":true}')
+        with contextlib.redirect_stdout(io.StringIO()):M['metadata_export'](str(self.out),include_recovery=True)
+        doc,files=M['metadata_load'](self.out)
+        name='state/'+recipe.relative_to(self.state).as_posix();source_name='state/'+original.relative_to(self.state).as_posix()
+        self.assertEqual(doc['version'],5);self.assertEqual(doc['files'][name]['mode'],0o700)
+        self.assertEqual(doc['files'][source_name]['mode'],0o400)
+        self.assertEqual(doc['recovery_excluded'],['state/build-recovery/'+tid+'/artifacts/'])
+        self.assertFalse(any('/artifacts/' in entry for entry in files))
+        self.assertEqual(files['state/gpu-readiness/default.json'],gpu.read_bytes())
+        unpacked=self.root/'staged'
+        with contextlib.redirect_stdout(io.StringIO()):M['metadata_unpack'](str(self.out),str(unpacked))
+        self.assertEqual((unpacked/name).stat().st_mode&0o777,0o700)
+        self.assertEqual((unpacked/source_name).stat().st_mode&0o777,0o400)
+        recipe.unlink()
+        self.assertTrue(M['metadata_restore_file'](str(self.out),name)['modified'])
+        self.assertEqual(recipe.stat().st_mode&0o777,0o700)
+        recipe.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError,'refusing to overwrite'):M['metadata_restore_file'](str(self.out),name)
+        rows={row['name']:row for row in M['metadata_compare_archive'](str(self.out))['entries']}
+        self.assertEqual(rows[name]['comparison'],'different')
+
+    def test_recovery_archive_rejects_unsafe_modes_paths_and_path_collisions(self):
+        tid='a'*16;recipe=self.state/'build-recovery'/tid/'sample'/'working'/'tool';recipe.parent.mkdir(parents=True);recipe.write_bytes(b'data')
+        with contextlib.redirect_stdout(io.StringIO()):M['metadata_export'](str(self.out),include_recovery=True)
+        doc,_=M['metadata_load'](self.out);name='state/'+recipe.relative_to(self.state).as_posix()
+        for invalid in (0o777,0o4755,'700'):
+            modified=json.loads(json.dumps(doc));modified['files'][name]['mode']=invalid
+            with self.assertRaisesRegex(RuntimeError,'mode'):M['metadata_validate'](modified)
+        modified=json.loads(json.dumps(doc));modified['files'][name+'/child']=dict(modified['files'][name])
+        with self.assertRaisesRegex(RuntimeError,'collision'):M['metadata_validate'](modified)
+        modified=json.loads(json.dumps(doc));modified['files']['state/build-recovery/'+tid+'/sample/working/../outside']=dict(modified['files'][name])
+        with self.assertRaises(RuntimeError):M['metadata_validate'](modified)
+
+    def test_recovery_archive_restore_all_preserves_existing_state_and_modes(self):
+        (self.state/'transactions'/('a'*16+'.json')).unlink()
+        path=self.state/'recipe-overrides'/'example'/('a'*40)/'working'/'script'
+        path.parent.mkdir(parents=True);path.write_bytes(b'script');path.chmod(0o700)
+        with contextlib.redirect_stdout(io.StringIO()):M['metadata_export'](str(self.out),include_recovery=True)
+        path.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):result=M['metadata_restore_all'](str(self.out))
+        self.assertEqual(result['result'],'restored')
+        self.assertEqual(path.stat().st_mode&0o777,0o700)
+        self.assertEqual(path.read_bytes(),b'script')
+
     def test_roundtrip_preserves_exact_files_and_absences(self):
         result=self.export();doc,files=M['metadata_load'](self.out)
         self.assertEqual(result['result'],'exported');self.assertEqual(doc['version'],3)

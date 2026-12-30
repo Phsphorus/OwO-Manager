@@ -42,6 +42,16 @@ class BuilderRecoveryTests(unittest.TestCase):
                     else:
                         with self.assertRaises(RuntimeError):M['builder_inspect'](b,r)
 
+    def test_podman_private_representation_requires_keep_id_mapping(self):
+        b,r,info=fixture();host=info['HostConfig'];host['UsernsMode']='private'
+        host['IDMappings']={'UidMap':['0:1:1000','1000:0:1'],'GidMap':['0:1:1000','1000:0:1']}
+        with mock.patch.object(M['os'],'getuid',return_value=1000),mock.patch.object(M['os'],'getgid',return_value=1000):
+            self.assertTrue(M['builder_user_mapping'](host))
+            host['IDMappings']['UidMap']=['0:0:1001']
+            self.assertFalse(M['builder_user_mapping'](host))
+            del host['IDMappings']
+            self.assertFalse(M['builder_user_mapping'](host))
+
     def test_interrupted_create_reconciles_exact_owner_before_stop(self):
         b,r,info=fixture();b['id']=None;b['phase']='creation-planned'
         journal=mock.Mock()

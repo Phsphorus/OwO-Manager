@@ -110,6 +110,14 @@ class GPUProfileRecoveryTests(unittest.TestCase):
         runtime={'status':'failed','returncode':1,'stderr':'Cannot load libnvidia-encode.so.1'}
         self.assertEqual(M['gpu_probe_diagnostics']('ai-cuda','nvenc',runtime)['failure_category'],'runtime-library-missing')
 
+    def test_explicit_application_health_command_uses_pinned_environment(self):
+        ident='a'*64;plan={'container_id':ident,'capabilities':['cuda']};probe=mock.Mock(return_value={'status':'passed','returncode':0})
+        with mock.patch.dict(M,{'gpu_nvidia_runtime_bridge':lambda *_:{'status':'verified-visible','container_path':'/verified'},'gpu_run_probe':probe}):
+            result=M['gpu_application_command'](plan,['health-tool','--ready'],{})
+        self.assertEqual(result['status'],'passed')
+        self.assertEqual(probe.call_args.args[0][-3:],[ident,'health-tool','--ready'])
+        self.assertIn('LD_LIBRARY_PATH=/verified',probe.call_args.args[0])
+
     def test_media_bridge_requires_same_version_for_every_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp);version='610.57.04'

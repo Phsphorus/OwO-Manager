@@ -105,20 +105,20 @@ IMG="$B/db/Software/Software/Linux/Software.img"
 owo storage relocate plan "$A" "$B" "$IMG"
 ```
 
-Review the exact observed mount UUIDs, software loop, image bytes, free backing space, package journals, active containers and dependent binds. The source final role must be `rw`, the destination final role must be `rw`, and the destination file must be absent. `plan` does not change mounts or copy data.
+Review the exact observed mount UUIDs, software loop, image bytes, free backing space, package journals, active containers, user daemons, activation triggers, running desktop applications, Flatpaks and dependent binds. The source final role must be `rw`, the destination final role must be `rw`, and the destination file must be absent. `plan` does not change mounts or copy data.
 
 ```bash
 owo storage relocate prepare "$A" "$B" "$IMG" --apply
 owo storage relocate status
 ```
 
-The first preparatory action publishes the root-owned transaction and the exact original and proposed fstab bytes. Running Flatpaks must be closed. The manager gracefully requests container shutdown, stops selected systemd automount and mount units, unmounts the backing volumes where necessary and mounts the source read-only and the destination read/write. It refuses unknown aliases, nested mounts, wrong UUIDs, unsafe NTFS options, dirty/hibernated mount failures and unexpected live loop attachments. It never force-mounts NTFS or performs metadata repair. `copy-ready` must be reported before starting the copy. If preparation is interrupted or a normal mount command fails, inspect the transaction and kernel/systemd diagnostics, resolve the cause and run `owo storage relocate prepare-resume --apply`. If normal safe writable mounting remains unavailable, cancel.
+The first preparatory action publishes the root-owned transaction and the exact original and proposed fstab bytes. Running Flatpaks and desktop applications marked `manual_close` must be closed normally after saving any work. The manager presents the software-dependent user daemon and activation-trigger identities for approval, journals them before stopping each reviewed unit, then verifies their stopped state. It gracefully requests container shutdown, stops selected systemd automount and mount units, unmounts the backing volumes where necessary and mounts the source read-only and the destination read/write. It refuses unknown aliases, nested mounts, wrong UUIDs, unsafe NTFS options, dirty/hibernated mount failures and unexpected live loop attachments. It never force-mounts NTFS or performs metadata repair. `copy-ready` must be reported before starting the copy. If preparation is interrupted or a normal mount command fails, inspect the transaction and kernel/systemd diagnostics, resolve the cause and run `owo storage relocate prepare-resume --apply`. A new dependent user service requires review and a changed reviewed service identity stops preparation. Previously stopped service identities remain in the root journal. If normal safe writable mounting remains unavailable, cancel.
 
 ```bash
 owo storage relocate copy "$A" "$B" "$IMG" --apply
 ```
 
-This uses the existing offline image-copy job, manifest, SHA-256 and read-only ext4 integrity check. It may read the full 72 GiB image multiple times. The destination file is published without replacing an existing file. If interrupted, use `owo storage relocate copy-jobs`, `owo storage relocate copy-job ID` and `owo storage relocate resume-copy ID --apply`; do not write either image or remove recorded temporary files. The source must remain detached and read-only for the entire copy.
+This uses the existing offline image-copy job, manifest, SHA-256 and read-only ext4 integrity check. It may read the entire logical image multiple times, using its current verified size from the plan. The destination file is published without replacing an existing file. If interrupted, use `owo storage relocate copy-jobs`, `owo storage relocate copy-job ID` and `owo storage relocate resume-copy ID --apply`; do not write either image or remove recorded temporary files. The source must remain detached and read-only for the entire copy.
 
 ```bash
 owo storage relocate seal --apply
@@ -143,4 +143,4 @@ Before fstab is committed, or after commit but before reboot, `owo storage reloc
 
 The manager enrolls the relocation image directories in `replication_protected_paths`; inspect them with `owo replication protected`. Managed copies and rsync synchronization exclude these paths after relocation and cancellation. Current managed data sync still requires the active software image on its selected source; it refuses a FilesA-to-FilesB sync when the active software image is on FilesB. The requested external FilesA-to-FilesB mirror is therefore an independent workflow and its exclusions remain the operator's responsibility.
 
-The relocation mount-preparation, interruption and fstab publication paths have mocked and temporary-fixture regression tests. A full physical NTFS relocation and reboot on this machine has not been performed during development.
+The relocation mount-preparation, interruption and fstab publication paths have mocked and temporary-fixture regression tests, including independent relocation and cancellation against real read-only mounts in a private root mount namespace. A full physical NTFS relocation and reboot on this machine has not been performed during development.
